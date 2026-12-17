@@ -6,6 +6,219 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 
 ## [Unreleased]
 
+### Results changes (read this before upgrading)
+- `Conv1dConnection`, `Conv2dConnection`, `Conv3dConnection` and `MeanFieldConnection`
+  now clamp a `w` passed to the constructor into `[wmin, wmax]`, as `Connection` does.
+  Before, the check was reversed (`==` instead of `!=`): a given `w` was clamped only
+  when a bound was infinite, which does nothing, so with finite bounds it was never
+  clamped. Affects code that passes these classes weights outside finite bounds; their
+  starting weights are now clamped. No built-in model or example does this, and the
+  golden-output tests are unchanged.
+
+### Added
+- Contributor rules for AI-assisted work (`CONTRIBUTING.md`, "AI-assisted
+  contributions"): AI tools are welcome, a human must have read and run every change,
+  and autonomous agents may not submit. The pull request template has an "AI
+  assistance" section, and the `AI statement` workflow checks that it is filled in.
+- `Workflow lint` workflow: zizmor 1.30.1 and actionlint 1.7.12 audit changes to
+  `.github/workflows/`.
+- `Dependency review` workflow: fails a pull request that adds or updates a package
+  with a known vulnerability of moderate severity or worse.
+
+### Changed
+- CI actions are pinned to exact commits instead of version tags, and checkouts no
+  longer keep the GitHub token on disk.
+- `SECURITY.md` now describes the repository controls as they are.
+- `CODEOWNERS` also covers files that run automatically or define tested behaviour:
+  `.vscode/`, `.devcontainer/`, `.pre-commit-config.yaml`, `Dockerfile`,
+  `.dockerignore`, `.readthedocs.yaml`, `docs/source/conf.py`, every `conftest.py`,
+  `bindsnet/learning/`, `SECURITY.md` and `CONTRIBUTING.md`.
+
+### Fixed
+- The CUDA `test_transfer` tests in `test/network/test_nodes.py` and
+  `test/network/test_connections.py` are reported as skipped on machines without a
+  GPU; before, they returned early and were reported as passed.
+- A connection built from weights already on a GPU (`w=` on CUDA or XPU) no longer
+  fails in its constructor with "Expected all tensors to be on the same device".
+  `wmin` and `wmax` are now created on the device of the given `w`; before, they were
+  always on the CPU. Single-value and per-weight bounds both work. Results do not
+  change.
+- `LocalConnection1D`, `LocalConnection2D` and `LocalConnection3D` accept a given `w`
+  and per-weight `wmin`/`wmax`, as the other connections do; their docstrings now say so.
+  Before, a given `w` raised `AttributeError` (the shape check used `out_channels`,
+  which these classes do not have, instead of `n_filters`), and per-weight bounds
+  raised "Boolean value of Tensor with more than one value is ambiguous" (the bound
+  check had no `.any()`). Both used to crash, so no working code changes results.
+
+## [0.3.5] - 2026-10-29
+
+### Results changes (read this before upgrading)
+These fixes change numbers that code produced before. Everything else in this
+release either was a crash before or gives bit-identical results (checked by the
+golden-output tests in `test/regression/`).
+- `reset_state_variables()` now clears the state that `MSTDP`, `MSTDPET` and `Rmax`
+  carry across time steps (`p_plus`, `p_minus`, `eligibility`, `eligibility_trace`).
+  Before, the next trial continued the previous trial's traces. Affects any run that
+  learns with these rules and resets between trials, for example
+  `examples/breakout/breakout_stdp.py` and `examples/dotTracing/dot_tracing.py`.
+- `CSRMNodes.reset_state_variables()` clears the neuron's refractory spike window
+  (`last_spikes`), and the connection's input window is cleared too (#815). Affects
+  CSRM runs with more than one trial.
+- `DiehlAndCook2015(sparse=True)` now learns. Its input weights never changed before,
+  because bounding the sparse weights made a new tensor that the connection did not
+  read. With one sample it now learns the same weights as the dense model (bit for bit
+  without weight normalisation; with it, sums differ in order by at most 6e-8).
+- `MeanFieldConnection` applies `weight_decay`. It was passed by position into the
+  `reduction` slot and ignored.
+- `MeanFieldConnection` and the `MeanField` feature use each sample's own mean
+  firing rate. Before, the mean was taken over the whole batch, so samples mixed
+  (batch size 1 is unchanged).
+- Sparse `MulticompartmentConnection` weights hold one copy per sample; every
+  learning rule (`PostPre`, `DiehlAndCook`, `MSTDP`, `MSTDPET`) now gives every copy
+  the batch's shared update, so sparse weights learn as dense ones do (batch size > 1
+  crashed before, so no earlier results exist).
+- `Rmax.eligibility_trace` and `MCC_learning.MSTDPET`'s state tensors now have a
+  leading batch dimension (`[batch, source, target]`); code that reads them directly
+  sees the new shape.
+- An `Updating` sub-feature now drives its parent's learning: the connection's own
+  update skips that parent, so it learns once per step (it crashed before).
+- Checkpoints: `state_dict()` of a network with a `MulticompartmentConnection` now
+  holds `feature.<name>` entries (and CSRM windows), so a checkpoint saved by an
+  earlier version fails `load_state_dict(..., strict=True)` with missing keys. Load
+  it with `strict=False`; the feature values then keep their constructed values,
+  as before. Feature names in one pipeline must be unique to save.
+- The published results in `REPRODUCING.md` use code paths whose golden outputs are
+  bit-identical before and after (dense `DiehlAndCook2015`, `Connection` with
+  `PostPre`, convolutional and Izhikevich layers); the full experiments were not rerun.
+
+### Fixed
+- Crashes, all with a reproducer kept in `test/network/test_all_classes.py`
+  (`FIXED_BUGS`): `IzhikevichNodes` and `CSRMNodes` with a multi-dimensional shape;
+  `LocalConnection` with batch size > 1; `MaxPool1d/2d/3dConnection` without a
+  `decay` (now plain spike counts) or with one channel at batch size > 1;
+  `NetworkMonitor.reset_state_variables()` with `time` set (looked connections up
+  among layers); `MulticompartmentConnection` with a tuple target shape;
+  `DiehlAndCook2015(sparse=True)` with batch size > 1; `Rmax` and
+  `MCC_learning.MSTDPET` with batch size > 1 (both now keep one state per sample and
+  reduce the update over the batch, as `MSTDP` does); `WeightDependentPostPre`,
+  `DiehlAndCook` and `PostPre` with `wmin`/`wmax` on a `SparseConnection` (now the
+  same weights as a dense `Connection`); the `MeanField` feature (no name);
+  `Normalization` and `Updating` sub-features in a pipeline;
+  `AdaptationBaseSynapsHistory` and `AdaptationBaseOtherSynaps` with batch size > 1
+  (a synapse counts as active when it spiked in any sample).
+- `MulticompartmentConnection` into `CSRMNodes` always raised; it now keeps a window
+  of its own outputs and matches a `Connection` with the same static weights bit for
+  bit.
+- `state_dict()` now saves `MulticompartmentConnection` feature values (so a
+  `DiehlAndCook2015` network can be saved and restored) and the CSRM spike windows.
+- `LearningRule.reset_state_variables()` added; connections forward their reset to
+  their learning rule.
+- Reset the spike-history window of dense connections into `CSRMNodes` when
+  resetting network state, so spikes from a previous trial do not drive the next one.
+  Recreate the window when the input batch size changes, matching the neuron state.
+- `--seed` now makes GPU runs repeatable in `eth_mnist.py`, `batch_eth_mnist.py`,
+  `supervised_mnist.py`, `conv_mnist.py`, `conv1d_MNIST.py`, `conv3d_MNIST.py`,
+  `SOM_LM-SNNs.py` and `breakout/random_network_baseline.py`: they call
+  `torch.manual_seed(seed)` unconditionally, which seeds the CPU generator (weight
+  initialisation, Poisson encoding, data shuffling) and every GPU. Before, the GPU path
+  called only `torch.cuda.manual_seed_all`; two runs of
+  `batch_eth_mnist.py --seed 0 --n_train 640 --n_test 320` gave 0.37 and 0.47.
+  `dot_tracing.py` now uses its `--seed` for torch and the dot simulator (default
+  seed 1, since the simulator reads 0 as "seed from the clock").
+- `supervised_mnist.py` plots input-to-excitatory weights through
+  `feature_index["weight"]` (`MulticompartmentConnection` has no `.w`), so it runs to
+  the end.
+- `reservoir.py` scores its readout on the MNIST test set (it reused the training
+  loader before) and reports the number of images it actually scored.
+- `conv_mnist.py` now tests the network: it labels output neurons from training spikes
+  (`assign_labels`) and reports all-activity and proportion-weighting test accuracy,
+  like `eth_mnist.py`.
+- `--plot` works as a switch in `eth_mnist.py`, `supervised_mnist.py`, `conv_mnist.py`,
+  `reservoir.py`, `conv1d_MNIST.py`, `conv3d_MNIST.py` and `SOM_LM-SNNs.py`: plotting is
+  off unless `--plot` is given (it was `store_true` with a default of `True`).
+  `conv_mnist.py` no longer pauses 1 s per sample.
+- Training and test loops in the MNIST examples run exactly `--n_train` / `--n_test`
+  samples (`>=` instead of `>`, which ran one more).
+- The Breakout examples run with the locked `ale-py` 0.12.1: `GymEnvironment` maps
+  `BreakoutDeterministic-v4` to its ale-py 0.8.1 definition, `Breakout-v4` with
+  `frameskip=4` (newer ale-py no longer register that id).
+- `play_breakout_from_ANN.py` loads `trained_shallow_ANN.pt` under PyTorch 2.6+: the
+  file is now a `state_dict` with identical tensors, loaded with `weights_only=True`
+  (it was a pickled `Net` object).
+- `publish.yml` reads the version from `[project]`, where it has lived since 0.3.4, so
+  a published GitHub release passes its tag check (it read `[tool.poetry]`; the last
+  PyPI upload was started by hand, which skips the check).
+- Dockerfile on `python:3.13-slim`, inside `requires-python = ">=3.11,<3.14"` (#810 had
+  moved it to 3.14); Dependabot no longer proposes minor or major Python bumps for the
+  image.
+- Mean-field connection normalization preserves the registered weight parameter and
+  signs, keeps zero weights finite, and counts a shared scalar once per target neuron
+  when normalizing the total absolute weight. Scalar and per-target forms agree.
+- API reference on Read the Docs was empty: the build never installed `bindsnet`, so
+  every `automodule` failed to import (`No module named 'matplotlib'`), and
+  `docs/pyproject.toml` downgraded Sphinx to 7.2.6. `.readthedocs.yaml` now installs a
+  CPU build of torch and the package (Python 3.13, Ubuntu 24.04);
+  `docs/pyproject.toml` removed.
+- The docs build has no warnings (was 48 on Read the Docs, 53 with the package
+  installed): docstring markup fixed in `topology.py`, `topology_features.py`,
+  `monitors.py`, `learning.py`, `nodes.py`, `encoders.py`, `plotting.py`,
+  `conversion.py`, `davis.py`, `preprocess.py`, `cue_reward.py`, `dot_simulator.py`;
+  broken links in `index.rst` and the guide; `conf.py` takes the version from the
+  installed package. Docstring text only; no code changed.
+- API reference now includes `learning.MCC_learning`, `network.topology_features`,
+  `environment.cue_reward`, `environment.dot_simulator` and
+  `analysis.dotTrace_plotter`, which were missing.
+- Normalizing a kernel whose weights sum to zero (for example an all-zero kernel)
+  in `LocalConnection` and the 1D/2D/3D convolutional and locally connected
+  connections leaves it unchanged instead of introducing NaNs or infinities.
+
+### Added
+- `test/repro/test_packaging_consistency.py`: checks that the Dockerfile's Python is in
+  `requires-python`, that CI tests every supported Python, that `CITATION.cff` and
+  `pyproject.toml` carry the same version, that `publish.yml` reads that version, and
+  that every example with `--seed` seeds torch unconditionally.
+- `.github/workflows/docker.yml`: builds the image and runs `test/repro` inside it when
+  the Dockerfile, `pyproject.toml` or `poetry.lock` change.
+- `examples/benchmark/bindsnet_scaling.py`: the README scaling benchmark for BindsNET
+  alone (no other simulator needed).
+- `examples/benchmark/benchmark.py` rewritten: every simulator (BindsNET CPU/GPU,
+  BRIAN2, brian2genn, PyNEST, ANNarchy CPU/GPU) gets the network the README describes,
+  each in its own process, and a simulator that is not installed is skipped. It
+  replaces the 2018 script, which imported an `experiments` helper package that was not
+  released and used its own input settings per simulator: BindsNET 0-1 Hz with U(0, 1)
+  weights, BRIAN2 15 Hz with U(0, 0.01) weights and no `on_pre` (so its synapses did not
+  drive the membrane), PyNEST 60 Hz connected one-to-one, ANNarchy 50 Hz with U(0, 1)
+  weights. `annarchy.py` and `gpu_annarchy.py` merged into it; `plot_benchmark.py` reads
+  its CSV.
+- `test/environment/test_gym_environment.py`.
+
+### Changed
+- Release rule (`CONTRIBUTING.md`): fixes that change results may ship in any
+  release and are always listed first, under "Results changes". Before, they waited
+  for 0.4.0. Changes that break user code still wait for the next minor release.
+- Convolutional and locally connected connections normalize all kernels in one
+  operation instead of a Python loop (6 to 45 times faster on CPU). Results are
+  identical on CPU; on CUDA, float32 kernels of 81 or more weights can differ by
+  float32 rounding (about 1e-7) because the sum is taken in a different order.
+- CI: one test workflow (`python-app.yml`: job `build` on Python 3.13 plus a 3.11/3.12
+  matrix, Poetry 2.4.3 with dependency caching, superseded runs cancelled);
+  `pythonpackage.yml` removed (it ran on every push to every branch and its
+  `black .` step reformatted instead of checking). `black.yml` checks with the black
+  version from `poetry.lock` instead of the floating `psf/black@stable`.
+- Dependabot also updates the Dockerfile base image.
+- Imports sorted with isort (settings already in `pyproject.toml`, never applied; 20
+  files, import order only). `black.yml` and the pre-commit hook now also check isort.
+- Removed from git: 59 TensorBoard event files under `logs/` (test output; `logs/*`
+  was already in `.gitignore`), `.vscode/launch.json` (a local interpreter path) and
+  `docs/Makefile.old`, `docs/make.bat.old`.
+- Added `.pre-commit-config.yaml` (black from Poetry); `CONTRIBUTING.md` already told
+  contributors to install pre-commit, but there was no configuration.
+- `[tool.black] target-version` is `py311`-`py313` (was `py38`); no file changes.
+- README: dead link to Markram et al. (1997) replaced with its DOI; RL example named
+  correctly (Breakout, not Space Invaders); OpenAI gym text replaced (Gymnasium and
+  ale-py install with BindsNET); benchmark marked as from the 2018 paper; PyPI badge
+  refreshes hourly.
+
 ## [0.3.4 (PyPI)] - 2026-09-16
 
 First PyPI upload since 0.2.7. It is built from the `master` branch on this date, not

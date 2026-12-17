@@ -1,6 +1,10 @@
-import torch
 import math
 
+import pytest
+import torch
+
+import bindsnet.learning.MCC_learning as mcc
+import bindsnet.network.topology_features as tf
 from bindsnet.learning import (
     MSTDP,
     MSTDPET,
@@ -11,10 +15,8 @@ from bindsnet.learning import (
     WeightDependentPostPre,
 )
 from bindsnet.network import Network
-from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
+from bindsnet.network.nodes import CSRMNodes, Input, LIFNodes, SRM0Nodes
 from bindsnet.network.topology import *
-import bindsnet.learning.MCC_learning as mcc
-import bindsnet.network.topology_features as tf
 
 
 class TestConnection:
@@ -24,10 +26,69 @@ class TestConnection:
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-    def test_transfer(self):
-        if not torch.cuda.is_available():
-            return
+    @staticmethod
+    def _make_csrm_network(window, bias=None):
+        network = Network(learning=False)
+        source = Input(n=2)
+        target = CSRMNodes(
+            n=2,
+            res_window_size=window,
+            ref_window_size=2,
+            rest=0.0,
+            thresh=100.0,
+        )
+        network.add_layer(source, "X")
+        network.add_layer(target, "Y")
+        connection = Connection(
+            source, target, w=torch.tensor([[1.0, 0.5], [0.25, 1.0]]), b=bias
+        )
+        network.add_connection(connection, "X", "Y")
+        return network, target, connection
 
+    @pytest.mark.parametrize("window", [3, 5])
+    @pytest.mark.parametrize("bias", [None, torch.tensor([0.2, 0.1])])
+    def test_csrm_reset_discards_previous_trial(self, window, bias):
+        reused, target, connection = self._make_csrm_network(window, bias)
+        fresh, reference, _ = self._make_csrm_network(window, bias)
+        # A short first trial leaves both occupied and empty slots in the window.
+        reused.run({"X": torch.ones(2, 2)}, time=2)
+        weights = connection.w
+        before = weights.clone()
+        reused.reset_state_variables()
+        # No input spikes in the next independent trial: old spikes must not drive it.
+        for _ in range(window):
+            reused.run({"X": torch.zeros(1, 2)}, time=1)
+            fresh.run({"X": torch.zeros(1, 2)}, time=1)
+            torch.testing.assert_close(target.v, reference.v)
+            torch.testing.assert_close(target.s, reference.s)
+        assert connection.w is weights
+        torch.testing.assert_close(connection.w, before)
+
+    def test_csrm_window_survives_run_boundary(self):
+        split, target, _ = self._make_csrm_network(3)
+        continuous, reference, _ = self._make_csrm_network(3)
+        spikes = torch.tensor([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0]])
+        continuous.run({"X": spikes}, time=4)
+        split.run({"X": spikes[:2]}, time=2)
+        split.run({"X": spikes[2:]}, time=2)
+        assert target.v.abs().sum() > 0
+        torch.testing.assert_close(target.v, reference.v)
+        torch.testing.assert_close(target.s, reference.s)
+
+    @pytest.mark.parametrize("previous_batch,new_batch", [(1, 2), (2, 1)])
+    def test_csrm_window_resizes_with_batch(self, previous_batch, new_batch):
+        reused, target, _ = self._make_csrm_network(3)
+        fresh, reference, _ = self._make_csrm_network(3)
+        reused.run({"X": torch.ones(2, previous_batch, 2)}, time=2)
+        # Network.run resizes neuron state when a new input batch size arrives.
+        for _ in range(3):
+            reused.run({"X": torch.zeros(1, new_batch, 2)}, time=1)
+            fresh.run({"X": torch.zeros(1, new_batch, 2)}, time=1)
+            torch.testing.assert_close(target.v, reference.v)
+            torch.testing.assert_close(target.s, reference.s)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+    def test_transfer(self):
         connection_types = [
             Connection,
             Conv2dConnection,
@@ -804,3 +865,248 @@ if __name__ == "__main__":
     args = [[[1, 28, 28], [1, 26, 26], (1, 26), 3, 1]]
     for conn_type, arg in zip(conn_types, args):
         tester.check_weights(conn_type, decay=1, update_rule=NoOp, *arg)
+
+
+def test_multicompartment_into_csrm_matches_connection():
+    """With static weights a MulticompartmentConnection (window of outputs) drives
+    CSRMNodes exactly like a Connection (window of input spikes), at batch 2.
+
+    Caught: MulticompartmentConnection.compute_window on master (no s_w, then
+    self.w), which raised AttributeError.
+    """
+    from bindsnet.network.monitors import Monitor
+    from bindsnet.network.nodes import CSRMNodes, Input
+    from bindsnet.network.topology import Connection, MulticompartmentConnection
+    from bindsnet.network.topology_features import Weight
+
+    w = torch.rand(6, 4, generator=torch.Generator().manual_seed(0)) * 30
+    x = torch.rand(40, 2, 6, generator=torch.Generator().manual_seed(1)) < 0.4
+    recorded = []
+    for mcc in (False, True):
+        net = Network(dt=1.0, batch_size=2)
+        net.add_layer(Input(n=6), "in")
+        net.add_layer(CSRMNodes(n=4), "out")
+        if mcc:
+            pipeline = [Weight("w", w.clone())]
+            conn = MulticompartmentConnection(
+                net.layers["in"], net.layers["out"], device="cpu", pipeline=pipeline
+            )
+        else:
+            conn = Connection(net.layers["in"], net.layers["out"], w=w.clone())
+        net.add_connection(conn, "in", "out")
+        net.add_monitor(Monitor(net.layers["out"], ["s", "v"], time=40), "m")
+        net.run(inputs={"in": x}, time=40)
+        recorded.append([net.monitors["m"].get(v) for v in ("s", "v")])
+    assert recorded[0][0].sum() > 0
+    assert torch.equal(recorded[0][0], recorded[1][0])
+    assert torch.equal(recorded[0][1], recorded[1][1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_windows_and_maxpool_state_stay_on_gpu():
+    """The CSRM input window and MaxPool firing rates are created on the spikes'
+    device, also after a reset.
+
+    Caught: torch.zeros without device= in Connection.compute_window and in
+    MaxPool2dConnection.reset_state_variables (device mismatch on CUDA).
+    """
+    from bindsnet.network.nodes import CSRMNodes, Input
+    from bindsnet.network.topology import Connection, MaxPool2dConnection
+
+    net = Network(dt=1.0)
+    net.add_layer(Input(n=6), "in")
+    net.add_layer(CSRMNodes(n=4), "out")
+    net.add_connection(Connection(net.layers["in"], net.layers["out"]), "in", "out")
+    net.add_layer(Input(shape=(1, 4, 4)), "img")
+    net.add_layer(Input(shape=(1, 2, 2)), "pool")
+    pool = MaxPool2dConnection(
+        net.layers["img"], net.layers["pool"], kernel_size=2, stride=2, decay=0.5
+    )
+    net.add_connection(pool, "img", "pool")
+    net.to("cuda")
+    inputs = {
+        "in": (torch.rand(5, 1, 6) < 0.5).cuda(),
+        "img": (torch.rand(5, 1, 1, 4, 4) < 0.5).cuda(),
+    }
+    for _ in range(2):
+        net.run(inputs=inputs, time=5)
+        net.reset_state_variables()
+    assert pool.firing_rates.is_cuda
+
+
+def test_weight_bounds_without_given_weights_stay_on_cpu():
+    """Without w the weights start on the CPU, and so do the bounds."""
+    conn = Connection(Input(n=4), LIFNodes(n=3), wmin=0.0, wmax=1.0)
+    assert conn.wmin.device.type == "cpu"
+    assert conn.wmax.device.type == "cpu"
+    assert conn.w.device.type == "cpu"
+    assert ((conn.w >= 0) & (conn.w <= 1)).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize(
+    "wmin, wmax",
+    [(0.0, 1.0), (torch.zeros(4, 3), torch.ones(4, 3))],
+    ids=["scalar-bounds", "per-weight-bounds"],
+)
+def test_connection_from_gpu_weights_clamps_and_learns_on_gpu(wmin, wmax):
+    """A Connection built from CUDA weights clamps them at construction and keeps
+    clamping during learning, all on the GPU.
+
+    Caught: the constructor's torch.clamp(w, wmin, wmax) raised a device mismatch
+    because the bounds were on the CPU.
+    """
+    w = torch.rand(4, 3, device="cuda") * 3 - 1  # values outside [0, 1]
+    conn = Connection(
+        Input(n=4, traces=True),
+        LIFNodes(n=3, traces=True),
+        w=w,
+        wmin=wmin,
+        wmax=wmax,
+        update_rule=PostPre,
+        nu=(1.0, 1.0),
+    )
+    assert conn.w.is_cuda and conn.wmin.is_cuda and conn.wmax.is_cuda
+    assert ((conn.w >= 0) & (conn.w <= 1)).all()
+
+    net = Network(dt=1.0)
+    net.add_layer(conn.source, "in")
+    net.add_layer(conn.target, "out")
+    net.add_connection(conn, "in", "out")
+    net.to("cuda")
+    net.run(inputs={"in": (torch.rand(20, 1, 4) < 0.5).cuda()}, time=20)
+    assert conn.w.is_cuda
+    assert ((conn.w >= 0) & (conn.w <= 1)).all()
+
+
+_LOCAL_CONNECTIONS_ND = {
+    "LocalConnection1D": (
+        LocalConnection1D,
+        (2, 12),
+        (2, 4),
+        {"kernel_size": 3, "stride": 3, "n_filters": 2},
+    ),
+    "LocalConnection2D": (
+        LocalConnection2D,
+        (2, 8, 8),
+        (3, 3, 3),
+        {"kernel_size": 4, "stride": 2, "n_filters": 3},
+    ),
+    "LocalConnection3D": (
+        LocalConnection3D,
+        (1, 6, 6, 6),
+        (2, 3, 3, 3),
+        {"kernel_size": 2, "stride": 2, "n_filters": 2},
+    ),
+}
+
+
+@pytest.mark.parametrize("bounds", ["scalar-bounds", "per-weight-bounds"])
+@pytest.mark.parametrize("name", list(_LOCAL_CONNECTIONS_ND))
+def test_local_connection_nd_given_weights_and_per_weight_bounds(name, bounds):
+    """LocalConnection1D/2D/3D accept a given w and per-weight bounds, clamp w into
+    them at construction, and keep it there while learning.
+
+    Caught: a given w raised AttributeError (the shape check used self.out_channels,
+    which these classes never set), and per-weight bounds raised "Boolean value of
+    Tensor with more than one value is ambiguous" (the bound check had no .any()).
+    """
+    cls, src_shape, tgt_shape, kwargs = _LOCAL_CONNECTIONS_ND[name]
+    shape = cls(Input(shape=src_shape), LIFNodes(shape=tgt_shape), **kwargs).w.shape
+    n = int(torch.Size(shape).numel())
+    if bounds == "scalar-bounds":
+        wmin, wmax = 0.0, 1.0
+        lo, hi = torch.zeros(shape), torch.ones(shape)
+    else:
+        # a different upper bound for each weight
+        wmin, wmax = torch.zeros(shape), torch.linspace(0.2, 1.0, n).view(shape)
+        lo, hi = wmin, wmax
+    w = torch.linspace(-1.0, 2.0, n).view(shape)  # values outside the bounds
+
+    source = Input(shape=src_shape, traces=True)
+    target = LIFNodes(shape=tgt_shape, traces=True)
+    conn = cls(
+        source,
+        target,
+        w=w,
+        wmin=wmin,
+        wmax=wmax,
+        update_rule=PostPre,
+        nu=(1.0, 1.0),
+        **kwargs,
+    )
+    assert ((conn.w >= lo) & (conn.w <= hi)).all()
+
+    net = Network(dt=1.0)
+    net.add_layer(source, "in")
+    net.add_layer(target, "out")
+    net.add_connection(conn, "in", "out")
+    torch.manual_seed(0)
+    net.run(inputs={"in": torch.rand(20, 1, *src_shape) < 0.5}, time=20)
+    assert ((conn.w >= lo) & (conn.w <= hi)).all()
+
+
+@pytest.mark.parametrize("name", list(_LOCAL_CONNECTIONS_ND))
+def test_local_connection_nd_random_weights_within_per_weight_bounds(name):
+    """Without a given w, LocalConnection1D/2D/3D start inside per-weight bounds.
+
+    Caught: per-weight bounds raised "Boolean value of Tensor with more than one
+    value is ambiguous" (the bound check had no .any()).
+    """
+    cls, src_shape, tgt_shape, kwargs = _LOCAL_CONNECTIONS_ND[name]
+    shape = cls(Input(shape=src_shape), LIFNodes(shape=tgt_shape), **kwargs).w.shape
+    wmax = torch.linspace(0.1, 0.5, int(torch.Size(shape).numel())).view(shape)
+    torch.manual_seed(0)
+    conn = cls(
+        Input(shape=src_shape),
+        LIFNodes(shape=tgt_shape),
+        wmin=torch.zeros(shape),
+        wmax=wmax,
+        **kwargs,
+    )
+    assert ((conn.w >= 0) & (conn.w <= wmax)).all()
+
+
+def _given_w_out_of_bounds():
+    """Constructors of the connection types whose given w is checked against finite bounds."""
+    return {
+        "Conv1dConnection": lambda: Conv1dConnection(
+            Input(shape=(1, 6)),
+            LIFNodes(shape=(2, 4)),
+            kernel_size=3,
+            w=torch.linspace(-1.0, 2.0, 6).view(2, 1, 3),
+            wmin=0.0,
+            wmax=1.0,
+        ),
+        "Conv2dConnection": lambda: Conv2dConnection(
+            Input(shape=(1, 6, 6)),
+            LIFNodes(shape=(2, 4, 4)),
+            kernel_size=3,
+            w=torch.linspace(-1.0, 2.0, 18).view(2, 1, 3, 3),
+            wmin=0.0,
+            wmax=1.0,
+        ),
+        "Conv3dConnection": lambda: Conv3dConnection(
+            Input(shape=(1, 4, 4, 4)),
+            LIFNodes(shape=(2, 2, 2, 2)),
+            kernel_size=3,
+            w=torch.linspace(-1.0, 2.0, 54).view(2, 1, 3, 3, 3),
+            wmin=0.0,
+            wmax=1.0,
+        ),
+        "MeanFieldConnection": lambda: MeanFieldConnection(
+            Input(n=4), LIFNodes(n=3), w=torch.tensor(2.0), wmin=0.0, wmax=1.0
+        ),
+    }
+
+
+@pytest.mark.parametrize("name", list(_given_w_out_of_bounds()))
+def test_given_weights_are_clamped_to_finite_bounds(name):
+    """A w passed to the constructor is clamped into [wmin, wmax], as Connection does.
+
+    Caught: Conv1d/2d/3dConnection and MeanFieldConnection clamped a given w only when
+    a bound was infinite (== instead of !=), so with finite bounds it was never clamped.
+    """
+    conn = _given_w_out_of_bounds()[name]()
+    assert conn.w.min() >= 0.0
+    assert conn.w.max() <= 1.0

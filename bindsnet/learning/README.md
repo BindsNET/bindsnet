@@ -39,6 +39,16 @@ step against a from-scratch transcription of the paper.
   weight by the same amount at any simulation step. (`MSTDPET` does carry the
   paper's `dt` factor, eq. 2.7.)
 
+- **Reward-rule traces are cleared by a reset but not saved.** Since 0.3.5,
+  `reset_state_variables()` clears the state `MSTDP` (`p_plus`, `p_minus`,
+  `eligibility`), `MSTDPET` (the same plus `eligibility_trace`) and `Rmax`
+  (`eligibility_trace`) carry across time steps, so a trial after a reset equals a
+  fresh network (`test/regression/test_invariants.py`). These tensors are still not
+  in `state_dict()`: a network reloaded in the middle of a trial restarts them from
+  zero. The CSRM spike windows (`Connection.s_w`, `MulticompartmentConnection.out_w`)
+  and `MulticompartmentConnection` feature values (for example `DiehlAndCook2015`'s
+  weights) are saved since 0.3.5.
+
 ## Using the Diehl & Cook (2015) rule
 
 ```python
