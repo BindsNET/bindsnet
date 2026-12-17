@@ -1732,7 +1732,7 @@ class LocalConnection(AbstractConnection):
 
         Keyword arguments:
 
-        :param ByteTensor mask: Boolean mask determining which weights to clamp to zero.
+        :param BoolTensor mask: Boolean mask determining which weights to clamp to zero.
         """
         if kwargs["mask"] is None:
             kwargs["mask"] = self.mask

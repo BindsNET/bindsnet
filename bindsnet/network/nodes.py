@@ -232,7 +232,7 @@ class Input(Nodes, AbstractInput):
         :param x: Inputs to the layer.
         """
         # Set spike occurrences to input values.
-        self.s = x.bool()
+        self.s = x
 
         super().forward(x)
 
@@ -1436,7 +1436,9 @@ class CSRMNodes(Nodes):
         )  # Set in compute_decays.
 
         self.register_buffer("v", torch.FloatTensor())  # Neuron voltages.
-        self.register_buffer("last_spikes", torch.BoolTensor())
+        self.register_buffer(
+            "last_spikes", torch.ByteTensor()
+        )  # Previous spikes occurrences in time window
         self.register_buffer("theta", torch.zeros(*self.shape))  # Adaptive thresholds.
         self.lbound = lbound  # Lower bound of voltage.
 

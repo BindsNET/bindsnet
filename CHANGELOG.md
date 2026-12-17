@@ -26,6 +26,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   with a known vulnerability of moderate severity or worse.
 
 ### Changed
+- Encoders now return `torch.bool` tensors instead of `torch.uint8`. Arithmetic
+  on spike tensors changes: `1 - spikes` raises an error, and `a + b` is a
+  logical OR rather than a sum.
 - CI actions are pinned to exact commits instead of version tags, and checkouts no
   longer keep the GitHub token on disk.
 - `SECURITY.md` now describes the repository controls as they are.

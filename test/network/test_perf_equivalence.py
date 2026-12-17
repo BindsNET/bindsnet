@@ -877,3 +877,35 @@ def test_mcc_mstdpet_sparse_copies_learn_like_dense():
     assert not torch.equal(dense, torch.full_like(dense, 0.5))
     for copy in copies:
         assert torch.allclose(copy, dense, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32, torch.bool])
+def test_input_dtype_weight_equivalence(dtype):
+    """Same seeded network produces identical weights for uint8, float, and bool input."""
+    torch.manual_seed(0)
+    base_input = (torch.rand(20, 1, 10) > 0.5)
+
+    def _run_with_dtype(in_dtype):
+        torch.manual_seed(42)
+        net = Network()
+        inp = Input(n=10, traces=True)
+        out = LIFNodes(n=5, traces=True)
+        conn = Connection(source=inp, target=out, update_rule=PostPre, nu=(1e-4, 1e-2))
+        net.add_layer(inp, name="in")
+        net.add_layer(out, name="out")
+        net.add_connection(conn, source="in", target="out")
+        net.run(inputs={"in": base_input.to(in_dtype)}, time=20)
+        return conn.w.clone()
+
+    ref_w = _run_with_dtype(torch.bool)
+    w = _run_with_dtype(dtype)
+    assert torch.equal(w, ref_w)
+
+
+def test_input_passes_real_values_unchanged():
+    """Input.forward must pass real-valued tensors through without casting to bool."""
+    inp = Input(n=4)
+    x = torch.tensor([[0.25, -1.5, 0.0, 3.75]], dtype=torch.float32)
+    inp.forward(x)
+    assert inp.s.dtype == torch.float32
+    assert torch.equal(inp.s, x)
