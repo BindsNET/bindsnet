@@ -215,6 +215,9 @@ class EnvironmentPipeline(BasePipeline):
         obs, reward, done, info = gym_batch
 
         if self.overlay_t > 1:
+            # Float, so ``last - obs`` neither wraps around (uint8: 0 - 1 = 255) nor
+            # fails (bool cannot be subtracted).
+            obs = obs.float()
             if self.overlay_start:
                 self.overlay_last_obs = (
                     obs.view(obs.shape[2], obs.shape[3]).clone().to(self.device)

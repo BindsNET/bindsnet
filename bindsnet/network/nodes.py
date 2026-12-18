@@ -68,7 +68,7 @@ class Nodes(torch.nn.Module):
         self.traces_additive = (
             traces_additive  # Whether to record spike traces additively.
         )
-        self.register_buffer("s", torch.ByteTensor())  # Spike occurrences.
+        self.register_buffer("s", torch.BoolTensor())  # Spike occurrences.
 
         self.sum_input = sum_input  # Whether to sum all inputs.
 

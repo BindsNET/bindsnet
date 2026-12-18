@@ -1,3 +1,6 @@
+import warnings
+
+import pytest
 import torch
 
 from bindsnet.encoding import *
@@ -77,3 +80,71 @@ class TestEncodings:
 
                     for i, spikes in enumerate(spike_loader):
                         assert spikes.size() == torch.Size((t, n))
+
+
+class TestSpikeDtype:
+    """
+    ``spike_dtype`` (deprecated default, 0.3.6): unset keeps ``torch.uint8`` and warns
+    that the default becomes ``torch.bool`` in 0.4.0; ``torch.bool`` and
+    ``torch.uint8`` give the same spike values; anything else is refused.
+    """
+
+    @staticmethod
+    def _calls():
+        torch.manual_seed(0)
+        img = torch.rand(6, 7)
+        rates = img * 128
+        return {
+            "single": lambda **kw: single(img, time=20, **kw),
+            "bernoulli": lambda **kw: bernoulli(img, time=20, **kw),
+            "bernoulli_no_time": lambda **kw: bernoulli(img, **kw),
+            "poisson": lambda **kw: poisson(rates, time=20, **kw),
+            "poisson_approx": lambda **kw: poisson(rates, time=20, approx=True, **kw),
+            "rank_order": lambda **kw: rank_order(img.clone(), time=20, **kw),
+            "SingleEncoder": lambda **kw: SingleEncoder(time=20, **kw)(img),
+            "BernoulliEncoder": lambda **kw: BernoulliEncoder(time=20, **kw)(img),
+            "PoissonEncoder": lambda **kw: PoissonEncoder(time=20, **kw)(rates),
+            "RankOrderEncoder": lambda **kw: RankOrderEncoder(time=20, **kw)(
+                img.clone()
+            ),
+            "bernoulli_loader": lambda **kw: next(
+                bernoulli_loader(img.unsqueeze(0), time=20, **kw)
+            ),
+            "poisson_loader": lambda **kw: next(
+                poisson_loader(rates.unsqueeze(0), time=20, **kw)
+            ),
+            "rank_order_loader": lambda **kw: next(
+                rank_order_loader(img.clone().unsqueeze(0), time=20, **kw)
+            ),
+        }
+
+    def test_default_is_uint8_and_warns_at_the_callers_line(self):
+        for name, call in self._calls().items():
+            with pytest.warns(FutureWarning, match="0.4.0") as record:
+                spikes = call()
+            assert spikes.dtype == torch.uint8, name
+            # The warning names this file, not bindsnet's encoder or loader code.
+            future = [w for w in record if issubclass(w.category, FutureWarning)]
+            assert len(future) == 1, name
+            assert future[0].filename == __file__, name
+
+    def test_explicit_dtype_is_silent_and_values_match(self):
+        for name, call in self._calls().items():
+            out = {}
+            for dtype in (torch.uint8, torch.bool):
+                torch.manual_seed(1)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", FutureWarning)
+                    out[dtype] = call(spike_dtype=dtype)
+                assert out[dtype].dtype == dtype, name
+            torch.manual_seed(1)
+            with pytest.warns(FutureWarning):
+                default = call()
+            assert torch.equal(out[torch.bool].to(torch.uint8), out[torch.uint8]), name
+            assert torch.equal(default, out[torch.uint8]), name
+            assert out[torch.bool].any() or name.startswith("single"), name
+
+    def test_other_dtypes_are_refused(self):
+        for name, call in self._calls().items():
+            with pytest.raises(ValueError, match="spike_dtype"):
+                call(spike_dtype=torch.float32)

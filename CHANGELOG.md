@@ -14,8 +14,16 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   clamped. Affects code that passes these classes weights outside finite bounds; their
   starting weights are now clamped. No built-in model or example does this, and the
   golden-output tests are unchanged.
+- `EnvironmentPipeline` with `overlay_input > 1` now converts each observation to
+  float before building the overlay. Before, an observation that an `Environment`
+  encoder had turned into `uint8` spikes wrapped around (`0 - 1` gave 255), so the
+  overlay held 255 where it should hold 1, and `bool` spikes raised an error.
+  Affects code that sets both an `Environment` encoder and `overlay_input > 1`. Float
+  observations, as in `examples/breakout/play_breakout_from_ANN.py`, are unchanged.
 
 ### Added
+- `spike_dtype` argument for the spike encoders: `torch.bool` or `torch.uint8` (see
+  Deprecated).
 - Contributor rules for AI-assisted work (`CONTRIBUTING.md`, "AI-assisted
   contributions"): AI tools are welcome, a human must have read and run every change,
   and autonomous agents may not submit. The pull request template has an "AI
@@ -25,7 +33,18 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `Dependency review` workflow: fails a pull request that adds or updates a package
   with a known vulnerability of moderate severity or worse.
 
+### Deprecated
+- The spike encoders (`single`, `bernoulli`, `poisson`, `rank_order`, their `Encoder`
+  classes and loaders) will return `torch.bool` instead of `torch.uint8` from 0.4.0.
+  Until then they return `torch.uint8` and raise a `FutureWarning` unless you pass
+  the new `spike_dtype` argument. Spike values are the same with either type, but
+  arithmetic differs: with `torch.bool`, `1 - spikes` raises an error and
+  `spikes + spikes` is a logical OR instead of a count. Pass `spike_dtype=torch.bool`
+  to switch now, or `spike_dtype=torch.uint8` to keep the old type.
+
 ### Changed
+- `Nodes.s` starts as an empty `torch.bool` buffer instead of `torch.uint8`; it already
+  became `torch.bool` at the first `reset_state_variables()` or batch-size change.
 - CI actions are pinned to exact commits instead of version tags, and checkouts no
   longer keep the GitHub token on disk.
 - `SECURITY.md` now describes the repository controls as they are.
