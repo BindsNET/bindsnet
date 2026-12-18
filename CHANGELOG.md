@@ -43,6 +43,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   to switch now, or `spike_dtype=torch.uint8` to keep the old type.
 
 ### Changed
+- The examples pass `spike_dtype=torch.bool` to the spike encoders (the
+  `EnvironmentPipeline` examples through `functools.partial`), so they show the
+  0.4.0 default and print no warning. The two benchmark scripts pass
+  `spike_dtype=torch.uint8` so their timings stay comparable with earlier runs.
 - `Nodes.s` starts as an empty `torch.bool` buffer instead of `torch.uint8`; it already
   became `torch.bool` at the first `reset_state_variables()` or batch-size change.
 - CI actions are pinned to exact commits instead of version tags, and checkouts no

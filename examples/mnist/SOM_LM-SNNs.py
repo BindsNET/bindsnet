@@ -96,7 +96,7 @@ network.to(device)
 
 # Load MNIST data.
 dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     None,
     root=os.path.join("..", "..", "data", "MNIST"),
     download=True,
@@ -263,6 +263,7 @@ for epoch in range(n_epochs):
                         datum=factor * batch["image"].clamp(min=0),
                         dt=dt,
                         time=int(time / dt),
+                        spike_dtype=torch.bool,
                     )
                     .to(device)
                     .view(int(time / dt), 1, 1, 28, 28)
@@ -315,7 +316,7 @@ print("Training complete.\n")
 
 # Load MNIST data.
 test_dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     None,
     root=os.path.join("..", "..", "data", "MNIST"),
     download=True,

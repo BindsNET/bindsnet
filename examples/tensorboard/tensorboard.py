@@ -47,7 +47,7 @@ padding = 0
 dataset_type = getattr(bindsnet.datasets, args.dataset)
 dataset_path = os.path.join("..", "..", "data", args.dataset)
 train_dataset = dataset_type(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     NullEncoder(),
     dataset_path,
     download=True,

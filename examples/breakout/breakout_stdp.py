@@ -1,3 +1,7 @@
+from functools import partial
+
+import torch
+
 from bindsnet.encoding import bernoulli
 from bindsnet.environment import GymEnvironment
 from bindsnet.learning import MSTDP
@@ -42,7 +46,7 @@ environment.reset()
 environment_pipeline = EnvironmentPipeline(
     network,
     environment,
-    encoding=bernoulli,
+    encoding=partial(bernoulli, spike_dtype=torch.bool),
     action_function=select_softmax,
     output="Output Layer",
     time=100,
