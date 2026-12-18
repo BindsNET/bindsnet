@@ -1,6 +1,54 @@
+import os
+import sys
+import warnings
 from typing import Optional
 
 import torch
+
+_ENCODING_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _caller_stacklevel() -> int:
+    # language=rst
+    """
+    ``stacklevel`` for a warning raised in :func:`_spike_dtype` that points at the
+    first caller outside ``bindsnet/encoding`` (so ``Encoder.__call__`` and the
+    loaders are skipped and the user's own line is reported).
+    """
+    level, frame = 2, sys._getframe(2)
+    while frame is not None and os.path.abspath(frame.f_code.co_filename).startswith(
+        _ENCODING_DIR + os.sep
+    ):
+        frame, level = frame.f_back, level + 1
+    return level
+
+
+def _spike_dtype(spike_dtype: Optional[torch.dtype], name: str) -> torch.dtype:
+    # language=rst
+    """
+    Resolve the ``spike_dtype`` argument of the spike encoders.
+
+    ``None`` keeps the old ``torch.uint8`` output and warns that the default becomes
+    ``torch.bool`` in BindsNET 0.4.0 (deprecated in 0.3.6). Spike values are the same
+    with either type; only arithmetic on the returned tensor differs.
+    """
+    if spike_dtype is None:
+        warnings.warn(
+            f"bindsnet.encoding.{name} returns torch.uint8 spikes by default; "
+            "from BindsNET 0.4.0 the default becomes torch.bool (deprecated in 0.3.6). "
+            "With torch.bool, `1 - spikes` raises an error and `spikes + spikes` is a "
+            "logical OR, not a count. Pass spike_dtype=torch.bool to use the new type "
+            "now, or spike_dtype=torch.uint8 to keep the old one and silence this "
+            "warning.",
+            FutureWarning,
+            stacklevel=_caller_stacklevel(),
+        )
+        return torch.uint8
+    if spike_dtype not in (torch.bool, torch.uint8):
+        raise ValueError(
+            f"spike_dtype must be torch.bool or torch.uint8, not {spike_dtype}"
+        )
+    return spike_dtype
 
 
 def single(
@@ -9,6 +57,7 @@ def single(
     dt: float = 1.0,
     sparsity: float = 0.5,
     device="cpu",
+    spike_dtype: Optional[torch.dtype] = None,
     **kwargs,
 ) -> torch.Tensor:
     # language=rst
@@ -22,15 +71,19 @@ def single(
     :param dt: Simulation time step.
     :param sparsity: Sparsity of the input representation. 0 for no spikes and 1 for all
         spikes.
+    :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
+        ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
+        default becomes ``torch.bool`` in 0.4.0.
     :return: Tensor of shape ``[time, n_1, ..., n_k]``.
     """
+    spike_dtype = _spike_dtype(spike_dtype, "single")
     time = int(time / dt)
     shape = list(datum.shape)
     datum = torch.tensor(datum, device=device)
     quantile = torch.quantile(datum, 1 - sparsity)
     s = torch.zeros([time, *shape], device=device)
     s[0] = torch.where(datum > quantile, torch.ones(shape), torch.zeros(shape))
-    return torch.Tensor(s).byte()
+    return s.to(spike_dtype)
 
 
 def repeat(datum: torch.Tensor, time: int, dt: float = 1.0, **kwargs) -> torch.Tensor:
@@ -52,6 +105,7 @@ def bernoulli(
     time: Optional[int] = None,
     dt: float = 1.0,
     device="cpu",
+    spike_dtype: Optional[torch.dtype] = None,
     **kwargs,
 ) -> torch.Tensor:
     # language=rst
@@ -63,12 +117,16 @@ def bernoulli(
     :param datum: Tensor of shape ``[n_1, ..., n_k]``.
     :param time: Length of Bernoulli spike train per input variable.
     :param dt: Simulation time step.
+    :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
+        ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
+        default becomes ``torch.bool`` in 0.4.0.
     :return: Tensor of shape ``[time, n_1, ..., n_k]`` of Bernoulli-distributed spikes.
 
     Keyword arguments:
 
     :param float max_prob: Maximum probability of spike per Bernoulli trial.
     """
+    spike_dtype = _spike_dtype(spike_dtype, "bernoulli")
     # Setting kwargs.
     max_prob = kwargs.get("max_prob", 1.0)
 
@@ -93,7 +151,7 @@ def bernoulli(
         spikes = torch.bernoulli(max_prob * datum.repeat([time, 1]))
         spikes = spikes.view(time, *shape)
 
-    return spikes.byte()
+    return spikes.to(spike_dtype)
 
 
 def poisson(
@@ -102,6 +160,7 @@ def poisson(
     dt: float = 1.0,
     device="cpu",
     approx=False,
+    spike_dtype: Optional[torch.dtype] = None,
     **kwargs,
 ) -> torch.Tensor:
     # language=rst
@@ -116,8 +175,12 @@ def poisson(
     :param dt: Simulation time step.
     :param device: target destination of poisson spikes.
     :param approx: Bool: use alternate faster, less accurate computation.
+    :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
+        ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
+        default becomes ``torch.bool`` in 0.4.0.
     :return: Tensor of shape ``[time, n_1, ..., n_k]`` of Poisson-distributed spikes.
     """
+    spike_dtype = _spike_dtype(spike_dtype, "poisson")
     assert (datum >= 0).all(), "Inputs must be non-negative"
 
     # Get shape and size of data.
@@ -131,7 +194,7 @@ def poisson(
         x = torch.pow(x, (datum * 0.11 + 5) / 50)
         y = torch.tensor(x < 0.6, dtype=torch.bool, device=device)
 
-        return y.view(time, *shape).byte()
+        return y.view(time, *shape).to(spike_dtype)
     else:
         # Compute firing rates in seconds as function of data intensity,
         # accounting for simulation time step.
@@ -149,7 +212,7 @@ def poisson(
         times[times >= time + 1] = 0
 
         # Create tensor of spikes.
-        spikes = torch.zeros(time + 1, size, device=device).byte()
+        spikes = torch.zeros(time + 1, size, device=device, dtype=spike_dtype)
         spikes[times, torch.arange(size)] = 1
         spikes = spikes[1:]
 
@@ -157,7 +220,12 @@ def poisson(
 
 
 def rank_order(
-    datum: torch.Tensor, time: int, dt: float = 1.0, device="cpu", **kwargs
+    datum: torch.Tensor,
+    time: int,
+    dt: float = 1.0,
+    device="cpu",
+    spike_dtype: Optional[torch.dtype] = None,
+    **kwargs,
 ) -> torch.Tensor:
     # language=rst
     """
@@ -167,8 +235,12 @@ def rank_order(
     :param datum: Tensor of shape ``[n_samples, n_1, ..., n_k]``.
     :param time: Length of rank order-encoded spike train per input variable.
     :param dt: Simulation time step.
+    :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
+        ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
+        default becomes ``torch.bool`` in 0.4.0.
     :return: Tensor of shape ``[time, n_1, ..., n_k]`` of rank order-encoded spikes.
     """
+    spike_dtype = _spike_dtype(spike_dtype, "rank_order")
     assert (datum >= 0).all(), "Inputs must be non-negative"
 
     shape, size = datum.shape, datum.numel()
@@ -184,7 +256,7 @@ def rank_order(
 
     # Create spike times tensor (one spike per neuron whose time lies in
     # ``(0, time)``; vectorised form of the per-neuron loop).
-    spikes = torch.zeros(time, size, device=device).byte()
+    spikes = torch.zeros(time, size, device=device, dtype=spike_dtype)
     fire = (times > 0) & (times < time)
     idx = fire.nonzero(as_tuple=False).squeeze(1)
     spikes[(times[fire] - 1).to(device), idx.to(device)] = 1

@@ -145,7 +145,11 @@ def runSimulator(net, env, spikes, episodes, gran=100, rfname="", pfname=""):
 
             # Place the observations into the inputs.
             obs = obs.unsqueeze(0)
-            inputs = {LAYER1: poisson(obs * 5e2, gran, dt, device=DEVICE)}
+            inputs = {
+                LAYER1: poisson(
+                    obs * 5e2, gran, dt, device=DEVICE, spike_dtype=torch.bool
+                )
+            }
             if DEVICE == "cuda":
                 inputs = {k: v.cuda() for k, v in inputs.items()}
 

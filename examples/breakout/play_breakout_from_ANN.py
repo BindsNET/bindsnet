@@ -1,4 +1,5 @@
 import argparse
+from functools import partial
 from typing import Iterable, Optional, Union
 
 import torch
@@ -99,7 +100,7 @@ environment.reset()
 pipeline = EnvironmentPipeline(
     network,
     environment,
-    encoding=poisson,
+    encoding=partial(poisson, spike_dtype=torch.bool),
     encode_factor=50,
     action_function=select_highest,
     percent_of_random_action=0.05,

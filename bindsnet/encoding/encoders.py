@@ -45,6 +45,12 @@ class SingleEncoder(Encoder):
         :param dt: Simulation time step.
         :param sparsity: Sparsity of the input representation. 0 for no spikes and 1 for
             all spikes.
+
+        Keyword arguments:
+
+        :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
+            ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
+            default becomes ``torch.bool`` in 0.4.0.
         """
         super().__init__(time, dt=dt, sparsity=sparsity, **kwargs)
 
@@ -79,6 +85,9 @@ class BernoulliEncoder(Encoder):
         Keyword arguments:
 
         :param float max_prob: Maximum probability of spike per time step.
+        :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
+            ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
+            default becomes ``torch.bool`` in 0.4.0.
         """
         super().__init__(time, dt=dt, **kwargs)
 
@@ -96,6 +105,11 @@ class PoissonEncoder(Encoder):
         :param dt: Simulation time step.
         :param approx: Bool: use alternate faster, less accurate computation.
 
+        Keyword arguments:
+
+        :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
+            ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
+            default becomes ``torch.bool`` in 0.4.0.
         """
         super().__init__(time, dt=dt, approx=approx, **kwargs)
 
@@ -111,6 +125,12 @@ class RankOrderEncoder(Encoder):
 
         :param time: Length of RankOrder spike train per input variable.
         :param dt: Simulation time step.
+
+        Keyword arguments:
+
+        :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
+            ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
+            default becomes ``torch.bool`` in 0.4.0.
         """
         super().__init__(time, dt=dt, **kwargs)
 

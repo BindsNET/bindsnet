@@ -38,7 +38,11 @@ def run_once(n, time, dt, device):
     )
     network.to(device)
     rates = torch.rand(n) * 100.0  # Hz
-    inputs = {"X": poisson(datum=rates, time=time, dt=dt, device=device)}
+    inputs = {
+        "X": poisson(
+            datum=rates, time=time, dt=dt, device=device, spike_dtype=torch.uint8
+        )
+    }
     sync()
     t1 = perf_counter()
     network.run(inputs=inputs, time=time)

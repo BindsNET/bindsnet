@@ -1,4 +1,5 @@
 import argparse
+from functools import partial
 
 import torch
 
@@ -100,7 +101,7 @@ environment.reset()
 pipeline = EnvironmentPipeline(
     network,
     environment,
-    encoding=bernoulli,
+    encoding=partial(bernoulli, spike_dtype=torch.bool),
     history_length=1,
     delta=1,
     time=100,

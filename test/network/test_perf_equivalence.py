@@ -877,3 +877,95 @@ def test_mcc_mstdpet_sparse_copies_learn_like_dense():
     assert not torch.equal(dense, torch.full_like(dense, 0.5))
     for copy in copies:
         assert torch.allclose(copy, dense, rtol=1e-6, atol=1e-7)
+
+
+def _dtype_net(rule, kind):
+    torch.manual_seed(42)
+    net = Network(dt=1.0, batch_size=2)
+    if kind == "conv2d":
+        net.add_layer(Input(shape=[1, 8, 8], traces=True), "in")
+        net.add_layer(LIFNodes(shape=[2, 6, 6], traces=True), "out")
+        conn = Conv2dConnection(
+            net.layers["in"],
+            net.layers["out"],
+            kernel_size=3,
+            n_filters=2,
+            update_rule=rule,
+            nu=(1e-2, 1e-2),
+            wmin=-10.0,
+            wmax=10.0,
+        )
+        conn.w.data = 3.0 * torch.rand_like(conn.w)
+        net.add_connection(conn, "in", "out")
+        return net, conn, lambda: conn.w, [1, 8, 8]
+    net.add_layer(Input(n=30, traces=True), "in")
+    net.add_layer(LIFNodes(n=10, traces=True), "out")
+    if kind == "mcc":
+        weight = Weight(
+            "w",
+            2.0 * torch.rand(30, 10),
+            range=[-10.0, 10.0],
+            nu=(1e-2, 1e-2),
+            learning_rule=rule,
+        )
+        conn = MulticompartmentConnection(
+            net.layers["in"], net.layers["out"], device="cpu", pipeline=[weight]
+        )
+        net.add_connection(conn, "in", "out")
+        return net, conn, lambda: weight.value, [30]
+    conn = Connection(
+        net.layers["in"],
+        net.layers["out"],
+        w=2.0 * torch.rand(30, 10),
+        update_rule=rule,
+        nu=(1e-2, 1e-2),
+        wmin=-10.0,
+        wmax=10.0,
+    )
+    net.add_connection(conn, "in", "out")
+    return net, conn, lambda: conn.w, [30]
+
+
+@pytest.mark.parametrize(
+    "rule, kind",
+    [
+        (PostPre, "dense"),
+        (WeightDependentPostPre, "dense"),
+        (Hebbian, "dense"),
+        (MSTDP, "dense"),
+        (MSTDPET, "dense"),
+        (PostPre, "conv2d"),
+        (MCC_learning.PostPre, "mcc"),
+    ],
+)
+def test_input_dtype_weight_equivalence(rule, kind):
+    """The same 0/1 input as uint8, bool or float32 gives bit-identical weights,
+    output spikes and voltages (users pass all three; encoders return uint8 or bool
+    depending on ``spike_dtype``)."""
+    torch.manual_seed(0)
+    base_input = torch.rand(40, 2, *_dtype_net(rule, kind)[3]) > 0.5
+    kw = {"reward": 0.7} if rule in (MSTDP, MSTDPET) else {}
+    results = {}
+    for dtype in (torch.uint8, torch.bool, torch.float32):
+        net, conn, weights, _ = _dtype_net(rule, kind)
+        w0 = weights().clone()
+        n_spikes = 0
+        for t in range(40):
+            net.run(inputs={"in": base_input[t : t + 1].to(dtype)}, time=1, **kw)
+            n_spikes += int(net.layers["out"].s.sum())
+        results[dtype] = (weights().clone(), net.layers["out"].v.clone())
+        assert n_spikes > 0, "output never spiked: the comparison would be empty"
+        assert not torch.equal(weights(), w0), "weights never changed"
+    for dtype in (torch.bool, torch.float32):
+        assert torch.equal(results[dtype][0], results[torch.uint8][0])
+        assert torch.equal(results[dtype][1], results[torch.uint8][1])
+
+
+def test_input_passes_real_values_unchanged():
+    """Input.forward passes real-valued tensors through without casting (conversion
+    from ANNs and RepeatEncoder feed real values into Input)."""
+    inp = Input(n=4)
+    x = torch.tensor([[0.25, -1.5, 0.0, 3.75]], dtype=torch.float32)
+    inp.forward(x)
+    assert inp.s.dtype == torch.float32
+    assert torch.equal(inp.s, x)

@@ -110,7 +110,7 @@ network.add_monitor(inh_voltage_monitor, name="inh_voltage")
 
 # Load MNIST data.
 dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     None,
     root=os.path.join("..", "..", "data", "MNIST"),
     download=True,
@@ -254,7 +254,7 @@ print("Testing....\n")
 
 # Load MNIST data.
 test_dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     None,
     root=os.path.join("..", "..", "data", "MNIST"),
     download=True,

@@ -120,7 +120,7 @@ if gpu:
 
 # Load MNIST data.
 dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     None,
     "../../data/MNIST",
     download=True,
@@ -324,7 +324,7 @@ print("\nTraining complete.\n")
 
 # Load MNIST data.
 test_dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     None,
     root=os.path.join(ROOT_DIR, "data", "MNIST"),
     download=True,

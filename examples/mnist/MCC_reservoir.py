@@ -124,7 +124,7 @@ if gpu:
 
 ### MNIST ###
 dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     None,
     root=os.path.join("../../test", "..", "data", "MNIST"),
     download=True,

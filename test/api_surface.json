@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "Sub-features get no-op prime_feature/update/normalize/reset_state_variables (they broke MulticompartmentConnection); MeanField gets an optional name (it had none) and initialize_value",
-  "date": "2026-10-28",
-  "commit": "c5ee6e9",
+  "reason": "spike encoders single, bernoulli, poisson, rank_order gain spike_dtype (deprecation path to torch.bool in 0.4.0, PR #801)",
+  "date": "2026-12-18",
+  "commit": "eb42c65",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -21,6 +21,11 @@
    "date": "2026-10-28",
    "commit": "c5ee6e9",
    "reason": "Sub-features get no-op prime_feature/update/normalize/reset_state_variables (they broke MulticompartmentConnection); MeanField gets an optional name (it had none) and initialize_value"
+  },
+  {
+   "date": "2026-12-18",
+   "commit": "eb42c65",
+   "reason": "spike encoders single, bernoulli, poisson, rank_order gain spike_dtype (deprecation path to torch.bool in 0.4.0, PR #801)"
   }
  ],
  "surface": {
@@ -134,11 +139,11 @@
   "bindsnet.encoding.encoders.RankOrderEncoder": "(time, dt=1.0, **kwargs)",
   "bindsnet.encoding.encoders.RepeatEncoder": "(time, dt=1.0, **kwargs)",
   "bindsnet.encoding.encoders.SingleEncoder": "(time, dt=1.0, sparsity=0.5, **kwargs)",
-  "bindsnet.encoding.encodings.bernoulli": "(datum, time=None, dt=1.0, device='cpu', **kwargs)",
-  "bindsnet.encoding.encodings.poisson": "(datum, time, dt=1.0, device='cpu', approx=False, **kwargs)",
-  "bindsnet.encoding.encodings.rank_order": "(datum, time, dt=1.0, device='cpu', **kwargs)",
+  "bindsnet.encoding.encodings.bernoulli": "(datum, time=None, dt=1.0, device='cpu', spike_dtype=None, **kwargs)",
+  "bindsnet.encoding.encodings.poisson": "(datum, time, dt=1.0, device='cpu', approx=False, spike_dtype=None, **kwargs)",
+  "bindsnet.encoding.encodings.rank_order": "(datum, time, dt=1.0, device='cpu', spike_dtype=None, **kwargs)",
   "bindsnet.encoding.encodings.repeat": "(datum, time, dt=1.0, **kwargs)",
-  "bindsnet.encoding.encodings.single": "(datum, time, dt=1.0, sparsity=0.5, device='cpu', **kwargs)",
+  "bindsnet.encoding.encodings.single": "(datum, time, dt=1.0, sparsity=0.5, device='cpu', spike_dtype=None, **kwargs)",
   "bindsnet.encoding.loaders.bernoulli_loader": "(data, time=None, dt=1.0, **kwargs)",
   "bindsnet.encoding.loaders.poisson_loader": "(data, time, dt=1.0, **kwargs)",
   "bindsnet.encoding.loaders.rank_order_loader": "(data, time, dt=1.0, **kwargs)",

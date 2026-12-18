@@ -95,7 +95,7 @@ if gpu:
 # Get MNIST training images and labels.
 # Load MNIST data.
 dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     None,
     root=os.path.join("..", "..", "data", "MNIST"),
     download=True,
@@ -227,7 +227,7 @@ for epoch, _ in pbar:
 # Run same simulation on reservoir with the held-out MNIST test set
 # (see training section for intuition)
 test_dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt),
+    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
     None,
     root=os.path.join("..", "..", "data", "MNIST"),
     download=True,
