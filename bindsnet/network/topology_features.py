@@ -813,6 +813,7 @@ class Degradation(AbstractFeature):
         value: Union[torch.Tensor, float, int] = None,
         value_dtype: torch.dtype = torch.float32,
         degrade_function: callable = None,
+        *,
         sparse: Optional[bool] = False,
         batch_size: int = 1,
     ) -> None:

@@ -378,3 +378,15 @@ def test_load_still_rejects_other_sparse_shapes():
         state["in_to_out.feature.w"] = wrong
         with pytest.raises(RuntimeError, match="size mismatch for .*feature.w"):
             net.load_state_dict(state)
+
+
+def test_degradation_flags_by_keyword_only():
+    """``parent_feature`` stood before ``sparse``. A call that still passes it by position
+    must fail, not read it as ``sparse``.
+
+    Caught: ``sparse`` and ``batch_size`` accepted by position.
+    """
+    v = torch.rand(6, 4)
+    with pytest.raises(TypeError):
+        tf.Degradation("d", v, torch.float32, None, None, True)
+    assert tf.Degradation("d", v, sparse=True).value.is_sparse

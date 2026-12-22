@@ -122,8 +122,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `bindsnet/learning/`, `SECURITY.md` and `CONTRIBUTING.md`.
 
 ### Removed
-- The `parent_feature` argument of the `Degradation` feature. It raised an error in every
-  use: `Degradation` is not among the features that can be linked.
+- The `parent_feature` argument of the `Degradation` feature. It raised an error for every
+  parent: `Degradation` is not among the features that can be linked. Leave out
+  `parent_feature=None`, and give `sparse` and `batch_size` by name.
 
 ### Fixed
 - The `AI statement` check now counts only a box a reviewer can see: a box ticked inside
