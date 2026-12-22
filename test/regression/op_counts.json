@@ -3,8 +3,8 @@
   "torch": "2.14.1+cu130",
   "python": "3.11.9",
   "date": "2026-12-22",
-  "commit": "8881c41f2e3f07b0d94c3aed9329ffa41487a66e+uncommitted bindsnet code changes",
-  "reason": "feature normalization takes the absolute value first, as the old connections do (one more operation per normalize)"
+  "commit": "9deb66c94e2cd2e86072906dbbc8246bac57181e+uncommitted bindsnet code changes",
+  "reason": "feature normalization takes the absolute value first, as the old connections do (one more operation per normalize). The neuron layers are back to their earlier counts: Network.run copies the caller's input instead"
  },
  "excluded": {},
  "totals": {
@@ -215,8 +215,7 @@
    "aten::clone": 1,
    "aten::ge.Tensor": 1,
    "aten::gt.Scalar": 1,
-   "aten::masked_fill.Scalar": 1,
-   "aten::masked_fill_.Scalar": 1,
+   "aten::masked_fill_.Scalar": 2,
    "aten::masked_fill_.Tensor": 2,
    "aten::mul_.Tensor": 2,
    "aten::sub_.Tensor": 1
@@ -226,8 +225,7 @@
    "aten::clone": 1,
    "aten::ge.Tensor": 1,
    "aten::gt.Scalar": 1,
-   "aten::masked_fill.Scalar": 1,
-   "aten::masked_fill_.Scalar": 1,
+   "aten::masked_fill_.Scalar": 2,
    "aten::masked_fill_.Tensor": 2,
    "aten::mul_.Tensor": 2,
    "aten::sub_.Tensor": 1
@@ -355,8 +353,8 @@
   },
   "nodes.IzhikevichNodes_forward.b1": {
    "aten::_local_scalar_dense": 1,
-   "aten::add.Tensor": 8,
-   "aten::add_.Tensor": 3,
+   "aten::add.Tensor": 7,
+   "aten::add_.Tensor": 4,
    "aten::any": 1,
    "aten::cat": 1,
    "aten::clone": 1,
@@ -375,8 +373,8 @@
   },
   "nodes.IzhikevichNodes_forward.b4": {
    "aten::_local_scalar_dense": 1,
-   "aten::add.Tensor": 8,
-   "aten::add_.Tensor": 3,
+   "aten::add.Tensor": 7,
+   "aten::add_.Tensor": 4,
    "aten::any": 1,
    "aten::cat": 1,
    "aten::clone": 1,
@@ -397,7 +395,7 @@
    "aten::add_.Tensor": 2,
    "aten::ge.Tensor": 1,
    "aten::gt.Scalar": 1,
-   "aten::masked_fill.Scalar": 1,
+   "aten::masked_fill_.Scalar": 1,
    "aten::masked_fill_.Tensor": 3,
    "aten::mul_.Tensor": 2,
    "aten::sub_.Tensor": 2
@@ -406,7 +404,7 @@
    "aten::add_.Tensor": 2,
    "aten::ge.Tensor": 1,
    "aten::gt.Scalar": 1,
-   "aten::masked_fill.Scalar": 1,
+   "aten::masked_fill_.Scalar": 1,
    "aten::masked_fill_.Tensor": 3,
    "aten::mul_.Tensor": 2,
    "aten::sub_.Tensor": 2
@@ -704,7 +702,7 @@
    "aten::index_put_": 1,
    "aten::le.Scalar": 1,
    "aten::lift_fresh": 1,
-   "aten::masked_fill.Scalar": 1,
+   "aten::masked_fill_.Scalar": 1,
    "aten::masked_fill_.Tensor": 6,
    "aten::mm": 3,
    "aten::mul.Tensor": 5,
@@ -733,7 +731,7 @@
    "aten::index_put_": 1,
    "aten::le.Scalar": 1,
    "aten::lift_fresh": 1,
-   "aten::masked_fill.Scalar": 1,
+   "aten::masked_fill_.Scalar": 1,
    "aten::masked_fill_.Tensor": 6,
    "aten::mm": 3,
    "aten::mul.Tensor": 5,
@@ -776,6 +774,13 @@
    "date": "2026-12-22",
    "commit": "8881c41f2e3f07b0d94c3aed9329ffa41487a66e+uncommitted bindsnet code changes",
    "reason": "feature normalization takes the absolute value first, as the old connections do (one more operation per normalize)"
+  },
+  {
+   "torch": "2.14.1+cu130",
+   "python": "3.11.9",
+   "date": "2026-12-22",
+   "commit": "9deb66c94e2cd2e86072906dbbc8246bac57181e+uncommitted bindsnet code changes",
+   "reason": "feature normalization takes the absolute value first, as the old connections do (one more operation per normalize). The neuron layers are back to their earlier counts: Network.run copies the caller's input instead"
   }
  ]
 }

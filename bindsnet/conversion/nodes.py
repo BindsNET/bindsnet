@@ -173,5 +173,4 @@ class PassThroughNodes(nodes.Nodes):
         """
         Resets relevant state variables.
         """
-        # A new tensor: ``s`` is the last step of the caller's input.
-        self.s = torch.zeros_like(self.s)
+        self.s.zero_()

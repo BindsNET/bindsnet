@@ -32,19 +32,22 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   weights never changed, with any learning rule. (`Hebbian` had a second fault with the
   same effect.) Affects every network that sets the option together with a learning
   rule. To get the old numbers, leave out the learning rule.
-- `Network.reset_state_variables()` no longer erases the last time step of the tensor
-  that was given to `Network.run`, and `clamp` and `unclamp` on an `Input` layer no
-  longer write into it. `Input` and `PassThroughNodes` layers use the caller's tensor
-  without a copy, and both actions changed it in place. Affects code that uses an input
-  tensor again after a reset or after a clamped run, with old and multicompartment
-  connections alike: the second run saw a different input. To get the old numbers after
-  a reset, set the last time step of the input to zero before you use it again.
-- `LIFNodes`, `BoostedLIFNodes` and `IzhikevichNodes` no longer change the tensor given
-  to `Network.run` when the input goes straight to them, with no connection in between.
-  Before, the first two set it to zero wherever a neuron was refractory, and the third
-  added the current from its own neurons to it. Affects code that uses such a tensor
-  again after the run; the first run is unchanged. To get the old numbers, keep the
-  tensor as the old version left it and run that.
+- `Network.reset_state_variables()` no longer erases the last time step that was run from
+  the tensor given to `Network.run`, and `clamp` and `unclamp` on an `Input` layer no
+  longer write into it. `Input` layers use the caller's tensor without a copy, and these
+  actions changed it in place. Affects code that uses an input tensor again after a
+  reset or after a clamped run, or gives one tensor to two layers and clamps one of
+  them, with old and multicompartment connections alike. To get the old numbers after a
+  reset, set the last time step that was run to zero before you use the input again.
+- `Network.run` no longer lets a layer change the tensor given to it when the input goes
+  straight to that layer, with no connection in between. Before, `LIFNodes` and
+  `BoostedLIFNodes` set it to zero wherever a neuron was refractory, `IzhikevichNodes`
+  added the current from its own neurons to it, and `McCullochPitts` with `injects_v`
+  added the injected voltage. Affects code that uses such a tensor more than once: in a
+  later run, for two layers of one network, or as one frame repeated over time with
+  `expand`. The last two change the first run as well. The copy makes a run with such
+  input about 11 to 19% slower; networks that use `Input` layers are not slower. The old
+  numbers of a later run come back if you keep the tensor as the old version left it.
 - `norm` on a multicompartment feature now divides by the sum of the absolute values, as
   the old connection classes do. Before, it divided by the plain sum, so weights of
   mixed sign were scaled by a wrong and sometimes very large factor, and weights that

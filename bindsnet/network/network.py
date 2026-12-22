@@ -5,7 +5,7 @@ import torch
 
 from bindsnet.learning.reward import AbstractReward
 from bindsnet.network.monitors import AbstractMonitor
-from bindsnet.network.nodes import CSRMNodes, Nodes
+from bindsnet.network.nodes import AbstractInput, CSRMNodes, Nodes
 from bindsnet.network.topology import AbstractConnection
 
 
@@ -430,8 +430,11 @@ class Network(torch.nn.Module):
                 if l in inputs:
                     if l in current_inputs:
                         current_inputs[l] += inputs[l][t]
-                    else:
+                    elif isinstance(self.layers[l], AbstractInput):
                         current_inputs[l] = inputs[l][t]
+                    else:
+                        # The caller's own tensor, and the layer may write into it.
+                        current_inputs[l] = inputs[l][t].clone()
 
                 if one_step:
                     # Get input to this layer (one-step mode).
