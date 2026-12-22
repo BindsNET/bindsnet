@@ -441,7 +441,7 @@ class Hebbian(MCC_LearningRule):
 
         # Add polarities back to feature after updates
         if self.enforce_polarity:
-            self.feature_value = torch.abs(self.feature_value)
+            self.feature_value.abs_()
 
         batch_size = self.source.batch_size
 
@@ -469,7 +469,7 @@ class Hebbian(MCC_LearningRule):
 
         # Add polarities back to feature after updates
         if self.enforce_polarity:
-            self.feature_value = self.feature_value * self.polarities
+            self.feature_value *= self.polarities
 
         super().update()
 

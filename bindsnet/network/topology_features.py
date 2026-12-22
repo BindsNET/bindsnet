@@ -668,7 +668,8 @@ class Weight(AbstractFeature):
         if self.enforce_polarity:
             pos_mask = ~torch.logical_xor(self.value > 0, self.positive_mask)
             neg_mask = ~torch.logical_xor(self.value < 0, ~self.positive_mask)
-            self.value = self.value * torch.logical_or(pos_mask, neg_mask)
+            # In place: the learning rule holds this same tensor.
+            self.value *= torch.logical_or(pos_mask, neg_mask)
             self.value[~pos_mask] = 0.0001
             self.value[~neg_mask] = -0.0001
 

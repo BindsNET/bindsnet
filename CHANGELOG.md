@@ -27,6 +27,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   device. Affects code that calls the connection's `compute` itself and edits the
   pipeline between two calls. Code that only uses `Network.run` is not affected: each
   run ends with a normalization. To get the old numbers, leave out the edit.
+- `Weight(enforce_polarity=True)` now learns. Before, the option replaced the weight
+  tensor at every step while the learning rule went on changing the old one, so the
+  weights never changed, with any learning rule. (`Hebbian` had a second fault with the
+  same effect.) Affects every network that sets the option together with a learning
+  rule. To get the old numbers, leave out the learning rule.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and

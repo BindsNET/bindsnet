@@ -340,22 +340,12 @@ def test_decay_without_rule_today():
 POLARITY = {"low": 0.1, "twin_kw": {"enforce_polarity": True}}
 
 
-@_known_gap(
-    "Weight.compute replaces the feature's tensor when enforce_polarity is set, so "
-    "the rule updates a copy that nothing reads and the weights never change",
-    AssertionError,
-)
-@pytest.mark.parametrize("rule", [r for r in RULES if r != "NoOp"])
+@pytest.mark.parametrize("rule", RULES)
 def test_twin_matches_with_enforce_polarity(rule):
     """With a lower bound above zero no weight can change sign, so the option must
     not change anything."""
     tolerance = {"w_atol": 2e-6, "v_atol": 1e-4} if rule == "MSTDP" else {}
     _compare("dense", rule, **POLARITY, **tolerance)
-
-
-def test_enforce_polarity_without_learning():
-    """Pin for the frozen weights: the output itself is right."""
-    _compare("dense", "NoOp", **POLARITY)
 
 
 def _normalized_signed_weights():
