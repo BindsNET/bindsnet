@@ -133,3 +133,13 @@ def test_insert_pipeline_inserts_at_index():
     bias = tf.Bias("b", torch.rand(6, 4))
     conn.insert_pipeline(bias, 0)
     assert conn.pipeline[0] is bias and conn.feature_index["b"] is bias
+
+
+def test_connections_built_without_a_pipeline_do_not_share_one():
+    """Caught: ``pipeline=[]`` as the default, one list for every connection."""
+    conns = [
+        MulticompartmentConnection(Input(n=6), LIFNodes(n=4), device="cpu")
+        for _ in range(2)
+    ]
+    conns[0].append_pipeline(tf.Weight("w", torch.ones(6, 4)))
+    assert len(conns[0].pipeline) == 1 and conns[1].pipeline == []

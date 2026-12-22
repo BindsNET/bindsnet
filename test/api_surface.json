@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "spike encoders single, bernoulli, poisson, rank_order gain spike_dtype (deprecation path to torch.bool in 0.4.0, PR #801)",
-  "date": "2026-12-18",
-  "commit": "eb42c65",
+  "reason": "MulticompartmentConnection: pipeline defaults to None instead of a list shared by all connections",
+  "date": "2026-12-22",
+  "commit": "f094976",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -26,6 +26,11 @@
    "date": "2026-12-18",
    "commit": "eb42c65",
    "reason": "spike encoders single, bernoulli, poisson, rank_order gain spike_dtype (deprecation path to torch.bool in 0.4.0, PR #801)"
+  },
+  {
+   "date": "2026-12-22",
+   "commit": "f094976",
+   "reason": "MulticompartmentConnection: pipeline defaults to None instead of a list shared by all connections"
   }
  ],
  "surface": {
@@ -382,7 +387,7 @@
   "bindsnet.network.topology.MeanFieldConnection.normalize": "(self)",
   "bindsnet.network.topology.MeanFieldConnection.reset_state_variables": "(self)",
   "bindsnet.network.topology.MeanFieldConnection.update": "(self, **kwargs)",
-  "bindsnet.network.topology.MulticompartmentConnection": "(source, target, device, pipeline=[], manual_update=False, traces=False, sparse_compute=False, **kwargs)",
+  "bindsnet.network.topology.MulticompartmentConnection": "(source, target, device, pipeline=None, manual_update=False, traces=False, sparse_compute=False, **kwargs)",
   "bindsnet.network.topology.MulticompartmentConnection.compute": "(self, s)",
   "bindsnet.network.topology.MulticompartmentConnection.compute_window": "(self, s)",
   "bindsnet.network.topology.MulticompartmentConnection.normalize": "(self)",

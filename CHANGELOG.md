@@ -89,6 +89,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - The multicompartment `MSTDP` rule accepts a reward of shape `[batch, 1, 1]` (one per
   sample) or `[1, 1, 1]`, as its docstring says and as the old rule does. Before, it
   raised an error.
+- Two `MulticompartmentConnection`s built without a `pipeline` no longer share one list:
+  a feature appended to the first one also appeared in the second.
 
 ## [0.3.5] - 2026-10-29
 

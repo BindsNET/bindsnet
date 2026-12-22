@@ -506,7 +506,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         source: Nodes,
         target: Nodes,
         device: device,
-        pipeline: list = [],
+        pipeline: list = None,
         manual_update: bool = False,
         traces: bool = False,
         sparse_compute: bool = False,
