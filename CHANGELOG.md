@@ -58,6 +58,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `bindsnet/learning/`, `SECURITY.md` and `CONTRIBUTING.md`.
 
 ### Fixed
+- The `AI statement` check now counts only a box a reviewer can see: a box ticked inside
+  an HTML comment, a fenced code block, or outside the "AI assistance" section no longer
+  passes, and the section's heading must be present. Before, a box ticked inside a
+  hidden comment passed while the description showed no box ticked. Reported by
+  aeonframework. Tested by `test/test_ai_statement.py`.
 - The CUDA `test_transfer` tests in `test/network/test_nodes.py` and
   `test/network/test_connections.py` are reported as skipped on machines without a
   GPU; before, they returned early and were reported as passed.

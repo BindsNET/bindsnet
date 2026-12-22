@@ -22,6 +22,10 @@ jobs:
     steps:
       # The description is passed as an environment variable, never pasted into the
       # script, so text in it cannot run as code.
+      # Only what a reviewer sees counts: HTML comments and fenced code blocks are
+      # removed first, and only the "## AI assistance" section is read, so a box
+      # ticked where it does not show cannot pass the check.
+      # Tested by test/test_ai_statement.py.
       - name: Check the AI assistance section
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -29,11 +33,24 @@ jobs:
         run: |
           import os, re, sys
 
-          body = os.environ.get("PR_BODY") or ""
-          none = re.search(r"^- \[[xX]\] No AI tools were used", body, re.M)
-          used = re.search(r"^- \[[xX]\] AI tools were used, and I \(a human\) have read every changed line", body, re.M)
-          tools = re.search(r"^Tools used and for which parts:[ \t]*(\S.*)?$\n?((?:(?!^#).*\n?)*)", body, re.M)
-          described = bool(tools and ((tools.group(1) or "") + tools.group(2)).strip())
+          body = (os.environ.get("PR_BODY") or "").replace("\r\n", "\n")
+          # One left-to-right pass, so whichever starts first wins (a comment inside a
+          # fence shows as text). An unclosed comment or fence hides the rest, as on GitHub.
+          hidden = (r"<!--.*?(?:-->|\Z)"
+                    r"|^ {0,3}(`{3,}).*?(?:^ {0,3}\1`*[ \t]*$|\Z)"
+                    r"|^ {0,3}(~{3,}).*?(?:^ {0,3}\2~*[ \t]*$|\Z)")
+          body = re.sub(hidden, "", body, flags=re.S | re.M)
+          heading = re.search(r"^ {0,3}##[ \t]+AI assistance[ \t#]*$", body, re.M | re.I)
+          if not heading:
+              sys.exit("Keep the '## AI assistance' heading from the pull request template "
+                       "(see CONTRIBUTING.md, 'AI-assisted contributions').")
+          section = body[heading.end():]
+          end = re.search(r"^ {0,3}#{1,2}[ \t]", section, re.M)
+          section = section[:end.start()] if end else section
+          none = re.search(r"^- \[[xX]\] No AI tools were used", section, re.M)
+          used = re.search(r"^- \[[xX]\] AI tools were used, and I \(a human\) have read every changed line", section, re.M)
+          tools = re.search(r"^Tools used and for which parts:(.*)", section, re.M | re.S)
+          described = bool(tools and tools.group(1).strip())
           if bool(none) == bool(used):
               sys.exit("Tick exactly one box in the 'AI assistance' section of the pull request description "
                        "(see CONTRIBUTING.md, 'AI-assisted contributions').")
