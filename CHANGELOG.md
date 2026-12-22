@@ -45,6 +45,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   added the current from its own neurons to it. Affects code that uses such a tensor
   again after the run; the first run is unchanged. To get the old numbers, keep the
   tensor as the old version left it and run that.
+- `norm` on a multicompartment feature now divides by the sum of the absolute values, as
+  the old connection classes do. Before, it divided by the plain sum, so weights of
+  mixed sign were scaled by a wrong and sometimes very large factor, and weights that
+  were all negative changed sign. Affects features with `norm` and negative values.
+  Values that are all zero or positive are unchanged. The old numbers cannot be
+  restored with an option.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and

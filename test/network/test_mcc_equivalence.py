@@ -358,18 +358,6 @@ def _normalized_signed_weights():
     return w0, w_old(), w_new()
 
 
-@_known_gap(
-    "the old class divides a column by the sum of absolute weights, the feature by "
-    "the signed sum: weights in [-1, 1] normalized to 4 differ by up to 7.6",
-    AssertionError,
-)
 def test_twin_matches_normalization_of_signed_weights():
     _, w_old, w_new = _normalized_signed_weights()
     torch.testing.assert_close(w_new, w_old)
-
-
-def test_normalization_of_signed_weights_today():
-    """Pin for the signed-weight gap: both sides against their own formula."""
-    w0, w_old, w_new = _normalized_signed_weights()
-    torch.testing.assert_close(w_old, 4.0 * w0 / w0.abs().sum(0))
-    torch.testing.assert_close(w_new, 4.0 * w0 / w0.sum(0))

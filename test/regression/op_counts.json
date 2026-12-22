@@ -2,9 +2,9 @@
  "meta": {
   "torch": "2.14.1+cu130",
   "python": "3.11.9",
-  "date": "2026-10-28",
-  "commit": "fa0847d0091f654bec0256e6e8827c781284627a",
-  "reason": "Workloads added: one forward() of every Nodes class (only LIFNodes was counted), so an extra operation in any neuron step is caught"
+  "date": "2026-12-22",
+  "commit": "8881c41f2e3f07b0d94c3aed9329ffa41487a66e+uncommitted bindsnet code changes",
+  "reason": "feature normalization takes the absolute value first, as the old connections do (one more operation per normalize)"
  },
  "excluded": {},
  "totals": {
@@ -60,8 +60,8 @@
   "rule.Rmax.b4": 26,
   "rule.WeightDependentPostPre.b1": 35,
   "rule.WeightDependentPostPre.b4": 35,
-  "run.DiehlAndCook2015_784x100.b1": 75,
-  "run.DiehlAndCook2015_784x100.b16": 75
+  "run.DiehlAndCook2015_784x100.b1": 76,
+  "run.DiehlAndCook2015_784x100.b16": 76
  },
  "counts": {
   "mcc.DiehlAndCook.b1": {
@@ -215,7 +215,8 @@
    "aten::clone": 1,
    "aten::ge.Tensor": 1,
    "aten::gt.Scalar": 1,
-   "aten::masked_fill_.Scalar": 2,
+   "aten::masked_fill.Scalar": 1,
+   "aten::masked_fill_.Scalar": 1,
    "aten::masked_fill_.Tensor": 2,
    "aten::mul_.Tensor": 2,
    "aten::sub_.Tensor": 1
@@ -225,7 +226,8 @@
    "aten::clone": 1,
    "aten::ge.Tensor": 1,
    "aten::gt.Scalar": 1,
-   "aten::masked_fill_.Scalar": 2,
+   "aten::masked_fill.Scalar": 1,
+   "aten::masked_fill_.Scalar": 1,
    "aten::masked_fill_.Tensor": 2,
    "aten::mul_.Tensor": 2,
    "aten::sub_.Tensor": 1
@@ -353,8 +355,8 @@
   },
   "nodes.IzhikevichNodes_forward.b1": {
    "aten::_local_scalar_dense": 1,
-   "aten::add.Tensor": 7,
-   "aten::add_.Tensor": 4,
+   "aten::add.Tensor": 8,
+   "aten::add_.Tensor": 3,
    "aten::any": 1,
    "aten::cat": 1,
    "aten::clone": 1,
@@ -373,8 +375,8 @@
   },
   "nodes.IzhikevichNodes_forward.b4": {
    "aten::_local_scalar_dense": 1,
-   "aten::add.Tensor": 7,
-   "aten::add_.Tensor": 4,
+   "aten::add.Tensor": 8,
+   "aten::add_.Tensor": 3,
    "aten::any": 1,
    "aten::cat": 1,
    "aten::clone": 1,
@@ -395,7 +397,7 @@
    "aten::add_.Tensor": 2,
    "aten::ge.Tensor": 1,
    "aten::gt.Scalar": 1,
-   "aten::masked_fill_.Scalar": 1,
+   "aten::masked_fill.Scalar": 1,
    "aten::masked_fill_.Tensor": 3,
    "aten::mul_.Tensor": 2,
    "aten::sub_.Tensor": 2
@@ -404,7 +406,7 @@
    "aten::add_.Tensor": 2,
    "aten::ge.Tensor": 1,
    "aten::gt.Scalar": 1,
-   "aten::masked_fill_.Scalar": 1,
+   "aten::masked_fill.Scalar": 1,
    "aten::masked_fill_.Tensor": 3,
    "aten::mul_.Tensor": 2,
    "aten::sub_.Tensor": 2
@@ -690,6 +692,7 @@
   "run.DiehlAndCook2015_784x100.b1": {
    "aten::_local_scalar_dense": 3,
    "aten::_to_copy": 7,
+   "aten::abs": 1,
    "aten::add.Tensor": 1,
    "aten::add_.Tensor": 8,
    "aten::addmm_": 2,
@@ -701,7 +704,7 @@
    "aten::index_put_": 1,
    "aten::le.Scalar": 1,
    "aten::lift_fresh": 1,
-   "aten::masked_fill_.Scalar": 1,
+   "aten::masked_fill.Scalar": 1,
    "aten::masked_fill_.Tensor": 6,
    "aten::mm": 3,
    "aten::mul.Tensor": 5,
@@ -718,6 +721,7 @@
   "run.DiehlAndCook2015_784x100.b16": {
    "aten::_local_scalar_dense": 3,
    "aten::_to_copy": 7,
+   "aten::abs": 1,
    "aten::add.Tensor": 1,
    "aten::add_.Tensor": 8,
    "aten::addmm_": 2,
@@ -729,7 +733,7 @@
    "aten::index_put_": 1,
    "aten::le.Scalar": 1,
    "aten::lift_fresh": 1,
-   "aten::masked_fill_.Scalar": 1,
+   "aten::masked_fill.Scalar": 1,
    "aten::masked_fill_.Tensor": 6,
    "aten::mm": 3,
    "aten::mul.Tensor": 5,
@@ -765,6 +769,13 @@
    "date": "2026-10-28",
    "commit": "fa0847d0091f654bec0256e6e8827c781284627a",
    "reason": "Workloads added: one forward() of every Nodes class (only LIFNodes was counted), so an extra operation in any neuron step is caught"
+  },
+  {
+   "torch": "2.14.1+cu130",
+   "python": "3.11.9",
+   "date": "2026-12-22",
+   "commit": "8881c41f2e3f07b0d94c3aed9329ffa41487a66e+uncommitted bindsnet code changes",
+   "reason": "feature normalization takes the absolute value first, as the old connections do (one more operation per normalize)"
   }
  ]
 }

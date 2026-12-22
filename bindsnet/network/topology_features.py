@@ -276,19 +276,19 @@ class AbstractFeature(ABC):
     def normalize(self) -> None:
         # language=rst
         """
-        Normalize feature so each target neuron has sum of feature values equal to
-        ``self.norm``.
+        Normalize feature so each target neuron has a sum of absolute feature values
+        equal to ``self.norm``.
         """
 
         if self.norm is not None:
             if self.sparse:
-                abs_sum = self.value.sum(1).to_dense()
+                abs_sum = self.value.abs().sum(1).to_dense()
                 abs_sum[abs_sum == 0] = 1.0
                 abs_sum = abs_sum.unsqueeze(1).expand(-1, *self.value.shape[1:])
                 # In place: the learning rule holds this same tensor.
                 self.value.copy_(self.value * (self.norm / abs_sum))
             else:
-                abs_sum = self.value.sum(0).unsqueeze(0)
+                abs_sum = self.value.abs().sum(0).unsqueeze(0)
                 abs_sum[abs_sum == 0] = 1.0
                 self.value *= self.norm / abs_sum
 
