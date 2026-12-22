@@ -31,10 +31,6 @@ class AbstractFeature(ABC):
     # incoming spikes or is resampled per step must set this to ``False``.
     is_static = True
 
-    # Whether a sparse ``[source.n, target.n]`` value is stored ``batch_size`` times.
-    # One shared copy is enough, unless :meth:`compute` draws anew for each sample.
-    copy_per_sample = False
-
     @abstractmethod
     def __init__(
         self,
@@ -158,8 +154,7 @@ class AbstractFeature(ABC):
             return
 
         if len(self.value.shape) == 2:
-            copies = self.batch_size if self.copy_per_sample else 1
-            self.value = self.value.unsqueeze(0).repeat(copies, 1, 1)
+            self.value = self.value.unsqueeze(0)  # one copy, shared by the batch
 
         self.value = self.value.to_sparse()
         assert not getattr(
@@ -441,17 +436,18 @@ class Probability(AbstractFeature):
         )
 
     def sparse_bernoulli(self):
-        values = torch.bernoulli(self.value.values())
-        mask = values != 0
-        indices = self.value.indices()[:, mask]
-        non_zero = values[mask]
-        return torch.sparse_coo_tensor(indices, non_zero, self.value.size())
+        # A value shared by the batch is drawn from once for each sample.
+        draws = self.batch_size if self.value.size(0) == 1 else 1
+        values = torch.bernoulli(self.value.values().repeat(draws))
+        hits = values.nonzero().squeeze(1)
+        indices = self.value.indices()[:, hits % self.value._nnz()]
+        if draws > 1:
+            indices[0] = hits // self.value._nnz()
+        size = (self.value.size(0) * draws, *self.value.shape[1:])
+        return torch.sparse_coo_tensor(indices, values[hits], size)
 
     # Resampled every step; never cacheable.
     is_static = False
-
-    # Each sample of a sparse value has its own draw.
-    copy_per_sample = True
 
     def compute(self, s) -> Union[torch.Tensor, float, int]:
         # Factor: a fresh Bernoulli draw each step (resampled, never cached).

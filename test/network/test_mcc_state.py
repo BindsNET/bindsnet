@@ -214,17 +214,46 @@ def test_sparse_weight_is_stored_once():
 
 
 def test_sparse_probability_still_draws_per_sample():
-    """Each sample of a sparse ``Probability`` has its own draw, so it keeps one copy
-    per sample.
+    """A sparse ``Probability`` is stored once too, but each sample has its own draw: the
+    draws that one stored copy per sample gave.
 
-    Caught: storing it once (one draw shared by the batch).
+    Caught: one draw shared by the batch.
     """
-    torch.manual_seed(0)
-    p = tf.Probability("p", torch.full((6, 4), 0.5), sparse=True, batch_size=3)
+    value = 0.1 + 0.8 * torch.rand(6, 4, generator=torch.Generator().manual_seed(1))
+    p = tf.Probability("p", value, sparse=True, batch_size=3)
     _net([p], batch=3)
+    assert p.value.shape == (1, 6, 4)
+    torch.manual_seed(0)
+    draw = p.compute(None).to_dense()
+    torch.manual_seed(0)
+    assert torch.equal(draw, torch.bernoulli(value.repeat(3, 1, 1)))
+    assert not torch.equal(draw[0], draw[1])
+
+
+def test_linked_sparse_probability_draws_per_sample():
+    """Also when its value is that of a sparse ``Weight``, which is stored once.
+
+    Caught: one draw shared by the batch.
+    """
+    w = tf.Weight("w", torch.full((6, 4), 0.5), sparse=True, batch_size=3)
+    p = tf.Probability("p", parent_feature=w, sparse=True, batch_size=3)
+    _net([w, p], batch=3)
+    assert p.value is w.value
     draw = p.compute(None).to_dense()
     assert draw.shape == (3, 6, 4)
     assert not torch.equal(draw[0], draw[1])
+
+
+def test_sparse_probability_of_each_sample():
+    """A ``[batch, source, target]`` value gives each sample its own probabilities.
+
+    Caught: using the first sample's for all.
+    """
+    value = torch.stack([torch.ones(6, 4), torch.full((6, 4), 1e-6)])
+    p = tf.Probability("p", value, sparse=True, batch_size=2)
+    _net([p], batch=2)
+    draw = p.compute(None).to_dense()
+    assert draw[0].all() and not draw[1].any()
 
 
 def test_per_sample_sparse_weights():
@@ -257,14 +286,41 @@ def test_per_sample_sparse_weights():
         torch.testing.assert_close(change[b], change[0], rtol=0, atol=2e-6)
 
 
-@pytest.mark.parametrize("copies", ["identical", "different"])
-def test_load_sparse_weights_saved_with_one_copy_per_sample(copies):
-    """Networks saved before 0.4.0 hold one copy per sample. Identical copies become the
-    shared one; different copies are kept. Either way the network continues as the saved
-    one would, learning included.
+def test_weights_learn_from_every_sample_when_the_batch_grows():
+    """Built for one sample and run with three: sparse weights, and the average of the
+    last one update, learn as plain dense weights do.
 
-    Caught: refusing the shape; keeping the first copy only; replacing the tensor that
-    the learning rule holds.
+    Caught: the update of the first sample only.
+    """
+    value, x = 1.0 + torch.rand(6, 4), _spikes(20, batch=3)
+    learned = []
+    for sparse, average in ((False, 0), (True, 0), (False, 1), (True, 1)):
+        w = tf.Weight(
+            "w",
+            value.clone(),
+            range=[0, 10],
+            sparse=sparse,
+            nu=(1e-3, 2e-3),
+            learning_rule=MCC_learning.PostPre,
+            average_update=average,
+        )
+        net, _ = _net([w])
+        net.run(inputs={"in": x.clone()}, time=20)
+        learned.append(w.value.to_dense().reshape(6, 4) if sparse else w.value)
+    assert (learned[0] - value).abs().max() > 1e-2
+    for other in learned[1:]:
+        torch.testing.assert_close(other, learned[0])
+
+
+@pytest.mark.parametrize("copies", ["identical", "rounded", "different"])
+def test_load_sparse_weights_saved_with_one_copy_per_sample(copies):
+    """Networks saved before 0.4.0 hold one copy per sample. Identical copies, and copies
+    that normalization rounded differently (up to 1.6e-6 of the value after 2,000 runs),
+    become the shared one; different copies are kept. Either way the network continues as
+    the saved one would, learning included.
+
+    Caught: refusing the shape; keeping the first copy only; comparing bit for bit;
+    replacing the tensor that the learning rule holds.
     """
     batch, steps = 3, 20
     g = torch.Generator().manual_seed(4)
@@ -272,13 +328,16 @@ def test_load_sparse_weights_saved_with_one_copy_per_sample(copies):
     saved = one.repeat(batch, 1, 1)
     if copies == "different":
         saved[1:] += 0.5 * torch.rand(batch - 1, 6, 4, generator=g)
+    elif copies == "rounded":
+        saved[1:] *= 1 + 2e-6 * torch.rand(batch - 1, 6, 4, generator=g)
+        assert not torch.equal(saved[0], saved[1])
     source, _ = _sparse_net(saved, batch)  # an explicit value keeps its copies
     state = source.state_dict()
     assert state["in_to_out.feature.w"].shape == (batch, 6, 4)
 
     loaded, w = _sparse_net(torch.rand(6, 4), batch)
     loaded.load_state_dict(state)
-    assert w.value.shape[0] == (1 if copies == "identical" else batch)
+    assert w.value.shape[0] == (batch if copies == "different" else 1)
     assert w.learning_rule.feature_value is w.value
     x = _spikes(steps, batch=batch)
     for net in (source, loaded):
@@ -289,6 +348,23 @@ def test_load_sparse_weights_saved_with_one_copy_per_sample(copies):
     after = source.connections[("in", "out")].pipeline[0].value.to_dense()
     assert not torch.equal(after, saved)
     torch.testing.assert_close(w.value.to_dense().expand_as(after), after)
+
+
+def test_load_sparse_probability_saved_with_one_copy_per_sample():
+    """Also for a ``Probability``, linked or not.
+
+    Caught: refusing the shape.
+    """
+    one = 0.1 + 0.8 * torch.rand(6, 4)
+    p = tf.Probability("p", torch.rand(6, 4), sparse=True, batch_size=3)
+    child = tf.Probability("c", parent_feature=p, sparse=True, batch_size=3)
+    net, _ = _net([p, child], batch=3)
+    state = net.state_dict()
+    for name in ("p", "c"):
+        state[f"in_to_out.feature.{name}"] = one.repeat(3, 1, 1).to_sparse()
+    net.load_state_dict(state)
+    assert torch.equal(p.value.to_dense(), one[None])
+    assert torch.equal(child.value.to_dense(), one[None])
 
 
 def test_load_still_rejects_other_sparse_shapes():

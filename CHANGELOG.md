@@ -31,7 +31,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   tensor at every step while the learning rule went on changing the old one, so the
   weights never changed, with any learning rule. (`Hebbian` had a second fault with the
   same effect.) Affects every network that sets the option together with a learning
-  rule. To get the old numbers, leave out the learning rule.
+  rule, and a feature linked to such a weight when the weight has a `norm`. To get the
+  old numbers, leave out the learning rule, and `decay` if it is set. A network that was
+  pickled whole (`Network.save`) by an older version still does not learn after loading:
+  build it anew and load its `state_dict`.
 - `Network.reset_state_variables()` no longer erases the last time step that was run from
   the tensor given to `Network.run`, and `clamp` and `unclamp` on an `Input` layer no
   longer write into it. `Input` layers use the caller's tensor without a copy, and these
@@ -53,21 +56,27 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   mixed sign were scaled by a wrong and sometimes very large factor, and weights that
   were all negative changed sign. Affects features with `norm` and negative values.
   Values that are all zero or positive are unchanged. The old numbers cannot be
-  restored with an option.
+  restored with an option. With `norm_frequency="time step"` a step is about 4% slower
+  on a GPU and 10 to 15% on a CPU.
 - `decay` on a multicompartment feature without a learning rule is now applied: the
   values shrink by that fraction at every learning step, as `weight_decay` does on the
   old connections. Before, it was ignored. Affects features that set `decay` and no
-  `learning_rule`. Nothing changes while learning is off. To get the old numbers, leave
-  out `decay`.
+  `learning_rule`; a feature linked to a parent still ignores its own `decay`. Nothing
+  changes while learning is off, except with an `Updating` sub-feature, which runs any
+  rule at every step. A network pickled whole by an older version does not decay after
+  loading. To get the old numbers, leave out `decay`.
 - A sparse multicompartment feature given a `[source, target]` value stores it once,
-  whatever the batch size, instead of once per sample. The copies were always equal, so
-  results change only by rounding (about 1e-7), and memory and learning time no longer
-  grow with the batch size. What changes shape: the feature's `value`, its entry in
-  `state_dict` and a monitor on it are now `[1, source, target]`, not
-  `[batch, source, target]`. Saved networks still load: equal copies become one,
-  different ones are kept. For different weights per sample, pass a
-  `[batch, source, target]` value, as before. A sparse `Probability` keeps one copy per
-  sample, because each sample has its own random draw.
+  whatever the batch size, instead of once per sample. The copies were equal up to
+  rounding, so results change only by rounding (about 1e-7). A learning step is much
+  faster for batches (`PostPre`, 784 by 400, batch 64: 22 times on a GPU, 52 times on a
+  CPU), but it still builds the update of each sample, so its memory still grows with
+  the batch size. What changes shape: the feature's `value`, its entry in `state_dict`
+  and a monitor on it are now `[1, source, target]`, not `[batch, source, target]`. A
+  `state_dict` saved before still loads: copies that are equal up to rounding become
+  one, different ones are kept. For different values per sample, pass a
+  `[batch, source, target]` value, as before. A sparse `Probability` still draws
+  separately for each sample, `batch_size` times. A feature class of your own that draws
+  at random from a sparse value must now do the same.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and

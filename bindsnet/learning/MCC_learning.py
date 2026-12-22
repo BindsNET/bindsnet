@@ -37,7 +37,9 @@ def _reduce_batch(reduction, x: torch.Tensor) -> torch.Tensor:
     ``torch.squeeze`` (chosen for batch size 1) means a sum over a larger batch, as
     in the fused dense path; for one sample both are exact.
     """
-    return x.sum(0) if reduction is torch.squeeze else reduction(x, dim=0)
+    if reduction is not torch.squeeze:
+        return reduction(x, dim=0)
+    return x[0] if len(x) == 1 else x.sum(0)
 
 
 def _add_to_feature(value: torch.Tensor, update: torch.Tensor) -> None:
@@ -187,8 +189,9 @@ class NoOp(MCC_LearningRule):
         :param feature_value: The value that decays.
         :param decay: Fraction of the value lost at each learning step.
         """
-        self.feature_value = feature_value
-        self.decay = 1.0 - decay if decay else 1.0
+        if decay:
+            self.feature_value = feature_value
+            self.decay = 1.0 - decay
 
     def update(self, **kwargs) -> None:
         # language=rst
@@ -326,13 +329,16 @@ class PostPre(MCC_LearningRule):
 
                 if self.continues_update or self.average_buffer_index_pre == 0:
                     _add_to_feature(
-                        self.feature_value, -torch.mean(self.average_buffer_pre, dim=0)
+                        self.feature_value,
+                        torch.mean(self.average_buffer_pre, dim=0).neg_(),
                     )
             else:
                 if self.feature_value.is_sparse:
                     _add_to_feature(
                         self.feature_value,
-                        -_reduce_batch(self.reduction, torch.bmm(source_s, target_x)),
+                        _reduce_batch(
+                            self.reduction, torch.bmm(source_s, target_x)
+                        ).neg_(),
                     )
                 else:
                     self.feature_value -= self.reduction(

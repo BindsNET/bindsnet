@@ -594,7 +594,6 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             loaded.add(key)
             if (
                 extra is None
-                and not feature.copy_per_sample
                 and saved.is_sparse
                 and value.is_sparse
                 and saved.dim() == value.dim() == 3
@@ -602,9 +601,10 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 and saved.size(0) != value.size(0)
             ):
                 # Another number of copies: up to 0.3.5 a sparse value was saved once
-                # per sample. Equal copies become the shared one, others are kept.
+                # per sample. Copies that are equal, up to the rounding of their
+                # normalization, become the shared one. Others are kept.
                 copies = saved.to_dense()
-                if (copies == copies[:1]).all():
+                if torch.allclose(copies, copies[:1].expand_as(copies)):
                     copies = copies[:1]
                 # Through ``.data``: rules hold the same tensor.
                 value.data = copies.to(value.device, value.dtype).to_sparse()
