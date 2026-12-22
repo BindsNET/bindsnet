@@ -231,8 +231,10 @@ class Input(Nodes, AbstractInput):
 
         :param x: Inputs to the layer.
         """
-        # Set spike occurrences to input values.
-        self.s = x
+        # Set spike occurrences to input values. This is the caller's own tensor, so a
+        # clamp, which writes into the spikes, gets a copy.
+        clamped = self._clamp is not None or self._unclamp is not None
+        self.s = x.clone() if clamped else x
 
         super().forward(x)
 
@@ -241,6 +243,8 @@ class Input(Nodes, AbstractInput):
         """
         Resets relevant state variables.
         """
+        # A new tensor: ``s`` is the last step of the caller's input.
+        self.s = torch.zeros_like(self.s)
         super().reset_state_variables()
 
 

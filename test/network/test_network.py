@@ -1,7 +1,9 @@
 import os
 
 import pytest
+import torch
 
+from bindsnet.conversion.nodes import PassThroughNodes
 from bindsnet.network import Network, load
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input, LIFNodes
@@ -144,3 +146,32 @@ class TestNetwork:
         # Safe path refuses this file rather than mis-loading it.
         with pytest.raises(Exception):
             load(file_path, weights_only=True)
+
+
+@pytest.mark.parametrize("what", ["reset", "clamp", "unclamp"])
+@pytest.mark.parametrize("cls", [Input, PassThroughNodes])
+def test_the_callers_input_is_left_alone(cls, what):
+    """These layers use the caller's tensor as their spikes, without a copy. A reset, a
+    clamp and an unclamp must not write into it.
+
+    Caught: ``reset_state_variables`` zeroing ``s`` in place (it erased the last step of
+    the caller's input); ``clamp`` and ``unclamp`` writing into ``s``.
+    """
+    net = Network(dt=1.0)
+    net.add_layer(cls(n=4), "in")
+    net.add_monitor(Monitor(net.layers["in"], ["s"], time=6), "in")
+    x = torch.rand(6, 1, 4, generator=torch.Generator().manual_seed(0)) < 0.5
+    before = x.clone()
+    mask = torch.tensor([True, False, False, False])
+    net.run(
+        inputs={"in": x}, time=6, **({} if what == "reset" else {what: {"in": mask}})
+    )
+    recorded = net.monitors["in"].get("s").clone()
+    if what == "reset":
+        net.layers["in"].reset_state_variables()
+        assert not net.layers["in"].s.any()
+    assert torch.equal(x, before)
+    # The layer itself still follows the clamp (PassThroughNodes never applied one).
+    if what != "reset" and cls is Input:
+        assert (recorded[:, 0, 0] == (what == "clamp")).all()
+        assert torch.equal(recorded[..., 1:], before[..., 1:])

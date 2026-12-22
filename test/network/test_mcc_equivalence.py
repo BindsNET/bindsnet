@@ -134,7 +134,6 @@ def _run(built, rule, x, dt, reference=True):
     The reference side must learn. A twin that does not is left to the comparison.
     """
     net, weights = built
-    x = x.clone()  # a reset zeroes the last input step in the caller's tensor
     steps = len(x) // len(REWARDS)
     net.add_monitor(Monitor(net.layers["out"], ["s", "v"], time=steps), "out")
     start = weights().clone()

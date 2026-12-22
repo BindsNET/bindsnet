@@ -32,6 +32,13 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   weights never changed, with any learning rule. (`Hebbian` had a second fault with the
   same effect.) Affects every network that sets the option together with a learning
   rule. To get the old numbers, leave out the learning rule.
+- `Network.reset_state_variables()` no longer erases the last time step of the tensor
+  that was given to `Network.run`, and `clamp` and `unclamp` on an `Input` layer no
+  longer write into it. `Input` and `PassThroughNodes` layers use the caller's tensor
+  without a copy, and both actions changed it in place. Affects code that uses an input
+  tensor again after a reset or after a clamped run, with old and multicompartment
+  connections alike: the second run saw a different input. To get the old numbers after
+  a reset, set the last time step of the input to zero before you use it again.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
