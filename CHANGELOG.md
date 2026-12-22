@@ -122,6 +122,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   raised an error.
 - Two `MulticompartmentConnection`s built without a `pipeline` no longer share one list:
   a feature appended to the first one also appeared in the second.
+- A feature linked to another one with a direct call to `link` can be updated and reset.
+  Before, `link` gave it a rule class made for the old connections, and the next learning
+  step raised an error. Features linked with `parent_feature=` already worked.
 
 ## [0.3.5] - 2026-10-29
 

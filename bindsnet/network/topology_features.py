@@ -10,7 +10,6 @@ from torch import device
 from torch.nn import Parameter
 
 import bindsnet.learning
-from bindsnet.learning.learning import NoOp
 
 
 class AbstractFeature(ABC):
@@ -212,7 +211,6 @@ class AbstractFeature(ABC):
         # Check if feature is a child feature
         if self.parent_feature is not None:
             self.link(self.parent_feature)
-            self.learning_rule = NoOp(connection=connection)
             return
 
         # Check if values/norms are the correct shape
@@ -309,9 +307,12 @@ class AbstractFeature(ABC):
             parent_feature.is_primed
         ), f"Prime parent feature before linking: {parent_feature}"
 
+        # Note: DO NOT move NoOp to global; cyclical dependency
+        from ..learning.MCC_learning import NoOp
+
         # Link values, disable learning for this feature
         self.value = parent_feature.value
-        self.learning_rule = NoOp
+        self.learning_rule = NoOp()
 
     def assert_valid_range(self):
         # language=rst

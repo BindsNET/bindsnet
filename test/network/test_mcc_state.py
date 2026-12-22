@@ -167,3 +167,21 @@ def test_pipeline_edits_take_effect_at_once(edit):
         conn.remove_pipeline(halve)
     factor = 2.0 if edit == "remove" else 0.5
     assert torch.equal(conn.compute(s), factor * before)
+
+
+def test_linked_feature_has_a_working_rule():
+    """A feature that shares its parent's value gets a multicompartment ``NoOp``, also
+    when ``link`` is called directly.
+
+    Caught: ``link`` assigning the class ``bindsnet.learning.NoOp`` (update raised).
+    """
+    parent = tf.Probability("p", torch.full((6, 4), 0.5))
+    child = tf.Probability("c", parent_feature=parent)
+    other = tf.Probability("o", torch.full((6, 4), 0.25))
+    _net([parent, child, other])
+    other.link(parent)
+    for feature in (child, other):
+        assert feature.value is parent.value
+        assert isinstance(feature.learning_rule, MCC_learning.NoOp)
+        feature.update()
+        feature.reset_state_variables()
