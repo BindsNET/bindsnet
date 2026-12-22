@@ -64,7 +64,7 @@ class AbstractFeature(ABC):
         :param nu: Learning rate for the learning rule
         :param reduction: Method for reducing parameter updates along the minibatch
             dimension
-        :param decay: Constant multiple to decay weights by on each iteration
+        :param decay: Fraction of :code:`value` lost at each learning step, with or without a learning rule
         :param parent_feature: Parent feature to inherit :code:`value` from
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
@@ -412,7 +412,7 @@ class Probability(AbstractFeature):
         :param nu: Learning rate for the learning rule
         :param reduction: Method for reducing parameter updates along the minibatch
             dimension
-        :param decay: Constant multiple to decay weights by on each iteration
+        :param decay: Fraction of :code:`value` lost at each learning step, with or without a learning rule
         :param parent_feature: Parent feature to inherit :code:`value` from
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
@@ -634,7 +634,7 @@ class Weight(AbstractFeature):
         :param reduction: Method for reducing parameter updates along the minibatch
             dimension
         :param enforce_polarity: Will prevent synapses from changing signs if :code:`True`
-        :param decay: Constant multiple to decay weights by on each iteration
+        :param decay: Fraction of :code:`value` lost at each learning step, with or without a learning rule
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
 

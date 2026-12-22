@@ -174,22 +174,29 @@ class MCC_LearningRule(ABC):
 class NoOp(MCC_LearningRule):
     # language=rst
     """
-    Learning rule with no effect.
+    No learning: the feature only decays, if ``decay`` is set.
     """
 
-    def __init__(self, **args) -> None:
+    # Also the state of rules pickled before they were set in ``__init__``.
+    feature_value = None
+    decay = 1.0
+
+    def __init__(self, feature_value=None, decay: float = 0.0, **kwargs) -> None:
         # language=rst
         """
-        No operation done during runtime
+        :param feature_value: The value that decays.
+        :param decay: Fraction of the value lost at each learning step.
         """
-        pass
+        self.feature_value = feature_value
+        self.decay = 1.0 - decay if decay else 1.0
 
     def update(self, **kwargs) -> None:
         # language=rst
         """
-        No operation done during runtime
+        Apply the decay. Without one nothing is done, and nothing is written.
         """
-        pass
+        if self.decay != 1.0:
+            self.feature_value *= self.decay
 
     def reset_state_variables(self) -> None:
         # language=rst

@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "MulticompartmentConnection: pipeline defaults to None instead of a list shared by all connections",
+  "reason": "MCC_learning.NoOp takes feature_value and decay, and applies the decay",
   "date": "2026-12-22",
-  "commit": "f094976",
+  "commit": "2e31e3e",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -31,6 +31,11 @@
    "date": "2026-12-22",
    "commit": "f094976",
    "reason": "MulticompartmentConnection: pipeline defaults to None instead of a list shared by all connections"
+  },
+  {
+   "date": "2026-12-22",
+   "commit": "2e31e3e",
+   "reason": "MCC_learning.NoOp takes feature_value and decay, and applies the decay"
   }
  ],
  "surface": {
@@ -202,7 +207,7 @@
   "bindsnet.learning.MCC_learning.MSTDP.reset_state_variables": "(self)",
   "bindsnet.learning.MCC_learning.MSTDPET": "(connection, feature_value, range=None, nu=None, reduction=None, decay=0.0, enforce_polarity=False, **kwargs)",
   "bindsnet.learning.MCC_learning.MSTDPET.reset_state_variables": "(self)",
-  "bindsnet.learning.MCC_learning.NoOp": "(**args)",
+  "bindsnet.learning.MCC_learning.NoOp": "(feature_value=None, decay=0.0, **kwargs)",
   "bindsnet.learning.MCC_learning.NoOp.reset_state_variables": "(self)",
   "bindsnet.learning.MCC_learning.NoOp.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.PostPre": "(connection, feature_value, range=None, nu=None, reduction=None, decay=0.0, enforce_polarity=False, **kwargs)",

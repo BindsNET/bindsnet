@@ -316,24 +316,8 @@ def test_meanfield_feature_is_k_times_the_old_class():
     torch.testing.assert_close(new[0], k * (k / N_IN) * w0)
 
 
-@_known_gap(
-    "old NoOp applies weight_decay on every step; MCC NoOp does nothing, so the "
-    "weights differ by 0.058 after 60 steps",
-    AssertionError,
-)
 def test_twin_matches_decay_without_rule():
     _compare("dense", "NoOp", decay=1e-3)
-
-
-def test_decay_without_rule_today():
-    """Pin for the decay gap: the old weights shrink every step, the new never."""
-    w0, x = _data("dense", 0.0, STEPS)
-    old = _run(_old("dense", "NoOp", w0, 0.0, 1.0, decay=1e-3), "NoOp", x, 1.0)
-    new = _run(_new("dense", "NoOp", w0, 0.0, 1.0, decay=1e-3), "NoOp", x, 1.0)
-    for chunk, ((_, _, w_old), (_, _, w_new)) in enumerate(zip(old, new, strict=True)):
-        steps = (chunk + 1) * STEPS
-        torch.testing.assert_close(w_old, w0 * (1 - 1e-3) ** steps)
-        assert torch.equal(w_new, w0)
 
 
 POLARITY = {"low": 0.1, "twin_kw": {"enforce_polarity": True}}

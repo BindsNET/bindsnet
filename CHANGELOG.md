@@ -51,6 +51,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   were all negative changed sign. Affects features with `norm` and negative values.
   Values that are all zero or positive are unchanged. The old numbers cannot be
   restored with an option.
+- `decay` on a multicompartment feature without a learning rule is now applied: the
+  values shrink by that fraction at every learning step, as `weight_decay` does on the
+  old connections. Before, it was ignored. Affects features that set `decay` and no
+  `learning_rule`. Nothing changes while learning is off. To get the old numbers, leave
+  out `decay`.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
