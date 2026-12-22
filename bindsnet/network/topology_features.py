@@ -817,31 +817,26 @@ class Degradation(AbstractFeature):
         value: Union[torch.Tensor, float, int] = None,
         value_dtype: torch.dtype = torch.float32,
         degrade_function: callable = None,
-        parent_feature: Optional[AbstractFeature] = None,
         sparse: Optional[bool] = False,
         batch_size: int = 1,
     ) -> None:
         # language=rst
         """
         Degrades propagating spikes according to :code:`degrade_function`.
-        Note: If :code:`parent_feature` is provided, it will override :code:`value`.
 
         :param name: Name of the feature
         :param value: Value used to degrade feature
         :param value_dtype: Data type for :code:`value` tensor
         :param degrade_function: Callable function which takes a single argument (:code:`value`) and returns a tensor or
             constant to be *subtracted* from the propagating spikes.
-        :param parent_feature: Parent feature with desired :code:`value` to inherit
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
         """
 
-        # Note: parent_feature will override value. See abstract constructor
         super().__init__(
             name=name,
             value=value,
             value_dtype=value_dtype,
-            parent_feature=parent_feature,
             sparse=sparse,
             batch_size=batch_size,
         )

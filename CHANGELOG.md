@@ -108,6 +108,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `.dockerignore`, `.readthedocs.yaml`, `docs/source/conf.py`, every `conftest.py`,
   `bindsnet/learning/`, `SECURITY.md` and `CONTRIBUTING.md`.
 
+### Removed
+- The `parent_feature` argument of the `Degradation` feature. It raised an error in every
+  use: `Degradation` is not among the features that can be linked.
+
 ### Fixed
 - The `AI statement` check now counts only a box a reviewer can see: a box ticked inside
   an HTML comment, a fenced code block, or outside the "AI assistance" section no longer

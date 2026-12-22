@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "MCC_learning.NoOp takes feature_value and decay, and applies the decay",
+  "reason": "Degradation: removed parent_feature, which raised an error in every use",
   "date": "2026-12-22",
-  "commit": "2e31e3e",
+  "commit": "0a97f78",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -36,6 +36,11 @@
    "date": "2026-12-22",
    "commit": "2e31e3e",
    "reason": "MCC_learning.NoOp takes feature_value and decay, and applies the decay"
+  },
+  {
+   "date": "2026-12-22",
+   "commit": "0a97f78",
+   "reason": "Degradation: removed parent_feature, which raised an error in every use"
   }
  ],
  "surface": {
@@ -425,7 +430,7 @@
   "bindsnet.network.topology_features.Bias": "(name, value=None, value_dtype=torch.float32, range=None, norm=None, sparse=False, batch_size=1)",
   "bindsnet.network.topology_features.Bias.compute": "(self, s)",
   "bindsnet.network.topology_features.Bias.prime_feature": "(self, connection, device, **kwargs)",
-  "bindsnet.network.topology_features.Degradation": "(name, value=None, value_dtype=torch.float32, degrade_function=None, parent_feature=None, sparse=False, batch_size=1)",
+  "bindsnet.network.topology_features.Degradation": "(name, value=None, value_dtype=torch.float32, degrade_function=None, sparse=False, batch_size=1)",
   "bindsnet.network.topology_features.Degradation.compute": "(self, s)",
   "bindsnet.network.topology_features.Intensity": "(name, value=None, value_dtype=torch.float32, range=None, sparse=False, batch_size=1)",
   "bindsnet.network.topology_features.Intensity.compute": "(self, s)",
