@@ -143,3 +143,27 @@ def test_connections_built_without_a_pipeline_do_not_share_one():
     ]
     conns[0].append_pipeline(tf.Weight("w", torch.ones(6, 4)))
     assert len(conns[0].pipeline) == 1 and conns[1].pipeline == []
+
+
+@pytest.mark.parametrize("edit", ["append", "insert", "remove"])
+def test_pipeline_edits_take_effect_at_once(edit):
+    """A static pipeline is folded once and kept. Editing the pipeline must drop it.
+
+    Caught: append, insert and remove leaving the fold in place (a halving feature
+    added between two calls of ``compute`` did nothing).
+    """
+    halve = tf.Intensity("half", torch.full((6, 4), 0.5))
+    pipeline = [tf.Weight("w", torch.ones(6, 4))]
+    if edit == "remove":
+        pipeline.append(halve)
+    _, conn = _net(pipeline)
+    s = torch.ones(1, 6)
+    before = conn.compute(s).clone()
+    if edit == "append":
+        conn.append_pipeline(halve)
+    elif edit == "insert":
+        conn.insert_pipeline(halve, 0)
+    else:
+        conn.remove_pipeline(halve)
+    factor = 2.0 if edit == "remove" else 0.5
+    assert torch.equal(conn.compute(s), factor * before)

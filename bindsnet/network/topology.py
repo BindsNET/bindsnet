@@ -283,6 +283,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
         """
         Append a feature to the pipeline
         """
+        self._fold_cache = None
         self.pipeline.append(feature)
         feature.prime_feature(connection=self, device=self.device)
         self.feature_index[feature.name] = feature
@@ -295,6 +296,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
 
         :param index: Index for where to insert the feature
         """
+        self._fold_cache = None
         self.pipeline.insert(index, feature)
         feature.prime_feature(connection=self, device=self.device)
         self.feature_index[feature.name] = feature
@@ -307,6 +309,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
 
         :param feature: feature to be removed
         """
+        self._fold_cache = None
         self.pipeline.remove(feature)
         del self.feature_index[feature.name]
 

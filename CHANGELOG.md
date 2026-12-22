@@ -20,6 +20,13 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   overlay held 255 where it should hold 1, and `bool` spikes raised an error.
   Affects code that sets both an `Environment` encoder and `overlay_input > 1`. Float
   observations, as in `examples/breakout/play_breakout_from_ANN.py`, are unchanged.
+- `append_pipeline`, `insert_pipeline` and `remove_pipeline` of a
+  `MulticompartmentConnection` now take effect at once. Before, a connection whose
+  features do not change from step to step kept its stored combined weight, so the edit
+  was ignored until the next learning step, normalization, reset or move to another
+  device. Affects code that calls the connection's `compute` itself and edits the
+  pipeline between two calls. Code that only uses `Network.run` is not affected: each
+  run ends with a normalization. To get the old numbers, leave out the edit.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
