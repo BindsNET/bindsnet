@@ -746,9 +746,14 @@ class MSTDP(MCC_LearningRule):
             if self._prev_target_s is not None:
                 if isinstance(reward, torch.Tensor):
                     # Keep reward on-device (no host sync for tensor rewards).
+                    p_plus, source_prev = self.p_plus, self._prev_source_s
+                    if reward.dim() == 3 and reward.shape[1:] == (1, 1):
+                        # One reward per sample: weigh each sample's rows with it.
+                        r = reward.view(-1, 1).to(p_plus)
+                        p_plus, source_prev, reward = p_plus * r, source_prev * r, 1.0
                     update = (
-                        self.p_plus.t() @ self._prev_target_s
-                        + self._prev_source_s.t() @ self.p_minus
+                        p_plus.t() @ self._prev_target_s
+                        + source_prev.t() @ self.p_minus
                     )
                     self.feature_value += (self.nu[0].to(dev) * reward) * update
                 else:

@@ -86,6 +86,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - The multicompartment `Hebbian` and `MSTDP` rules no longer raise an error on a sparse
   `Weight`, and neither does `PostPre` with `average_update`. They now learn the same
   weights as `SparseConnection` with the old rules.
+- The multicompartment `MSTDP` rule accepts a reward of shape `[batch, 1, 1]` (one per
+  sample) or `[1, 1, 1]`, as its docstring says and as the old rule does. Before, it
+  raised an error.
 
 ## [0.3.5] - 2026-10-29
 
