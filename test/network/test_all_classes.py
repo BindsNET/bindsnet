@@ -903,9 +903,9 @@ def test_fixed_bug_stays_fixed(bug_id):
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("rule", ["default", "DiehlAndCook"])
 def test_sparse_dc2015_learns_like_dense(rule, batch):
-    """Sparse weights hold one copy per sample, and every copy gets the batch's
-    shared update, so sparse and dense DiehlAndCook2015 learn the same weights (no
-    normalisation; with it, sparse sums in another order).
+    """Sparse weights are stored once and get the batch's shared update, so sparse and
+    dense DiehlAndCook2015 learn the same weights (no normalisation; with it, sparse
+    sums in another order).
 
     Caught: dropping the in-place copy_ in MCC_LearningRule.update (the sparse
     clamp) leaves the sparse weights at their initial values; per-sample sparse
@@ -923,14 +923,11 @@ def test_sparse_dc2015_learns_like_dense(rule, batch):
         w = _weights(net.connections[("X", "Ae")])
         w = w.to_dense() if w.is_sparse else w
         learned.append(w.reshape(-1, 16, 8))
-    dense, copies = learned[0][0], learned[1]
-    assert copies.shape[0] == batch
-    for copy in copies:
-        assert torch.allclose(
-            copy, dense, rtol=1e-6, atol=1e-7
-        )  # batch summation order
+    dense, sparse = learned
+    assert sparse.shape == dense.shape == (1, 16, 8)  # one copy, whatever the batch
+    assert torch.allclose(sparse, dense, rtol=1e-6, atol=1e-7)  # batch summation order
     if batch == 1:
-        assert torch.equal(copies[0], dense)
+        assert torch.equal(sparse, dense)
 
 
 def test_mean_field_feature_keeps_samples_apart():

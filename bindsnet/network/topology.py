@@ -592,7 +592,23 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 continue
             saved = state_dict[key]
             loaded.add(key)
-            if saved.shape != value.shape or saved.is_sparse != value.is_sparse:
+            if (
+                extra is None
+                and not feature.copy_per_sample
+                and saved.is_sparse
+                and value.is_sparse
+                and saved.dim() == value.dim() == 3
+                and saved.shape[1:] == value.shape[1:]
+                and saved.size(0) != value.size(0)
+            ):
+                # Another number of copies: up to 0.3.5 a sparse value was saved once
+                # per sample. Equal copies become the shared one, others are kept.
+                copies = saved.to_dense()
+                if (copies == copies[:1]).all():
+                    copies = copies[:1]
+                # Through ``.data``: rules hold the same tensor.
+                value.data = copies.to(value.device, value.dtype).to_sparse()
+            elif saved.shape != value.shape or saved.is_sparse != value.is_sparse:
                 error_msgs.append(
                     f"size mismatch for {key}: copying a "
                     f"{'sparse' if saved.is_sparse else 'dense'} tensor of shape "
@@ -663,10 +679,10 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                     # Side-effect-only pipeline entries (sub-features) fold as identity.
                     continue
                 if isinstance(factor, torch.Tensor) and factor.is_sparse:
-                    # Sparse feature values carry a leading batch dim ([batch, src,
-                    # tgt], one weight copy per sample) from prime_feature. One copy
-                    # densifies to the fold's [src, tgt] shape; several stay
-                    # [batch, src, tgt] and are applied per sample below.
+                    # Sparse feature values have shape [copies, src, tgt]. One copy,
+                    # shared by the batch, densifies to the fold's [src, tgt] shape;
+                    # one per sample stays [batch, src, tgt] and is applied per
+                    # sample below.
                     factor = factor.to_dense()
                     if factor.size(0) == 1:
                         factor = factor.view(self.source.n, self.target.n)

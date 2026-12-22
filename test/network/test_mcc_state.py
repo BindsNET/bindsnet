@@ -5,8 +5,10 @@ import pytest
 import torch
 
 from bindsnet.learning import MCC_learning
+from bindsnet.models import DiehlAndCook2015
 from bindsnet.network import Network
 from bindsnet.network import topology_features as tf
+from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input, LIFNodes
 from bindsnet.network.topology import MulticompartmentConnection
 
@@ -185,3 +187,118 @@ def test_linked_feature_has_a_working_rule():
         assert isinstance(feature.learning_rule, MCC_learning.NoOp)
         feature.update()
         feature.reset_state_variables()
+
+
+# --- Sparse weights: one shared copy, or one per sample ------------------------------
+
+
+def _sparse_net(value, batch, learn=True, seed=0):
+    kw = dict(nu=(1e-3, 2e-3), learning_rule=MCC_learning.PostPre) if learn else {}
+    w = tf.Weight("w", value, range=[0, 10], sparse=True, batch_size=batch, **kw)
+    net, _ = _net([w], batch=batch)
+    return net, w
+
+
+def test_sparse_weight_is_stored_once():
+    """A ``[source, target]`` value is shared by the batch, whatever ``batch_size`` says.
+
+    Caught: one copy per sample.
+    """
+    value = torch.rand(6, 4) * 4
+    _, w = _sparse_net(value, batch=5)
+    assert w.value.shape == (1, 6, 4)
+    assert torch.equal(w.value.to_dense()[0], value)
+    model = DiehlAndCook2015(n_inpt=6, n_neurons=4, sparse=True, batch_size=5)
+    for conn in model.connections.values():
+        assert conn.pipeline[0].value.shape[0] == 1
+
+
+def test_sparse_probability_still_draws_per_sample():
+    """Each sample of a sparse ``Probability`` has its own draw, so it keeps one copy
+    per sample.
+
+    Caught: storing it once (one draw shared by the batch).
+    """
+    torch.manual_seed(0)
+    p = tf.Probability("p", torch.full((6, 4), 0.5), sparse=True, batch_size=3)
+    _net([p], batch=3)
+    draw = p.compute(None).to_dense()
+    assert draw.shape == (3, 6, 4)
+    assert not torch.equal(draw[0], draw[1])
+
+
+def test_per_sample_sparse_weights():
+    """A ``[batch, source, target]`` value gives each sample its own weights: without
+    learning, each sample has the voltages of its own separate run; with learning,
+    every copy gets the same change (away from the bounds).
+
+    Caught: using the first copy for the whole batch; each copy learning alone.
+    """
+    batch, steps = 3, 30
+    g = torch.Generator().manual_seed(3)
+    value = 1.0 + 2.0 * torch.rand(batch, 6, 4, generator=g)
+    x = _spikes(steps, batch=batch)
+    together, _ = _sparse_net(value, batch, learn=False)
+    together.add_monitor(Monitor(together.layers["out"], ["v"], time=steps), "out")
+    together.run(inputs={"in": x.clone()}, time=steps)
+    v = together.monitors["out"].get("v")
+    for b in range(batch):
+        alone, _ = _sparse_net(value[b], 1, learn=False)
+        alone.add_monitor(Monitor(alone.layers["out"], ["v"], time=steps), "out")
+        alone.run(inputs={"in": x[:, b : b + 1].clone()}, time=steps)
+        torch.testing.assert_close(v[:, b], alone.monitors["out"].get("v")[:, 0])
+    assert not torch.equal(v[:, 0], v[:, 1])
+
+    learning, w = _sparse_net(value, batch)
+    learning.run(inputs={"in": x.clone()}, time=steps)
+    change = w.value.to_dense() - value
+    assert change[0].abs().max() > 1e-3
+    for b in range(1, batch):
+        torch.testing.assert_close(change[b], change[0], rtol=0, atol=2e-6)
+
+
+@pytest.mark.parametrize("copies", ["identical", "different"])
+def test_load_sparse_weights_saved_with_one_copy_per_sample(copies):
+    """Networks saved before 0.4.0 hold one copy per sample. Identical copies become the
+    shared one; different copies are kept. Either way the network continues as the saved
+    one would, learning included.
+
+    Caught: refusing the shape; keeping the first copy only; replacing the tensor that
+    the learning rule holds.
+    """
+    batch, steps = 3, 20
+    g = torch.Generator().manual_seed(4)
+    one = 1.0 + 2.0 * torch.rand(6, 4, generator=g)
+    saved = one.repeat(batch, 1, 1)
+    if copies == "different":
+        saved[1:] += 0.5 * torch.rand(batch - 1, 6, 4, generator=g)
+    source, _ = _sparse_net(saved, batch)  # an explicit value keeps its copies
+    state = source.state_dict()
+    assert state["in_to_out.feature.w"].shape == (batch, 6, 4)
+
+    loaded, w = _sparse_net(torch.rand(6, 4), batch)
+    loaded.load_state_dict(state)
+    assert w.value.shape[0] == (1 if copies == "identical" else batch)
+    assert w.learning_rule.feature_value is w.value
+    x = _spikes(steps, batch=batch)
+    for net in (source, loaded):
+        net.run(inputs={"in": x.clone()}, time=steps)
+    a, b = source.layers["out"], loaded.layers["out"]
+    assert torch.equal(a.s, b.s)
+    torch.testing.assert_close(a.v, b.v)
+    after = source.connections[("in", "out")].pipeline[0].value.to_dense()
+    assert not torch.equal(after, saved)
+    torch.testing.assert_close(w.value.to_dense().expand_as(after), after)
+
+
+def test_load_still_rejects_other_sparse_shapes():
+    """Only the number of copies may differ.
+
+    Caught: adopting any saved shape.
+    """
+    net, _ = _sparse_net(torch.rand(6, 4), 2)
+    state = net.state_dict()
+    for wrong in (torch.rand(2, 6, 5).to_sparse(), torch.rand(6, 4)):
+        state["in_to_out.feature.w"] = wrong
+        with pytest.raises(RuntimeError, match="size mismatch for .*feature.w"):
+            net.load_state_dict(state)

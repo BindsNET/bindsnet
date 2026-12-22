@@ -56,6 +56,15 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   old connections. Before, it was ignored. Affects features that set `decay` and no
   `learning_rule`. Nothing changes while learning is off. To get the old numbers, leave
   out `decay`.
+- A sparse multicompartment feature given a `[source, target]` value stores it once,
+  whatever the batch size, instead of once per sample. The copies were always equal, so
+  results change only by rounding (about 1e-7), and memory and learning time no longer
+  grow with the batch size. What changes shape: the feature's `value`, its entry in
+  `state_dict` and a monitor on it are now `[1, source, target]`, not
+  `[batch, source, target]`. Saved networks still load: equal copies become one,
+  different ones are kept. For different weights per sample, pass a
+  `[batch, source, target]` value, as before. A sparse `Probability` keeps one copy per
+  sample, because each sample has its own random draw.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and

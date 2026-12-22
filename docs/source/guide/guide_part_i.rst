@@ -173,25 +173,24 @@ To create a simple all-to-all connection with a weight and bias:
     )
 
 Feature values (e.g., weights, biases) can be represented as sparse tensors for memory efficiency.
-To enable sparse tensor support:
+To enable sparse tensor support, set the sparse=True parameter when initializing the feature.
 
-1. Set the sparse=True parameter when initializing the feature.
-2. If the value tensor does not include a batch dimension, explicitly specify the batch_size parameter.
+Example 1: One value shared by the whole batch, whatever the batch size. It is stored once:
 
-Example 1: Batch dimension included in the value tensor (first axis):
+.. code-block:: python
+
+    weights = Weight(name='weight_feature', value=torch.rand(100, 1000), sparse=True)
+    bias = Bias(name='bias_feature', value=torch.rand(100, 1000), sparse=True)
+
+
+Example 2: A different value for each sample, with the batch dimension first:
 
 .. code-block:: python
 
     weights = Weight(name='weight_feature', value=torch.rand(2, 100, 1000), sparse=True)  # Batch size = 2
     bias = Bias(name='bias_feature', value=torch.rand(2, 100, 1000), sparse=True)
 
-
-Example 2: Batch dimension specified via batch_size parameter (no batch axis in value):
-
-.. code-block:: python
-
-    weights = Weight(name='weight_feature', value=torch.rand(100, 1000), sparse=True, batch_size=2)
-    bias = Bias(name='bias_feature', value=torch.rand(100, 1000), sparse=True, batch_size=2)
+A sparse Probability feature draws separately for each sample, so give it the batch_size parameter.
 
 
 Note that subtraction and addition operations for sparse tensors are 90 times slower than those for dense tensors (tested on RTX 3060)

@@ -43,9 +43,9 @@ def _reduce_batch(reduction, x: torch.Tensor) -> torch.Tensor:
 def _add_to_feature(value: torch.Tensor, update: torch.Tensor) -> None:
     # language=rst
     """
-    ``value += update`` for a batch-reduced ``update``. A sparse value holds one
-    weight copy per sample (``[batch, src, tgt]``); every copy gets the same update,
-    so sparse weights learn as the dense (shared) weights do.
+    ``value += update`` for a batch-reduced ``update``. A sparse value has shape
+    ``[copies, src, tgt]``: one copy shared by the batch, or one per sample. Every copy
+    gets the same update, so sparse weights learn as the dense (shared) weights do.
     """
     if value.is_sparse:
         update = update.expand(value.shape).to_sparse()

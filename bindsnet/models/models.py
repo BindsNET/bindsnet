@@ -217,14 +217,11 @@ class DiehlAndCook2015(Network):
                     nu=nu,
                     learning_rule=learning_rule,
                     sparse=sparse,
-                    batch_size=batch_size,
                     **learning_rule_kwargs,
                 )
             ],
         )
         w = self.exc * torch.diag(torch.ones(self.n_neurons))
-        if sparse:
-            w = w.unsqueeze(0).expand(batch_size, -1, -1)
         exc_inh_conn = MulticompartmentConnection(
             source=exc_layer,
             target=inh_layer,
@@ -239,8 +236,6 @@ class DiehlAndCook2015(Network):
             torch.ones(self.n_neurons, self.n_neurons)
             - torch.diag(torch.ones(self.n_neurons))
         )
-        if sparse:
-            w = w.unsqueeze(0).expand(batch_size, -1, -1)
         inh_exc_conn = MulticompartmentConnection(
             source=inh_layer,
             target=exc_layer,

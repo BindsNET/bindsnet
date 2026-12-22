@@ -31,6 +31,10 @@ class AbstractFeature(ABC):
     # incoming spikes or is resampled per step must set this to ``False``.
     is_static = True
 
+    # Whether a sparse ``[source.n, target.n]`` value is stored ``batch_size`` times.
+    # One shared copy is enough, unless :meth:`compute` draws anew for each sample.
+    copy_per_sample = False
+
     @abstractmethod
     def __init__(
         self,
@@ -66,8 +70,9 @@ class AbstractFeature(ABC):
             dimension
         :param decay: Fraction of :code:`value` lost at each learning step, with or without a learning rule
         :param parent_feature: Parent feature to inherit :code:`value` from
-        :param sparse: Should :code:`value` parameter be sparse tensor or not
-        :param batch_size: Mini-batch size.
+        :param sparse: Should :code:`value` parameter be sparse tensor or not. The batch shares a
+            :code:`[source, target]` value; a :code:`[batch, source, target]` value gives each sample its own.
+        :param batch_size: Mini-batch size. Only a sparse :code:`Probability` uses it, to draw for each sample.
         """
 
         #### Initialize class variables ####
@@ -153,7 +158,8 @@ class AbstractFeature(ABC):
             return
 
         if len(self.value.shape) == 2:
-            self.value = self.value.unsqueeze(0).repeat(self.batch_size, 1, 1)
+            copies = self.batch_size if self.copy_per_sample else 1
+            self.value = self.value.unsqueeze(0).repeat(copies, 1, 1)
 
         self.value = self.value.to_sparse()
         assert not getattr(
@@ -443,6 +449,9 @@ class Probability(AbstractFeature):
 
     # Resampled every step; never cacheable.
     is_static = False
+
+    # Each sample of a sparse value has its own draw.
+    copy_per_sample = True
 
     def compute(self, s) -> Union[torch.Tensor, float, int]:
         # Factor: a fresh Bernoulli draw each step (resampled, never cached).
