@@ -1,10 +1,12 @@
+import inspect
 import os
 
 import pytest
 import torch
 
+from bindsnet.conversion import nodes as conversion_nodes
 from bindsnet.conversion.nodes import PassThroughNodes
-from bindsnet.network import Network, load
+from bindsnet.network import Network, load, nodes
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input, LIFNodes
 from bindsnet.network.topology import Connection
@@ -175,3 +177,32 @@ def test_the_callers_input_is_left_alone(cls, what):
     if what != "reset" and cls is Input:
         assert (recorded[:, 0, 0] == (what == "clamp")).all()
         assert torch.equal(recorded[..., 1:], before[..., 1:])
+
+
+LAYERS = [
+    cls
+    for module in (nodes, conversion_nodes)
+    for _, cls in inspect.getmembers(module, inspect.isclass)
+    if issubclass(cls, nodes.Nodes)
+    and cls is not nodes.Nodes
+    and cls.__module__ == module.__name__
+]
+
+
+@pytest.mark.parametrize("cls", LAYERS)
+def test_no_layer_changes_its_input(cls):
+    """Input that goes straight to a layer, with no connection in between, is the
+    caller's own tensor. The layer must not write into it.
+
+    Caught: ``x.masked_fill_`` in LIFNodes and BoostedLIFNodes, ``x +=`` in
+    IzhikevichNodes.
+    """
+    net = Network(dt=1.0)
+    net.add_layer(cls(n=4), "a")
+    window = (net.layers["a"].res_window_size,) if cls is nodes.CSRMNodes else ()
+    x = 40 * torch.rand(12, 1, *window, 4, generator=torch.Generator().manual_seed(0))
+    before = x.clone()
+    net.add_monitor(Monitor(net.layers["a"], ["s"], time=12), "a")
+    net.run(inputs={"a": x}, time=12)
+    assert net.monitors["a"].get("s").any()  # refractory and recurrent code has run
+    assert torch.equal(x, before)

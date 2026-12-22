@@ -39,6 +39,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   tensor again after a reset or after a clamped run, with old and multicompartment
   connections alike: the second run saw a different input. To get the old numbers after
   a reset, set the last time step of the input to zero before you use it again.
+- `LIFNodes`, `BoostedLIFNodes` and `IzhikevichNodes` no longer change the tensor given
+  to `Network.run` when the input goes straight to them, with no connection in between.
+  Before, the first two set it to zero wherever a neuron was refractory, and the third
+  added the current from its own neurons to it. Affects code that uses such a tensor
+  again after the run; the first run is unchanged. To get the old numbers, keep the
+  tensor as the old version left it and run that.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and

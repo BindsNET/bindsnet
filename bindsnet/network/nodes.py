@@ -529,8 +529,8 @@ class LIFNodes(Nodes):
         # ``decay * (v - rest) + rest`` (bit-identical), without the temporaries.
         self.v.sub_(self.rest).mul_(self.decay).add_(self.rest)
 
-        # Integrate inputs.
-        x.masked_fill_(self.refrac_count > 0, 0.0)
+        # Integrate inputs. Not in place: ``x`` can be the caller's own tensor.
+        x = x.masked_fill(self.refrac_count > 0, 0.0)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
@@ -650,9 +650,9 @@ class BoostedLIFNodes(Nodes):
         # Decay voltages.
         self.v.mul_(self.decay)
 
-        # Integrate inputs.
+        # Integrate inputs. Not in place: ``x`` can be the caller's own tensor.
         if x is not None:
-            x.masked_fill_(self.refrac_count > 0, 0.0)
+            x = x.masked_fill(self.refrac_count > 0, 0.0)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
@@ -1310,7 +1310,8 @@ class IzhikevichNodes(Nodes):
         # Add inter-columnar input.
         if self.s.any():
             s = self.s.view(self.s.size(0), -1)
-            x += torch.cat(
+            # Not in place: ``x`` can be the caller's own tensor.
+            x = x + torch.cat(
                 [self.S[:, s[i]].sum(dim=1)[None] for i in range(s.size(0))],
                 dim=0,
             ).view_as(x)
