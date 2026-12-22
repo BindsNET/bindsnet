@@ -83,6 +83,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   which these classes do not have, instead of `n_filters`), and per-weight bounds
   raised "Boolean value of Tensor with more than one value is ambiguous" (the bound
   check had no `.any()`). Both used to crash, so no working code changes results.
+- The multicompartment `Hebbian` and `MSTDP` rules no longer raise an error on a sparse
+  `Weight`, and neither does `PostPre` with `average_update`. They now learn the same
+  weights as `SparseConnection` with the old rules.
 
 ## [0.3.5] - 2026-10-29
 

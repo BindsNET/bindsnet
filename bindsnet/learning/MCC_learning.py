@@ -309,18 +309,18 @@ class PostPre(MCC_LearningRule):
             target_x = self.target.x.view(batch_size, -1).unsqueeze(1) * self.nu[0]
 
             if self.average_update > 0:
-                self.average_buffer_pre[self.average_buffer_index_pre] = self.reduction(
-                    torch.bmm(source_s, target_x), dim=0
+                self.average_buffer_pre[self.average_buffer_index_pre] = _reduce_batch(
+                    self.reduction, torch.bmm(source_s, target_x)
                 )
 
                 self.average_buffer_index_pre = (
                     self.average_buffer_index_pre + 1
                 ) % self.average_update
 
-                if self.continues_update:
-                    self.feature_value -= torch.mean(self.average_buffer_pre, dim=0)
-                elif self.average_buffer_index_pre == 0:
-                    self.feature_value -= torch.mean(self.average_buffer_pre, dim=0)
+                if self.continues_update or self.average_buffer_index_pre == 0:
+                    _add_to_feature(
+                        self.feature_value, -torch.mean(self.average_buffer_pre, dim=0)
+                    )
             else:
                 if self.feature_value.is_sparse:
                     _add_to_feature(
@@ -342,17 +342,17 @@ class PostPre(MCC_LearningRule):
 
             if self.average_update > 0:
                 self.average_buffer_post[self.average_buffer_index_post] = (
-                    self.reduction(torch.bmm(source_x, target_s), dim=0)
+                    _reduce_batch(self.reduction, torch.bmm(source_x, target_s))
                 )
 
                 self.average_buffer_index_post = (
                     self.average_buffer_index_post + 1
                 ) % self.average_update
 
-                if self.continues_update:
-                    self.feature_value += torch.mean(self.average_buffer_post, dim=0)
-                elif self.average_buffer_index_post == 0:
-                    self.feature_value += torch.mean(self.average_buffer_post, dim=0)
+                if self.continues_update or self.average_buffer_index_post == 0:
+                    _add_to_feature(
+                        self.feature_value, torch.mean(self.average_buffer_post, dim=0)
+                    )
             else:
                 if self.feature_value.is_sparse:
                     _add_to_feature(
@@ -460,12 +460,12 @@ class Hebbian(MCC_LearningRule):
             target_x = self.target.x.view(batch_size, -1).unsqueeze(1)
 
             # Pre-synaptic update.
-            update = self.reduction(torch.bmm(source_s, target_x), dim=0)
-            self.feature_value += self.nu[0] * update
+            update = _reduce_batch(self.reduction, torch.bmm(source_s, target_x))
+            _add_to_feature(self.feature_value, self.nu[0] * update)
 
             # Post-synaptic update.
-            update = self.reduction(torch.bmm(source_x, target_s), dim=0)
-            self.feature_value += self.nu[1] * update
+            update = _reduce_batch(self.reduction, torch.bmm(source_x, target_s))
+            _add_to_feature(self.feature_value, self.nu[1] * update)
 
         # Add polarities back to feature after updates
         if self.enforce_polarity:
@@ -766,31 +766,25 @@ class MSTDP(MCC_LearningRule):
             if self.eligibility is None:
                 self.eligibility = torch.zeros(
                     batch_size,
-                    *self.feature_value.shape,
+                    self.source.n,
+                    self.target.n,
                     device=self.feature_value.device,
                 )
 
             # Compute weight update based on the eligibility value of the past timestep.
-            update = reward * self.eligibility
+            update = _reduce_batch(self.reduction, reward * self.eligibility)
 
             if self.average_update > 0:
-                self.average_buffer[self.average_buffer_index] = self.reduction(
-                    update, dim=0
-                )
+                self.average_buffer[self.average_buffer_index] = update
                 self.average_buffer_index = (
                     self.average_buffer_index + 1
                 ) % self.average_update
 
                 if self.continues_update or self.average_buffer_index == 0:
-                    update = self.nu[0] * torch.mean(self.average_buffer, dim=0)
-                    if self.feature_value.is_sparse:
-                        update = update.to_sparse()
-                    self.feature_value += update
+                    update = torch.mean(self.average_buffer, dim=0)
+                    _add_to_feature(self.feature_value, self.nu[0] * update)
             else:
-                update = self.nu[0] * self.reduction(update, dim=0)
-                if self.feature_value.is_sparse:
-                    update = update.to_sparse()
-                self.feature_value += update
+                _add_to_feature(self.feature_value, self.nu[0] * update)
 
         # Update P^+ and P^- values.
         self.p_plus *= self._decay_plus

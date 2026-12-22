@@ -185,15 +185,8 @@ MSTDP_DRIFT = _known_gap(
     "about 2e-7 after 60 steps and 1.2e-6 after 2000 (spikes still equal)",
     AssertionError,
 )
-SPARSE_CRASH = _known_gap(
-    "MCC rule crashes on a sparse Weight (Hebbian: add(sparse, dense); MSTDP: "
-    "eligibility shape [1, src, tgt] against [src, tgt])",
-    RuntimeError,
-)
 KNOWN_GAPS = {
     ("dense", "MSTDP"): MSTDP_DRIFT,
-    ("sparse", "Hebbian"): SPARSE_CRASH,
-    ("sparse", "MSTDP"): SPARSE_CRASH,
 }
 CASES = [
     pytest.param(kind, rule, marks=KNOWN_GAPS.get((kind, rule), ()))
@@ -267,7 +260,7 @@ def test_mstdp_twin_is_within_rounding(dt):
 
 @pytest.mark.parametrize("rule", ["Hebbian", "MSTDP"])
 def test_old_sparse_rules_match_old_dense(rule):
-    """Pin for the sparse crashes: the old side they will be compared with."""
+    """The old side that the sparse twins are compared with."""
     w0, x = _data("dense", 0.0, STEPS)
     dense = _run(_old("dense", rule, w0, 0.0, 1.0), rule, x, 1.0)
     sparse = _run(_old("sparse", rule, w0, 0.0, 1.0), rule, x, 1.0)
