@@ -22,6 +22,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   observations, as in `examples/breakout/play_breakout_from_ANN.py`, are unchanged.
 
 ### Added
+- `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
+  `MeanFieldConnection` with their `MulticompartmentConnection` versions, step by step
+  with learning. Known differences are strict expected failures.
+- `examples/benchmark/mcc_vs_old_bench.py`: time and memory of the old connection
+  classes against their multicompartment versions, and of one version of the code
+  against another.
 - `spike_dtype` argument for the spike encoders: `torch.bool` or `torch.uint8` (see
   Deprecated).
 - Contributor rules for AI-assisted work (`CONTRIBUTING.md`, "AI-assisted
