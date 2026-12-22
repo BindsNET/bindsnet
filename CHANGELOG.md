@@ -69,7 +69,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
   `MeanFieldConnection` with their `MulticompartmentConnection` versions, step by step
-  with learning. Known differences are strict expected failures.
+  with learning, at batch sizes 1 and 16, on the CPU and the GPU, and with averaged
+  updates and rewards per sample. Known differences are strict expected failures.
 - `examples/benchmark/mcc_vs_old_bench.py`: time and memory of the old connection
   classes against their multicompartment versions, and of one version of the code
   against another.

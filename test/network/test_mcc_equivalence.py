@@ -9,27 +9,29 @@ step and the weights after each chunk must be equal with ``torch.equal`` at batc
 size 1 (PLAN.md, rule 3). Where the two sides run different arithmetic for the same
 formula, spikes must be equal and the rest within a stated tolerance.
 
-Pairs that do not match on 2cbbd81 are strict expected failures, with the gap
-measured in Stage 1 (logs/mcc_2026-12/stage-1/inventory.md). When a later stage
-makes one match, its marker fails and must be removed. A strict marker hides any
-other change to the same pair, so each has a companion test, outside the marker,
-that pins what holds today.
+The mean-field pairs do not match yet and are strict expected failures: what mean field
+should mean is decided in Stage 2 of PLAN.md. When a later stage makes one match, its
+marker fails and must be removed. A strict marker hides any other change to the same
+pair, so each has a companion test, outside the marker, that pins what holds today.
 
-Caught (33 deliberate wrong changes, one at a time, 2026-12-22; 30 fail a test here):
+Caught (44 deliberate wrong changes, one at a time, 2026-12-22; 43 fail a test here):
 
 * matching pairs: sign, ``x_tar``, ``mu`` or rate errors in one rule, a dropped clamp
   bound, decay after the clamp, a fold cache kept through learning;
 * ``dt=0.5``: MSTDPET without ``dt`` in the update or in the trace decay;
-* the reset: MSTDPET keeping its eligibility trace, MSTDP keeping P+ and P-;
+* the reset: MSTDPET keeping its eligibility trace, MSTDP keeping P+ and P-, ``Input``
+  erasing the last step of the caller's tensor;
 * the long run: MSTDPET losing its trace at step 200;
-* the pins: MSTDP with the reward sign flipped on either side, the mean-field class
-  doubled, the MeanField feature summing, either normalization changed, old NoOp
-  without decay, old dense Hebbian with a doubled pre term;
-* the options: ``sparse_compute`` halving the output, sparse ``norm`` doubled.
+* the old side: MSTDP with the reward sign flipped, the mean-field class doubled, NoOp
+  without decay, Hebbian with a doubled pre term;
+* the options: ``sparse_compute`` halving the output, ``norm`` with the signed sum,
+  ``enforce_polarity`` replacing the tensor or testing the wrong sign, ``decay`` without
+  a rule ignored, or multiplying by 1 when it is not set;
+* rewards per sample applied to one factor only or to the wrong sample; averages over one
+  slot fewer or added one step late.
 
-Not caught: the sparse Hebbian rates and the inverted polarity check, because that code
-crashes or updates an unread copy today (see their markers); MSTDP keeping the previous
-spikes at a reset, which changes nothing because P+ and P- are zero then.
+Not caught: MSTDP keeping the previous spikes at a reset, which changes nothing because
+P+ and P- are zero then.
 """
 
 import pytest
@@ -69,29 +71,35 @@ class EmptyComparison(Exception):
     no expected-failure marker can hide it."""
 
 
-def _data(kind, low, steps):
+def _data(kind, low, steps, batch=1):
     g = torch.Generator().manual_seed(1)
     w0 = low + (1.0 - low) * torch.rand(N_IN, N_OUT, generator=g)
     if kind == "meanfield":
         w0 = MEANFIELD_SCALE * w0[0]
-    x = torch.rand(len(REWARDS) * steps, 1, N_IN, generator=g) < 0.3
+    x = torch.rand(len(REWARDS) * steps, batch, N_IN, generator=g) < 0.3
     return w0, x
 
 
-def _network(dt):
-    net = Network(dt=dt, batch_size=1)
+def _network(dt, batch=1):
+    net = Network(dt=dt, batch_size=batch)
     net.add_layer(Input(n=N_IN, traces=True), "in")
     net.add_layer(LIFNodes(n=N_OUT, traces=True), "out")
     return net
 
 
-def _old(kind, rule, w0, low, dt, decay=0.0, norm=None, **rule_kw):
-    net = _network(dt)
+def _nu(batch):
+    # The rules sum over the batch: divided, a larger batch does not pin the weights to
+    # their bounds, where no difference would show.
+    return tuple(n / batch for n in NU)
+
+
+def _old(kind, rule, w0, low, dt, decay=0.0, norm=None, batch=1, **rule_kw):
+    net = _network(dt, batch)
     old_rule = RULES[rule][0]
     high = MEANFIELD_SCALE if kind == "meanfield" else 1.0
     kw = dict(wmin=low, wmax=high, update_rule=old_rule, weight_decay=decay, norm=norm)
     if old_rule is not None:
-        kw.update(nu=NU, **{**RULE_KWARGS.get(rule, {}), **rule_kw})
+        kw.update(nu=_nu(batch), **{**RULE_KWARGS.get(rule, {}), **rule_kw})
     cls = {
         "dense": Connection,
         "sparse": SparseConnection,
@@ -102,9 +110,11 @@ def _old(kind, rule, w0, low, dt, decay=0.0, norm=None, **rule_kw):
     return net, lambda: conn.w.to_dense()
 
 
-def _new(kind, rule, w0, low, dt, decay=0.0, norm=None, twin_kw=None, **rule_kw):
+def _new(
+    kind, rule, w0, low, dt, decay=0.0, norm=None, twin_kw=None, batch=1, **rule_kw
+):
     """``twin_kw``: options that only the multicompartment side has."""
-    net = _network(dt)
+    net = _network(dt, batch)
     new_rule = RULES[rule][1]
     twin_kw = dict(twin_kw or {})
     conn_kw = {k: twin_kw.pop(k) for k in ("sparse_compute",) if k in twin_kw}
@@ -112,12 +122,13 @@ def _new(kind, rule, w0, low, dt, decay=0.0, norm=None, twin_kw=None, **rule_kw)
     kw = dict(range=[low, high], learning_rule=new_rule, decay=decay, norm=norm)
     kw.update(twin_kw)
     if new_rule is not None:
-        kw.update(nu=list(NU), **{**RULE_KWARGS.get(rule, {}), **rule_kw})
+        kw.update(nu=list(_nu(batch)), **{**RULE_KWARGS.get(rule, {}), **rule_kw})
     if kind == "meanfield":
         # A plain weight of w / n: the same function as the old class in exact math.
         value = (w0 / N_IN).expand(N_IN, N_OUT).clone()
     else:
         value = w0.clone()
+    kw.setdefault("batch_size", batch)
     weight = tf.Weight("w", value, sparse=kind == "sparse", **kw)
     conn = MulticompartmentConnection(
         net.layers["in"], net.layers["out"], device="cpu", pipeline=[weight], **conn_kw
@@ -128,12 +139,15 @@ def _new(kind, rule, w0, low, dt, decay=0.0, norm=None, twin_kw=None, **rule_kw)
     return net, lambda: weight.value.to_dense().reshape(-1, N_IN, N_OUT)[0]
 
 
-def _run(built, rule, x, dt, reference=True):
+def _run(built, rule, x, dt, reference=True, device="cpu", as_reward=float):
     """Spikes and voltages of every step, and weights after each chunk.
 
-    The reference side must learn. A twin that does not is left to the comparison.
+    ``as_reward`` turns a chunk's reward into the form given to ``Network.run``. The
+    reference side must learn. A twin that does not is left to the comparison.
     """
     net, weights = built
+    net.to(device)
+    x = x.to(device)
     steps = len(x) // len(REWARDS)
     net.add_monitor(Monitor(net.layers["out"], ["s", "v"], time=steps), "out")
     start = weights().clone()
@@ -141,7 +155,7 @@ def _run(built, rule, x, dt, reference=True):
     for chunk, reward in enumerate(REWARDS):
         if chunk == len(REWARDS) - 1:
             net.reset_state_variables()
-        kw = {"reward": reward} if rule in REWARD_RULES else {}
+        kw = {"reward": as_reward(reward)} if rule in REWARD_RULES else {}
         inputs = {"in": x[chunk * steps : (chunk + 1) * steps]}
         net.run(inputs=inputs, time=steps * dt, **kw)
         mon = net.monitors["out"]
@@ -166,12 +180,25 @@ def _assert_same(a, b, w_atol=0.0, v_atol=0.0):
             assert gap <= atol, f"{name} differ in chunk {chunk}: max {gap:.3g}"
 
 
-def _compare(kind, rule, low=0.0, dt=1.0, steps=STEPS, w_atol=0.0, v_atol=0.0, **kw):
-    w0, x = _data(kind, low, steps)
+def _compare(
+    kind,
+    rule,
+    low=0.0,
+    dt=1.0,
+    steps=STEPS,
+    batch=1,
+    w_atol=0.0,
+    v_atol=0.0,
+    device="cpu",
+    as_reward=float,
+    **kw,
+):
+    w0, x = _data(kind, low, steps, batch)
     twin_kw = kw.pop("twin_kw", None)
-    old = _run(_old(kind, rule, w0, low, dt, **kw), rule, x, dt)
-    twin = _new(kind, rule, w0, low, dt, twin_kw=twin_kw, **kw)
-    new = _run(twin, rule, x, dt, reference=False)
+    how = {"device": device, "as_reward": as_reward}
+    old = _run(_old(kind, rule, w0, low, dt, batch=batch, **kw), rule, x, dt, **how)
+    twin = _new(kind, rule, w0, low, dt, twin_kw=twin_kw, batch=batch, **kw)
+    new = _run(twin, rule, x, dt, reference=False, **how)
     _assert_same(old, new, w_atol, v_atol)
 
 
@@ -179,19 +206,11 @@ def _known_gap(reason, raises):
     return pytest.mark.xfail(reason=reason, raises=raises, strict=True)
 
 
-MSTDP_DRIFT = _known_gap(
-    "MCC MSTDP uses a fused rank-1 update; the weights differ from the old rule by "
-    "about 2e-7 after 60 steps and 1.2e-6 after 2000 (spikes still equal)",
-    AssertionError,
-)
-KNOWN_GAPS = {
-    ("dense", "MSTDP"): MSTDP_DRIFT,
-}
-CASES = [
-    pytest.param(kind, rule, marks=KNOWN_GAPS.get((kind, rule), ()))
-    for kind in ("dense", "sparse")
-    for rule in RULES
-]
+CASES = [(kind, rule) for kind in ("dense", "sparse") for rule in RULES]
+# The multicompartment MSTDP applies a fused rank-1 update instead of building the
+# eligibility matrix. Same formula, other rounding: accepted by the maintainer
+# (2026-12-22). The gaps below were measured over 180 steps.
+MSTDP_ATOL = {"w_atol": 2e-6, "v_atol": 1e-4}
 
 
 # --- Pairs that must match -----------------------------------------------------------
@@ -200,13 +219,49 @@ CASES = [
 @pytest.mark.parametrize("dt", [1.0, 0.5])
 @pytest.mark.parametrize("kind, rule", CASES)
 def test_twin_matches_old_class(kind, rule, dt):
-    _compare(kind, rule, dt=dt)
+    _compare(kind, rule, dt=dt, **(MSTDP_ATOL if rule == "MSTDP" else {}))
 
 
+@pytest.mark.parametrize("kind, rule", CASES)
+def test_twin_matches_at_batch_16(kind, rule):
+    """The rules sum over the batch, so the two sides may add in another order."""
+    _compare(kind, rule, batch=16, w_atol=2e-6, v_atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("batch", [1, 16])
+@pytest.mark.parametrize("kind, rule", CASES)
+def test_twin_matches_on_gpu(kind, rule, batch):
+    """CUDA fuses multiply and add differently in the two sides' formulas."""
+    _compare(kind, rule, batch=batch, device="cuda", w_atol=2e-6, v_atol=1e-4)
+
+
+@pytest.mark.parametrize("rule", ["NoOp", "PostPre"])
 @pytest.mark.parametrize("kind", ["dense", "sparse"])
-def test_twin_matches_with_weight_decay(kind):
-    """Old ``weight_decay`` and the feature's ``decay`` scale the weights alike."""
-    _compare(kind, "PostPre", decay=1e-3)
+def test_twin_matches_with_weight_decay(kind, rule):
+    """Old ``weight_decay`` and the feature's ``decay`` scale the weights alike, with a
+    learning rule and without one."""
+    _compare(kind, rule, decay=1e-3)
+
+
+REWARD_FORMS = {
+    "scalar tensor": lambda q: torch.tensor(q),
+    "[1, 1, 1]": lambda q: torch.full((1, 1, 1), q),
+    "[batch, 1, 1]": lambda q: q * torch.linspace(-1, 1, 5).view(5, 1, 1),
+    "[batch, 1, 1] in float64": lambda q: (
+        q * torch.linspace(-1, 1, 5, dtype=torch.float64).view(5, 1, 1)
+    ),
+}
+
+
+@pytest.mark.parametrize("form", REWARD_FORMS)
+@pytest.mark.parametrize("rule", REWARD_RULES)
+def test_twin_matches_with_tensor_reward(rule, form):
+    """One reward for the batch, or one per sample.
+
+    Caught: a per-sample reward applied to the wrong factor's rows, or summed.
+    """
+    _compare("dense", rule, batch=5, as_reward=REWARD_FORMS[form], **MSTDP_ATOL)
 
 
 @pytest.mark.parametrize("kind", ["dense", "sparse"])
@@ -248,13 +303,70 @@ def test_sparse_twin_normalization_matches_old_dense():
     _assert_same(old, new, w_atol=1e-6, v_atol=1e-4)
 
 
-# --- Known gaps, each with a pin of what holds today ---------------------------------
+# --- Averaged updates (only the multicompartment rules have them) ---------------------
+
+AVERAGING_RULES = ("PostPre", "MSTDP", "MSTDPET")
 
 
-@pytest.mark.parametrize("dt", [1.0, 0.5])
-def test_mstdp_twin_is_within_rounding(dt):
-    """Pin for the MSTDP drift."""
-    _compare("dense", "MSTDP", dt=dt, w_atol=2e-6, v_atol=1e-4)
+@pytest.mark.parametrize("kind", ["dense", "sparse"])
+@pytest.mark.parametrize("rule", AVERAGING_RULES)
+def test_average_of_one_update_matches_old_class(kind, rule):
+    """The average of the last one update is that update."""
+    _compare(kind, rule, twin_kw={"average_update": 1}, **MSTDP_ATOL)
+
+
+def _averaged_by_hand(rule, w, rec, reward, every, continues):
+    """Weights after a run, from the recorded spikes and traces: each step's update goes
+    into a ring of ``every`` slots that starts at zero; their mean is added at every step
+    (``continues``) or each time the ring is full. Float64, dt = 1, batch 1."""
+    s_in, x_in, s_out, x_out = (t.double().flatten(1) for t in rec)
+    low, high = 0.0, 1.0
+    p_plus, p_minus = torch.zeros(N_IN).double(), torch.zeros(N_OUT).double()
+    eligibility = torch.zeros(N_IN, N_OUT).double()
+    trace = torch.zeros(N_IN, N_OUT).double()
+    ring = torch.zeros(every, N_IN, N_OUT).double()
+    decay, decay_e = torch.tensor([-1 / 20.0, -1 / 25.0]).double().exp()
+    w = w.double().clone()
+    for t in range(len(s_in)):
+        if rule == "PostPre":  # Morrison et al. (2008), eqs. 13-14
+            step = NU[1] * torch.outer(x_in[t], s_out[t])
+            step -= NU[0] * torch.outer(s_in[t], x_out[t])
+        else:  # Florian (2007): the reward meets the eligibility of the step before
+            trace = trace * decay_e + eligibility / 25.0
+            step = NU[0] * reward * (eligibility if rule == "MSTDP" else trace)
+            p_plus = p_plus * decay + s_in[t]
+            p_minus = p_minus * decay - s_out[t]
+            eligibility = torch.outer(p_plus, s_out[t]) + torch.outer(s_in[t], p_minus)
+        ring[t % every] = step
+        if continues or t % every == every - 1:
+            w += ring.mean(0)
+        w.clamp_(low, high)
+    return w
+
+
+@pytest.mark.parametrize("continues", [False, True])
+@pytest.mark.parametrize("rule", AVERAGING_RULES)
+def test_averaged_updates(rule, continues):
+    """Caught: averaging over one slot fewer; adding the mean one step late."""
+    w0, x = _data("dense", 0.0, STEPS)
+    x = x[:58]  # not a multiple of 4: the last, unfinished ring must not be applied
+    options = {"average_update": 4, "continues_update": continues}
+    net, weights = _new("dense", rule, w0, 0.0, 1.0, **options)
+    for name in ("in", "out"):
+        net.add_monitor(Monitor(net.layers[name], ["s", "x"], time=len(x)), name)
+    reward = REWARDS[0]
+    net.run(
+        inputs={"in": x},
+        time=len(x),
+        **({"reward": reward} if rule in REWARD_RULES else {}),
+    )
+    rec = [net.monitors[n].get(v) for n in ("in", "out") for v in ("s", "x")]
+    want = _averaged_by_hand(rule, w0, rec, reward, 4, continues)
+    assert not torch.equal(weights(), w0)
+    torch.testing.assert_close(weights().double(), want, rtol=0, atol=2e-6)
+
+
+# --- Options that once kept the twin from matching ------------------------------------
 
 
 @pytest.mark.parametrize("rule", ["Hebbian", "MSTDP"])
@@ -264,6 +376,63 @@ def test_old_sparse_rules_match_old_dense(rule):
     dense = _run(_old("dense", rule, w0, 0.0, 1.0), rule, x, 1.0)
     sparse = _run(_old("sparse", rule, w0, 0.0, 1.0), rule, x, 1.0)
     _assert_same(dense, sparse, w_atol=1e-6, v_atol=1e-4)
+
+
+@pytest.mark.parametrize("kind", ["dense", "sparse"])
+def test_decay_without_rule(kind):
+    """Both sides against the formula: the weights shrink by ``1 - decay`` every
+    learning step, and not at all while learning is off."""
+    w0, x = _data(kind, 0.0, STEPS)
+    for build in (_old, _new):
+        net, weights = build(kind, "NoOp", w0, 0.0, 1.0, decay=1e-3)
+        net.run(inputs={"in": x[:STEPS]}, time=STEPS)
+        torch.testing.assert_close(weights(), w0 * (1 - 1e-3) ** STEPS)
+        net.learning = False
+        before = weights().clone()
+        net.run(inputs={"in": x[:STEPS]}, time=STEPS)
+        assert torch.equal(weights(), before)
+
+
+@pytest.mark.parametrize("kind", ["dense", "sparse"])
+def test_no_rule_and_no_decay_never_writes_the_weights(kind):
+    """The default costs nothing: the same bits, and no write to the tensor.
+
+    Caught: multiplying by 1 when ``decay`` is not set.
+    """
+    w0, x = _data(kind, 0.0, STEPS)
+    net, weights = _new(kind, "NoOp", w0, 0.0, 1.0)
+    value = net.connections[("in", "out")].pipeline[0].value
+    version = value._version
+    net.run(inputs={"in": x[:STEPS]}, time=STEPS)
+    assert value._version == version
+    assert torch.equal(weights(), w0)
+
+
+POLARITY = {"low": 0.1, "twin_kw": {"enforce_polarity": True}}
+
+
+@pytest.mark.parametrize("rule", RULES)
+def test_twin_matches_with_enforce_polarity(rule):
+    """With a lower bound above zero no weight can change sign, so the option must
+    not change anything."""
+    _compare("dense", rule, **POLARITY, **(MSTDP_ATOL if rule == "MSTDP" else {}))
+
+
+def test_twin_matches_normalization_of_signed_weights():
+    """Weights in [-1, 1] after one ``normalize`` to 4: each side divides a column by the
+    sum of its absolute weights.
+
+    Caught: the signed sum on either side.
+    """
+    w0, _ = _data("dense", -1.0, STEPS)
+    want = 4.0 * w0 / w0.abs().sum(0)
+    for kind, build in (("dense", _old), ("dense", _new), ("sparse", _new)):
+        net, weights = build(kind, "NoOp", w0, -1.0, 1.0, norm=4.0)
+        net.connections[("in", "out")].normalize()
+        torch.testing.assert_close(weights(), want)
+
+
+# --- Known gaps, each with a pin of what holds today ---------------------------------
 
 
 # The old MeanFieldConnection cannot learn (every rule but NoOp raises).
@@ -314,34 +483,3 @@ def test_meanfield_feature_is_k_times_the_old_class():
         raise EmptyComparison(f"{k} spiking sources: k times and once look the same")
     torch.testing.assert_close(old[0], k / N_IN * w0)
     torch.testing.assert_close(new[0], k * (k / N_IN) * w0)
-
-
-def test_twin_matches_decay_without_rule():
-    _compare("dense", "NoOp", decay=1e-3)
-
-
-POLARITY = {"low": 0.1, "twin_kw": {"enforce_polarity": True}}
-
-
-@pytest.mark.parametrize("rule", RULES)
-def test_twin_matches_with_enforce_polarity(rule):
-    """With a lower bound above zero no weight can change sign, so the option must
-    not change anything."""
-    tolerance = {"w_atol": 2e-6, "v_atol": 1e-4} if rule == "MSTDP" else {}
-    _compare("dense", rule, **POLARITY, **tolerance)
-
-
-def _normalized_signed_weights():
-    """Weights in [-1, 1] after one ``normalize`` to 4 on each side."""
-    w0, _ = _data("dense", -1.0, STEPS)
-    (old, w_old), (new, w_new) = (
-        build("dense", "NoOp", w0, -1.0, 1.0, norm=4.0) for build in (_old, _new)
-    )
-    for net in (old, new):
-        net.connections[("in", "out")].normalize()
-    return w0, w_old(), w_new()
-
-
-def test_twin_matches_normalization_of_signed_weights():
-    _, w_old, w_new = _normalized_signed_weights()
-    torch.testing.assert_close(w_new, w_old)
