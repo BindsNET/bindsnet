@@ -16,6 +16,9 @@ from bindsnet.network.shapes import (
     MCC_Conv1dConnection,
     MCC_Conv2dConnection,
     MCC_Conv3dConnection,
+    MCC_MaxPool1dConnection,
+    MCC_MaxPool2dConnection,
+    MCC_MaxPool3dConnection,
     MCC_MeanFieldConnection,
     MCC_SparseConnection,
     Topology,
@@ -357,8 +360,9 @@ class AbstractMulticompartmentConnection(ABC, Module):
         on their original device and ``compute``/``update`` raise a cpu/cuda device
         mismatch. The feature value is moved in place (via ``.data``), so whoever holds
         it keeps the same tensor. A rule's learning rates stay on the CPU, where reading
-        them costs no sync. With ``.double()`` or ``.half()`` its tensors keep their type:
-        a rule reads the layers in ``float32``, whatever the type of the weights.
+        them costs no sync. With ``.double()`` or ``.half()`` the tensors of a rule and of
+        the shape keep their type: both read the layers in ``float32``, whatever the type
+        of the weights.
         """
         super()._apply(fn, recurse)
         for feature in self.pipeline:
@@ -378,7 +382,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 _move_tensors(rule, fn, skip=("nu",), keep_type=True)
                 if isinstance(getattr(rule, "nu", None), torch.Tensor):
                     rule.nu = rule.nu.cpu()  # a file may have put it elsewhere
-        _move_tensors(self.topology, fn)
+        _move_tensors(self.topology, fn, keep_type=True)
         return self
 
 
@@ -926,8 +930,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 state = rule.state_tensors()
                 saved.update({f"{key}.rule.{k}": v for k, v in state.items()})
         for name in self.topology.state:
-            if getattr(self.topology, name) is not None:
-                saved[f"topology.{name}"] = getattr(self.topology, name)
+            saved[f"topology.{name}"] = getattr(self.topology, name)
         for key, value in saved.items():
             destination[prefix + key] = value if keep_vars else value.detach()
 
@@ -993,9 +996,15 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 same = set(state) <= set(rule.state)
                 rule.load_state_tensors(state if same else {})
         for name in self.topology.state:
-            t = take(f"{prefix}topology.{name}")
-            if t is not None:
-                setattr(self.topology, name, t.detach().clone().to(self.device))
+            key = f"{prefix}topology.{name}"
+            t, now = take(key), getattr(self.topology, name)
+            if t is not None and t.shape[1:] != now.shape[1:]:
+                error_msgs.append(
+                    f"size mismatch for {key}: the checkpoint has shape "
+                    f"{tuple(t.shape)}, the current one {tuple(now.shape)}."
+                )
+            elif t is not None:  # on the device and in the type of the present one
+                setattr(self.topology, name, t.detach().clone().to(now))
         self._fold_cache = None
         super()._load_from_state_dict(
             state_dict,
@@ -1057,6 +1066,10 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         for name in self.topology.state:
             if prefix + name in state_dict:
                 state_dict[f"{prefix}topology.{name}"] = state_dict.pop(prefix + name)
+        if self.topology.param_shape is None:
+            # The older classes saved limits also where there is no weight.
+            for name in ("wmin", "wmax"):
+                state_dict.pop(prefix + name, None)
         weight = self._weight
         if weight is None or prefix + "w" not in state_dict:
             return
@@ -1216,12 +1229,14 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                     bias = term if bias is None else bias + term
                 else:
                     b = term if b is None else b + term
-        # A feature may give a number; without any factor every weight is 1.
-        a = 1.0 if a is None else a
-        a = a if isinstance(a, torch.Tensor) else torch.tensor(float(a)).to(s.device)
-        a = spread(a, shape)
-        if not a.is_floating_point():
-            a = a.float()
+        if shape is not None:  # else there are no weights
+            # A feature may give a number; without any factor every weight is 1.
+            a = 1.0 if a is None else a
+            if not isinstance(a, torch.Tensor):
+                a = torch.tensor(float(a)).to(s.device)
+            a = spread(a, shape)
+            if not a.is_floating_point():
+                a = a.float()
         if b is not None and not isinstance(b, torch.Tensor):
             b = torch.tensor(float(b)).to(s.device)
         offset = None if b is None else topology.offset(b)
@@ -1345,8 +1360,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         for f in self.pipeline:
             f.reset_state_variables()
         for name in self.topology.state:
-            if getattr(self.topology, name) is not None:
-                getattr(self.topology, name).zero_()
+            fresh = torch.zeros_like(getattr(self.topology, name))
+            setattr(self.topology, name, fresh)
 
 
 class Conv1dConnection(AbstractConnection):

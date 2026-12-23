@@ -177,6 +177,97 @@ def local(in_channels, size, n_filters, kernel, stride):
     return _synapses(triples, math.prod(source_shape), n_target, param_shape)
 
 
+class MaxPoolReference:
+    """
+    Spiking max pooling, 1 to 3 dimensions: each target copies the activity of the
+    source neuron in its window that has been most active so far. Channels never mix.
+
+    :param channels: Channels of the source and of the target.
+    :param size: Source size without the channels, one entry per dimension.
+    :param kernel: Window size; it and the next three have one entry per dimension.
+    :param stride: Step between windows.
+    :param padding: Places added at both ends; they hold no neuron and never win.
+    :param dilation: Distance between the places of a window.
+    :param decay: Share of each count lost at every step, or None.
+    """
+
+    def __init__(self, channels, size, kernel, stride, padding, dilation, decay=None):
+        assert len(size) == len(kernel) == len(stride) == len(padding) == len(dilation)
+        dims = range(len(size))
+        out_size = []
+        for d in dims:
+            reach = dilation[d] * (kernel[d] - 1) + 1  # inputs the kernel spans
+            out_size.append((size[d] + 2 * padding[d] - reach) // stride[d] + 1)
+
+        self.source_shape = (channels, *size)
+        self.target_shape = (channels, *out_size)
+        self.decay = decay
+
+        # Per location the neurons it looks at, in the order of the kernel taps, as flat
+        # positions within one channel.
+        self.windows = []
+        for location in _positions(out_size):
+            window = []
+            for k in _positions(kernel):
+                at = [
+                    location[d] * stride[d] + k[d] * dilation[d] - padding[d]
+                    for d in dims
+                ]
+                if any(at[d] < 0 or at[d] >= size[d] for d in dims):
+                    continue
+                window.append(_flat(at, size))
+            assert window, f"the window at {location} holds no neuron"
+            self.windows.append(window)
+
+        # Running count of every source neuron, [batch, channels, *size]; no sample yet.
+        self.counts = torch.zeros(0, *self.source_shape, dtype=torch.float64)
+        # Of the last step: who won, [batch, *target_shape], as a flat position within
+        # the channel, and the smallest gap above 0 between a winner's count and another
+        # count in its window (inf if there is none).
+        self.winners = None
+        self.margin = math.inf
+
+    def reset(self):
+        """Set all counts to 0."""
+        self.counts = torch.zeros_like(self.counts)
+
+    def step(self, s):
+        """
+        One time step, ``[batch, *target_shape]``.
+
+        :param s: Source activity of this step, ``[batch, channels, *size]``.
+        """
+        s = _f64(s)
+        assert tuple(s.shape[1:]) == self.source_shape, f"wrong input shape {s.shape}"
+        if len(s) != len(self.counts):  # another number of samples starts again
+            self.counts = torch.zeros_like(s)
+        if self.decay is not None:
+            self.counts = self.counts - self.decay * self.counts
+        self.counts = self.counts + s
+
+        # Nested lists [sample][channel][position]; Python floats are float64.
+        counts, activity = self.counts.flatten(2).tolist(), s.flatten(2).tolist()
+        out, winners, self.margin = [], [], math.inf
+        for b in range(len(s)):
+            for c in range(self.source_shape[0]):
+                count = counts[b][c]
+                for window in self.windows:
+                    winner = window[0]
+                    for i in window:
+                        if count[i] > count[winner]:  # so on a tie the first one stays
+                            winner = i
+                    for i in window:
+                        gap = count[winner] - count[i]
+                        if gap > 0:
+                            self.margin = min(self.margin, gap)
+                    winners.append(winner)
+                    out.append(activity[b][c][winner])
+
+        shape = (len(s), *self.target_shape)
+        self.winners = torch.tensor(winners, dtype=torch.long).reshape(shape)
+        return torch.tensor(out, dtype=torch.float64).reshape(shape)
+
+
 # ---------------------------------------------------------------------------
 # Part 2: learning rules
 # ---------------------------------------------------------------------------

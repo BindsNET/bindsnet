@@ -267,6 +267,33 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   Input without a batch dimension, `[time, channels, *size]`, works for one channel, with
   every rule. With more channels it is refused: `Network.run` takes the channels for the
   batch, and the old classes then give each of these samples the whole input.
+- `MCC_MaxPool1dConnection`, `MCC_MaxPool2dConnection` and `MCC_MaxPool3dConnection` (in
+  `bindsnet.network.topology`): functions that take the arguments of `MaxPool1dConnection`,
+  `MaxPool2dConnection` and `MaxPoo3dConnection` and return a `MulticompartmentConnection`
+  with the shape `MaxPool` (in `bindsnet.network.shapes`). The results equal those of the
+  old classes bit for bit, on the CPU and on a GPU. A network saved with an old class as a
+  `state_dict` loads, also with another number of samples than before. The running counts
+  of spikes are in `conn.topology.firing_rates`, no longer on the connection. To record
+  them, use `Monitor(conn.topology, ["firing_rates"])`: a `NetworkMonitor` that is asked
+  for `firing_rates` leaves the connection out without a message. New: a CSRM target
+  layer, `traces`, and input without a batch dimension, `[time, 1, *size]`, for a layer
+  with one channel. Refused with an error, where the old classes go on without a message:
+  - The arguments `w`, `b`, `norm`, `wmin`, `wmax` and `update_rule`: max pooling has no
+    weights, and the old classes do nothing with them.
+  - A target layer of another size than the pooling gives. If the pooling gives one
+    value per channel, the old classes copy it to every neuron of a larger target.
+  - A window that holds only padding, possible with a padding and a dilation above 1. The
+    old 2D and 3D classes give such a target the spikes of an unrelated neuron, or stop
+    with an error about an index.
+  - Input of another size than the source layer, where the result still fits the target.
+    Among it is input with one channel for a layer with several, which the old classes
+    give to all channels of the target.
+  - A source layer without channels, and a tuple with one number for several dimensions.
+
+  The counts are always in `float32`. After `network.half()` the old classes count in
+  `float16` until the next reset, where a count cannot grow past 2048, and after
+  `network.double()` in `float64`. A `decay` given as a tensor moves with the network; in
+  the old classes it stays behind and the run stops on a GPU.
 - `conn.w` of a sparse weight is a tensor to read: a write into it would be lost, so it
   raises an error. `conn.w = x` and `conn.w *= 2` work. To build another connection from
   it, give `conn.w.clone()`. `conn.wmin` and `conn.wmax` are a number or a tensor, as the
@@ -304,6 +331,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `test/network/test_conv_equivalence.py` and `test_shape_conv.py`: compare the
   multicompartment convolutions with the old classes, and with a plain double-precision
   loop.
+- `test/network/test_shape_pool.py`: compares the multicompartment max pooling with the
+  old classes, and with a plain double-precision loop.
 - `examples/benchmark/mcc_vs_old_bench.py`: time and memory of the old connection
   classes against their multicompartment versions, and of one version of the code
   against another.

@@ -102,7 +102,8 @@ class Topology(ABC):
     keeps_samples = True
     # False: the shape has no correlation, so no learning rule works on it.
     learns = True
-    # Names of the tensors that are saved, moved and reset with the connection.
+    # Names of the tensors, ``[batch, ...]``, that are saved, moved and reset with the
+    # connection. They exist from :meth:`bind` on.
     state: Tuple[str, ...] = ()
     # Set when a connection takes the shape; a shape belongs to one connection.
     connected = False

@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "poisson and PoissonEncoder gain true_poisson, an opt-in Poisson process",
+  "reason": "MaxPool shape and MCC_MaxPool1d/2d/3dConnection added",
   "date": "2026-12-23",
-  "commit": "01ade2f",
+  "commit": "2ee3cf6",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -81,6 +81,11 @@
    "date": "2026-12-23",
    "commit": "01ade2f",
    "reason": "poisson and PoissonEncoder gain true_poisson, an opt-in Poisson process"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "2ee3cf6",
+   "reason": "MaxPool shape and MCC_MaxPool1d/2d/3dConnection added"
   }
  ],
  "surface": {
@@ -426,6 +431,16 @@
   "bindsnet.network.shapes.dense.Mean.corr": "(self, pre, post, stored=None)",
   "bindsnet.network.shapes.dense.Mean.offset": "(self, b)",
   "bindsnet.network.shapes.dense.Mean.source_positive": "(self, w)",
+  "bindsnet.network.shapes.pool.MCC_MaxPool1dConnection": "(source, target, kernel_size, stride=1, padding=0, dilation=1, *, decay=None, device=None, traces=False)",
+  "bindsnet.network.shapes.pool.MCC_MaxPool2dConnection": "(source, target, kernel_size, stride=1, padding=0, dilation=1, *, decay=None, device=None, traces=False)",
+  "bindsnet.network.shapes.pool.MCC_MaxPool3dConnection": "(source, target, kernel_size, stride=1, padding=0, dilation=1, *, decay=None, device=None, traces=False)",
+  "bindsnet.network.shapes.pool.MaxPool": "(kernel_size, stride=1, padding=0, dilation=1, decay=None)",
+  "bindsnet.network.shapes.pool.MaxPool.abs_sum": "(self, *args, **kwargs)",
+  "bindsnet.network.shapes.pool.MaxPool.apply": "(self, s, a=None, bias=None)",
+  "bindsnet.network.shapes.pool.MaxPool.bind": "(self, source, target)",
+  "bindsnet.network.shapes.pool.MaxPool.corr": "(self, *args, **kwargs)",
+  "bindsnet.network.shapes.pool.MaxPool.offset": "(self, *args, **kwargs)",
+  "bindsnet.network.shapes.pool.MaxPool.source_positive": "(self, *args, **kwargs)",
   "bindsnet.network.topology.AbstractConnection": "(source, target, nu=None, reduction=None, weight_decay=0.0, **kwargs)",
   "bindsnet.network.topology.AbstractConnection.cast_dtype_if_needed": "(w, w_dtype)",
   "bindsnet.network.topology.AbstractConnection.compute": "(self, s)",

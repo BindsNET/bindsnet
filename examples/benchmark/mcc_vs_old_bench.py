@@ -1,6 +1,6 @@
 """
 Old connection classes against their multicompartment twins, on the same seeded
-networks, and the old-only shapes (local, max-pool) as a baseline.
+networks, and the old-only shapes (local) as a baseline.
 
 Each side of a comparison is a code root (a checkout or worktree). The driver
 starts one long-lived worker process per side with ``PYTHONPATH`` set to that root;
@@ -73,11 +73,12 @@ def workloads(devices, batches):
                 ("local2d", "PostPre"),
                 ("local2d", "MSTDP"),
                 ("local3d", "PostPre"),
-                ("maxpool1d", "none"),
-                ("maxpool2d", "none"),
-                ("maxpool3d", "none"),
             ):
                 out.append(dict(shape=shape, rule=rule, impl="old", batch=b))
+            for shape in ("maxpool1d", "maxpool2d", "maxpool3d"):
+                for rule in ("none", "decay"):  # no rule: a decay of the counts
+                    for impl in ("old", "mcc"):
+                        out.append(dict(shape=shape, rule=rule, impl=impl, batch=b))
         for w in out:
             w.setdefault("device", dev)
     for w in out:
@@ -125,7 +126,8 @@ def build(w):
     net.add_layer(Input(shape=list(src_shape), traces=True), "in")
     net.add_layer(LIFNodes(shape=list(tgt_shape), traces=True), "out")
     src, tgt = net.layers["in"], net.layers["out"]
-    rule = w["rule"]
+    decay = 0.1 if w["rule"] == "decay" else None
+    rule = "none" if w["rule"] == "decay" else w["rule"]
     old_rule = None if rule == "none" else getattr(L, rule)
     new_rule = None if rule == "none" else getattr(M, rule)
     nu = (1e-4, 1e-2) if rule == "PostPre" else (1e-3, 1e-3)
@@ -194,12 +196,11 @@ def build(w):
             src, tgt, kernel_size=k, stride=s, n_filters=tgt_shape[0], **bounds, **learn
         )
     else:
-        cls = {
-            "maxpool1d": T.MaxPool1dConnection,
-            "maxpool2d": T.MaxPool2dConnection,
-            "maxpool3d": T.MaxPoo3dConnection,  # the old name has a typo
-        }[w["shape"]]
-        conn = cls(src, tgt, kernel_size=2, stride=2)
+        dims = w["shape"][7:]
+        name = f"MCC_MaxPool{dims}Connection"
+        if w["impl"] == "old":  # the old 3D name has a typo
+            name = f"MaxPoo{'' if dims == '3d' else 'l'}{dims}Connection"
+        conn = getattr(T, name)(src, tgt, kernel_size=2, stride=2, decay=decay)
     net.add_connection(conn, "in", "out")
     net.to(w["device"])
     run_kw = {"reward": 1.0} if rule in ("MSTDP", "MSTDPET") else {}

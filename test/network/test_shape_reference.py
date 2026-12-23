@@ -6,9 +6,17 @@ import random
 import pytest
 import torch
 import torch.nn.functional as F
-from shape_reference import RuleReference, Synapses, conv, dense, local
+from shape_reference import (
+    MaxPoolReference,
+    RuleReference,
+    Synapses,
+    conv,
+    dense,
+    local,
+)
 
 CONV = {1: F.conv1d, 2: F.conv2d, 3: F.conv3d}
+MAX_POOL = {1: F.max_pool1d, 2: F.max_pool2d, 3: F.max_pool3d}
 
 
 def rand(*shape):
@@ -149,6 +157,178 @@ def test_local_weights_belong_to_one_target():
         w[:, t] = 1
         reached = synapses.matrix(w).sum(0)
         close(reached, 8 * torch.eye(synapses.n_target)[t])
+
+
+# ---------------------------------------------------------------------------
+# Max pooling
+# ---------------------------------------------------------------------------
+
+
+def random_pool(dims, seed):
+    """Random arguments for ``MaxPoolReference``, drawn separately per dimension."""
+    rng = random.Random(seed)
+
+    def draw(low, high):
+        return tuple(rng.randint(low, high) for _ in range(dims))
+
+    kernel, dilation = draw(1, 4), draw(1, 3)
+    padding = tuple(rng.randint(0, k // 2) for k in kernel)  # torch allows no more
+    # Large enough that every window holds a neuron.
+    size = tuple(
+        d * (k - 1) + 1 - p + more
+        for k, d, p, more in zip(kernel, dilation, padding, draw(0, 3), strict=True)
+    )
+    return dict(
+        channels=rng.randint(1, 3),
+        size=size,
+        kernel=kernel,
+        stride=draw(1, 3),
+        padding=padding,
+        dilation=dilation,
+    )
+
+
+def test_max_pool_by_hand():
+    """
+    Three neurons, windows (0, 1) and (1, 2), no decay.
+
+    spikes    counts    winners   output
+    1, 1, 0   1, 1, 0   0*, 1     1, 1
+    1, 0, 0   2, 1, 0   0, 1      1, 0
+    1, 0, 0   3, 1, 0   0, 1      1, 0
+    0, 1, 0   3, 2, 0   0, 1      0, 1    neuron 1 spikes but loses the first window
+    0, 1, 1   3, 3, 1   0*, 1     0, 1    the same on a tie (*)
+    0, 0, 1   3, 3, 2   0*, 1     0, 0
+    1, 0, 1   4, 3, 3   0, 1*     1, 0
+
+    Caught: ``>`` replaced by ``>=`` where the winner is chosen.
+    """
+    pool = MaxPoolReference(1, (3,), (2,), (1,), (0,), (1,))
+    assert pool.target_shape == (1, 2)
+    for s, counts, winners, out, margin in [
+        ([1, 1, 0], [1, 1, 0], [0, 1], [1, 1], 1),
+        ([1, 0, 0], [2, 1, 0], [0, 1], [1, 0], 1),
+        ([1, 0, 0], [3, 1, 0], [0, 1], [1, 0], 1),
+        ([0, 1, 0], [3, 2, 0], [0, 1], [0, 1], 1),
+        ([0, 1, 1], [3, 3, 1], [0, 1], [0, 1], 2),
+        ([0, 0, 1], [3, 3, 2], [0, 1], [0, 0], 1),
+        ([1, 0, 1], [4, 3, 3], [0, 1], [1, 0], 1),
+    ]:
+        close(pool.step(torch.tensor([[s]])), [[out]])
+        close(pool.counts, [[counts]])
+        assert pool.winners.tolist() == [[winners]]
+        assert pool.margin == margin
+
+
+def test_max_pool_decay():
+    """
+    Neuron 0 spikes twice, then neuron 1 once. A plain sum keeps neuron 0 (2 against 1),
+    decay 1/2 lets neuron 1 win (0.75 against 1), until neuron 0 spikes again.
+
+    Caught: the spikes added before the decay.
+    """
+    spikes = [[1, 0], [1, 0], [0, 1], [0, 0], [1, 0]]
+    decayed = [[1, 0], [1.5, 0], [0.75, 1], [0.375, 0.5], [1.1875, 0.25]]
+    for decay, winners, out in [
+        (None, [0, 0, 0, 0, 0], [1, 1, 0, 0, 1]),
+        (0.5, [0, 0, 1, 1, 0], [1, 1, 1, 0, 1]),
+    ]:
+        pool = MaxPoolReference(1, (2,), (2,), (1,), (0,), (1,), decay)
+        for t, s in enumerate(spikes):
+            close(pool.step(torch.tensor([[s]])), [[[out[t]]]])
+            assert pool.winners.item() == winners[t]
+            if decay is not None:
+                close(pool.counts, [[decayed[t]]])
+                assert pool.margin == abs(decayed[t][0] - decayed[t][1])
+
+
+def test_max_pool_starts_again():
+    """
+    After a reset, and with another number of samples, neuron 0's old lead is gone.
+
+    Caught: ``reset`` without effect; also counts kept when the samples change.
+    """
+    pool = MaxPoolReference(1, (2,), (2,), (1,), (0,), (1,))
+    lead, other = torch.tensor([[[1, 0]]]), torch.tensor([[[0, 1]]])
+
+    pool.step(lead)
+    pool.step(lead)
+    close(pool.step(other), [[[0]]])
+    pool.reset()
+    close(pool.counts, [[[0, 0]]])
+    close(pool.step(other), [[[1]]])
+
+    pool.step(lead)
+    pool.step(lead)
+    close(pool.step(other.expand(3, 1, 2)), [[[1]]] * 3)
+    close(pool.counts, [[[0, 1]]] * 3)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dims", [1, 2, 3])
+def test_max_pool_matches_torch(dims, device):
+    """
+    The winners are the ``return_indices`` of ``torch.nn.functional.max_poolNd`` of the
+    counts, ties included, and the output is what they do in this step.
+
+    Caught: ``k[d] * dilation[d]`` replaced by ``k[d]`` in ``MaxPoolReference``.
+    """
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no CUDA")
+    torch.manual_seed(dims)
+    ties = 0
+    for seed in range(40):
+        a = random_pool(dims, seed)
+        pool = MaxPoolReference(**a)
+        # Few different whole numbers, so ties are frequent and float32 is exact.
+        shape = (2, a["channels"], *a["size"])
+        before, s = torch.randint(-2, 3, shape), torch.randint(0, 2, shape)
+        pool.step(before)
+        out = pool.step(s)
+
+        counts = (before + s).to(device, torch.float32)
+        geometry = a["kernel"], a["stride"], a["padding"], a["dilation"]
+        _, indices = MAX_POOL[dims](counts, *geometry, return_indices=True)
+        indices = indices.cpu()
+        assert torch.equal(pool.winners, indices), a
+        close(out, s.flatten(2).gather(2, indices.flatten(2)).reshape(out.shape))
+
+        for count in counts.flatten(2).flatten(0, 1).tolist():
+            for window in pool.windows:
+                values = [count[i] for i in window]
+                ties += values.count(max(values)) > 1
+    assert ties > 20
+
+
+def test_max_pool_keeps_channels_and_samples_apart():
+    """
+    Every channel of every sample gives what it gives alone.
+
+    Caught: ``counts[b][c]`` replaced by ``counts[0][c]``; also by ``counts[b][0]``.
+    """
+    torch.manual_seed(0)
+    geometry = (5, 4), (3, 2), (2, 1), (1, 0), (1, 2), 0.1
+    together = MaxPoolReference(2, *geometry)
+    alone = {(b, c): MaxPoolReference(1, *geometry) for b in range(3) for c in range(2)}
+    for _ in range(20):
+        s = torch.randint(0, 2, (3, 2, 5, 4))
+        out = together.step(s)
+        for (b, c), pool in alone.items():
+            close(out[b, c], pool.step(s[b, c][None, None])[0, 0])
+        assert together.margin == min(pool.margin for pool in alone.values())
+
+
+def test_max_pool_padding_never_wins():
+    """
+    Places in the padding lose against negative counts too. The windows of the first
+    case hold one neuron each; those of the second hold (0, 1), (0, 1, 2) and (1, 2).
+
+    Caught: a padding place taking part with count 0 and activity 0.
+    """
+    pool = MaxPoolReference(1, (2,), (2,), (2,), (1,), (1,))
+    close(pool.step(torch.tensor([[[-3.0, -2.0]]])), [[[-3, -2]]])
+    pool = MaxPoolReference(1, (3,), (3,), (1,), (1,), (1,))
+    close(pool.step(torch.tensor([[[-3.0, -4.0, -2.0]]])), [[[-3, -2, -2]]])
 
 
 # ---------------------------------------------------------------------------

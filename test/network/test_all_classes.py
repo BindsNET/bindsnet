@@ -331,6 +331,19 @@ MCC_SPECS = {
     "MCC_Conv1dConnection": ("Conv", (2, 12), (3, 10), {"kernel_size": 3}),
     "MCC_Conv2dConnection": ("Conv", (2, 8, 8), (3, 6, 6), {"kernel_size": 3}),
     "MCC_Conv3dConnection": ("Conv", (1, 6, 6, 6), (2, 4, 4, 4), {"kernel_size": 3}),
+    "MCC_MaxPool1dConnection": (
+        "MaxPool",
+        (2, 8),
+        (2, 4),
+        {"kernel_size": 2, "stride": 2},
+    ),
+    "MCC_MaxPool2dConnection": ("MaxPool", (2, 8, 8), (2, 7, 7), {"kernel_size": 2}),
+    "MCC_MaxPool3dConnection": (
+        "MaxPool",
+        (2, 4, 4, 4),
+        (2, 3, 3, 3),
+        {"kernel_size": 2},
+    ),
 }
 
 
@@ -347,10 +360,10 @@ def test_every_shape_and_mcc_function_has_a_spec():
 @pytest.mark.parametrize("rule_name", sorted(MCC_RULE_CLASSES))
 def test_mcc_rule_on_every_shape(rule_name, name):
     """Each multicompartment rule runs on each shape and moves its weights, or the shape
-    refuses it when the connection is built.
+    refuses it when the connection is built. The max-pool functions do not take a rule.
 
     Caught: ``learns = False`` removed from ``Mean``; the ``w.add_`` of the sparse branch
-    removed from ``Dense.add_corr_``.
+    removed from ``Dense.add_corr_``; ``**kwargs`` accepted by ``MCC_MaxPool2dConnection``.
     """
     shape_name, src_shape, tgt_shape, kwargs = MCC_SPECS[name]
     torch.manual_seed(0)
@@ -360,6 +373,10 @@ def test_mcc_rule_on_every_shape(rule_name, name):
     net.add_layer(src, name="in")
     net.add_layer(tgt, name="out")
     rule = MCC_RULE_CLASSES[rule_name]
+    if shape_name == "MaxPool":
+        with pytest.raises(TypeError, match="unexpected keyword argument"):
+            MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
+        return
     kwargs = {"nu": (1e-2, 1e-2), "wmin": 0.0, "wmax": 1.0, **kwargs}
     if rule_name != "NoOp" and not SHAPE_CLASSES[shape_name].learns:
         with pytest.raises(ValueError, match="no learning rule works"):
