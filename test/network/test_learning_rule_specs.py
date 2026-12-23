@@ -93,7 +93,12 @@ from bindsnet.learning import (
 from bindsnet.models import DiehlAndCook2015
 from bindsnet.network import Network
 from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
-from bindsnet.network.topology import Connection, MulticompartmentConnection
+from bindsnet.network.topology import (
+    Connection,
+    LocalConnection,
+    MulticompartmentConnection,
+    SparseConnection,
+)
 from bindsnet.network.topology_features import Weight
 
 TOL = 1e-5
@@ -496,6 +501,96 @@ class TestRmaxVasilaki2009:
         assert torch.allclose(
             rule.eligibility_trace[0], torch.tensor([1.0, 0.0, 1.0, 0.0]), atol=1e-6
         )
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="needs a GPU"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("sizes", [(4, 1), (1, 4), (4, 2)])
+@pytest.mark.parametrize("conn_cls", [Connection, SparseConnection, LocalConnection])
+class TestRmaxAnotherBatchSize:
+    """The rule keeps one trace per sample from run to run, until a reset. (The same for
+    ``MSTDP`` and ``MSTDPET``: ``test_mstdp_florian.py``.)"""
+
+    @staticmethod
+    def _build(conn_cls, device):
+        torch.manual_seed(0)
+        local = conn_cls is LocalConnection
+        net = Network()
+        net.add_layer(
+            Input(
+                shape=(1, 5, 5) if local else (12,), traces=True, traces_additive=True
+            ),
+            "in",
+        )
+        net.add_layer(SRM0Nodes(shape=(2, 3, 3) if local else (6,)), "out")
+        if local:
+            kw = dict(kernel_size=3, stride=1, n_filters=2)
+        else:
+            w = torch.rand(12, 6)
+            kw = dict(w=w.to_sparse() if conn_cls is SparseConnection else w)
+        kw.update(update_rule=Rmax, nu=1e-2, reduction=torch.sum)
+        conn = conn_cls(net.layers["in"], net.layers["out"], **kw)
+        if local:  # Its random weights come from numpy, not from the seed above.
+            conn.w.data = torch.rand(conn.w.shape) * (conn.w != 0)
+        net.add_connection(conn, "in", "out")
+        net.to(device)
+        return net, conn
+
+    @staticmethod
+    def _run(net, batch, seed):
+        torch.manual_seed(seed)  # The target neurons fire at random.
+        s = torch.rand(8, batch, *net.layers["in"].shape) < 0.5
+        device = net.connections[("in", "out")].w.device
+        net.run({"in": s.to(device)}, time=8, reward=1.0)
+
+    def test_is_an_error_before_a_weight_changes(self, conn_cls, sizes, device):
+        """Caught: no check. One sample after a batch was then added to the trace of every
+        old sample, and learned several times too much without a message."""
+        net, conn = self._build(conn_cls, device)
+        self._run(net, sizes[0], seed=1)
+        before = conn.w.detach().to_dense().clone()
+        with pytest.raises(RuntimeError, match="Rmax .*reset_state_variables"):
+            self._run(net, sizes[1], seed=2)
+        assert torch.equal(conn.w.to_dense(), before)
+
+    def test_works_after_a_reset(self, conn_cls, sizes, device):
+        """As in a new network that starts with the same weights.
+
+        Caught: a trace that outlives the reset.
+        """
+        net, conn = self._build(conn_cls, device)
+        self._run(net, sizes[0], seed=1)
+        net.reset_state_variables()
+        fresh, twin = self._build(conn_cls, device)
+        with torch.no_grad():
+            twin.w.copy_(conn.w)
+        before = conn.w.detach().to_dense().clone()
+        self._run(net, sizes[1], seed=2)
+        self._run(fresh, sizes[1], seed=2)
+        torch.testing.assert_close(conn.w.to_dense(), twin.w.to_dense())
+        assert not torch.allclose(conn.w.to_dense(), before)
+
+    def test_is_allowed_without_learning(self, conn_cls, sizes, device):
+        """A test with another batch size between two training runs.
+
+        Caught: an error at every change of the batch size.
+        """
+        net, _ = self._build(conn_cls, device)
+        self._run(net, sizes[0], seed=1)
+        net.learning = False
+        self._run(net, sizes[1], seed=2)
+        net.learning = True
+        self._run(net, sizes[0], seed=3)
 
 
 class TestClampEntersTraces:

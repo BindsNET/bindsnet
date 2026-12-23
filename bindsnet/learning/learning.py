@@ -104,14 +104,15 @@ def _cached_decay(rule, name: str) -> torch.Tensor:
     return cache[key]
 
 
-def _refuse_other_batch_size(rule) -> None:
+def _refuse_other_batch_size(rule, name: str) -> None:
     # language=rst
     """
-    Raise if the traces are left from a run with another number of samples. On a GPU
-    torch does not always notice: ``torch.bmm`` and a convolution step that cuDNN has
-    planned before then read memory that does not belong to the traces (torch 2.14.1).
+    Raise if the traces (attribute ``name``) are left from a run with another number of
+    samples. torch does not always notice. On a GPU, ``torch.bmm`` and a convolution step
+    that cuDNN has planned before then read memory that does not belong to the traces
+    (torch 2.14.1). In ``Rmax``, one new sample is added to the trace of every old one.
     """
-    traces, batch_size = rule.__dict__.get("p_plus"), rule.source.batch_size
+    traces, batch_size = rule.__dict__.get(name), rule.source.batch_size
     if traces is not None and traces.size(0) != batch_size:
         raise RuntimeError(
             f"{type(rule).__name__} holds the traces of a run with {traces.size(0)} "
@@ -131,7 +132,7 @@ def _reward_rates(rule, kwargs: dict, device: torch.device):
     Every update of ``MSTDP`` and ``MSTDPET`` asks for them before it changes a weight,
     so the traces are checked here.
     """
-    _refuse_other_batch_size(rule)
+    _refuse_other_batch_size(rule, "p_plus")
     cache = rule.__dict__.setdefault("_rate_cache", {})
     if cache.get("device") != device:
         cache["device"] = device
@@ -2790,6 +2791,7 @@ class Rmax(LearningRule):
             A per-sample reward has shape ``[batch, 1, 1]``.
         """
         batch_size = self.source.batch_size
+        _refuse_other_batch_size(self, "eligibility_trace")
 
         # Initialize eligibility trace (one per sample).
         if not hasattr(self, "eligibility_trace"):

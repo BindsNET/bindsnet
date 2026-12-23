@@ -70,6 +70,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `Conv2dConnection` and `Conv3dConnection` if the program had learned with single samples
   before. Results of such runs are wrong and should be made again, with a reset before the
   batch size changes.
+- `Rmax` stops with the same error. Before, a run with one sample after runs with more did
+  not raise with a `reduction` of your own, on a CPU and a GPU: the new sample was added to
+  the trace of every old one. After runs with 4 samples it learned 8 to 11 times too much
+  with `torch.sum` and about 2 times with `torch.mean` in tests. Affects `Connection`,
+  `SparseConnection` and `LocalConnection`. Results of such runs are wrong, too.
 - What you change by hand on a multicompartment feature or its learning rule, after the
   connection was built, now reaches the learning. Before, three such changes were ignored
   without a message:
