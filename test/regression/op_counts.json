@@ -3,29 +3,29 @@
   "torch": "2.14.1+cu130",
   "python": "3.11.9",
   "date": "2026-12-23",
-  "commit": "43043ec9e46ec265d107918ce11b42d07326a2e1+uncommitted bindsnet code changes",
-  "reason": "Stage 4: workloads for the multicompartment convolutions in 1D to 3D"
+  "commit": "22a839ad00d2c92e2fd491b9851594a52f25b0ee+uncommitted bindsnet code changes",
+  "reason": "Shapes return the output in the form of the target layer: a convolution no longer flattens it and shapes it back"
  },
  "excluded": {},
  "totals": {
-  "conv1d.MSTDP.b1": 26,
-  "conv1d.MSTDP.b4": 26,
-  "conv1d.MSTDPET.b1": 29,
-  "conv1d.MSTDPET.b4": 29,
-  "conv1d.PostPre.b1": 33,
-  "conv1d.PostPre.b4": 33,
-  "conv2d.MSTDP.b1": 26,
-  "conv2d.MSTDP.b4": 26,
-  "conv2d.MSTDPET.b1": 29,
-  "conv2d.MSTDPET.b4": 29,
-  "conv2d.PostPre.b1": 27,
-  "conv2d.PostPre.b4": 27,
-  "conv3d.MSTDP.b1": 26,
-  "conv3d.MSTDP.b4": 26,
-  "conv3d.MSTDPET.b1": 29,
-  "conv3d.MSTDPET.b4": 29,
-  "conv3d.PostPre.b1": 39,
-  "conv3d.PostPre.b4": 39,
+  "conv1d.MSTDP.b1": 24,
+  "conv1d.MSTDP.b4": 24,
+  "conv1d.MSTDPET.b1": 27,
+  "conv1d.MSTDPET.b4": 27,
+  "conv1d.PostPre.b1": 31,
+  "conv1d.PostPre.b4": 31,
+  "conv2d.MSTDP.b1": 24,
+  "conv2d.MSTDP.b4": 24,
+  "conv2d.MSTDPET.b1": 27,
+  "conv2d.MSTDPET.b4": 27,
+  "conv2d.PostPre.b1": 25,
+  "conv2d.PostPre.b4": 25,
+  "conv3d.MSTDP.b1": 24,
+  "conv3d.MSTDP.b4": 24,
+  "conv3d.MSTDPET.b1": 27,
+  "conv3d.MSTDPET.b4": 27,
+  "conv3d.PostPre.b1": 37,
+  "conv3d.PostPre.b4": 37,
   "mcc.DiehlAndCook.b1": 11,
   "mcc.DiehlAndCook.b4": 11,
   "mcc.Hebbian.b1": 11,
@@ -96,7 +96,7 @@
    "aten::new_empty": 2,
    "aten::select.int": 1,
    "aten::sub_.Tensor": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv1d.MSTDP.b4": {
    "aten::_local_scalar_dense": 1,
@@ -112,7 +112,7 @@
    "aten::new_empty": 2,
    "aten::select.int": 1,
    "aten::sub_.Tensor": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv1d.MSTDPET.b1": {
    "aten::_to_copy": 3,
@@ -128,7 +128,7 @@
    "aten::select.int": 2,
    "aten::sub_.Tensor": 1,
    "aten::unsqueeze": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv1d.MSTDPET.b4": {
    "aten::_to_copy": 3,
@@ -144,7 +144,7 @@
    "aten::select.int": 2,
    "aten::sub_.Tensor": 1,
    "aten::unsqueeze": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv1d.PostPre.b1": {
    "aten::_local_scalar_dense": 2,
@@ -161,7 +161,7 @@
    "aten::select.int": 2,
    "aten::unbind.int": 1,
    "aten::unfold": 2,
-   "aten::view": 5
+   "aten::view": 3
   },
   "conv1d.PostPre.b4": {
    "aten::_local_scalar_dense": 2,
@@ -178,7 +178,7 @@
    "aten::sum.dim_IntList": 2,
    "aten::unbind.int": 1,
    "aten::unfold": 2,
-   "aten::view": 5
+   "aten::view": 3
   },
   "conv2d.MSTDP.b1": {
    "aten::_local_scalar_dense": 1,
@@ -194,7 +194,7 @@
    "aten::new_empty": 2,
    "aten::select.int": 1,
    "aten::sub_.Tensor": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv2d.MSTDP.b4": {
    "aten::_local_scalar_dense": 1,
@@ -210,7 +210,7 @@
    "aten::new_empty": 2,
    "aten::select.int": 1,
    "aten::sub_.Tensor": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv2d.MSTDPET.b1": {
    "aten::_to_copy": 3,
@@ -226,7 +226,7 @@
    "aten::select.int": 2,
    "aten::sub_.Tensor": 1,
    "aten::unsqueeze": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv2d.MSTDPET.b4": {
    "aten::_to_copy": 3,
@@ -242,7 +242,7 @@
    "aten::select.int": 2,
    "aten::sub_.Tensor": 1,
    "aten::unsqueeze": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv2d.PostPre.b1": {
    "aten::_local_scalar_dense": 2,
@@ -256,7 +256,7 @@
    "aten::select.int": 2,
    "aten::transpose.int": 2,
    "aten::unbind.int": 1,
-   "aten::view": 7
+   "aten::view": 5
   },
   "conv2d.PostPre.b4": {
    "aten::_local_scalar_dense": 2,
@@ -270,7 +270,7 @@
    "aten::sum.dim_IntList": 2,
    "aten::transpose.int": 2,
    "aten::unbind.int": 1,
-   "aten::view": 7
+   "aten::view": 5
   },
   "conv3d.MSTDP.b1": {
    "aten::_local_scalar_dense": 1,
@@ -286,7 +286,7 @@
    "aten::new_empty": 2,
    "aten::select.int": 1,
    "aten::sub_.Tensor": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv3d.MSTDP.b4": {
    "aten::_local_scalar_dense": 1,
@@ -302,7 +302,7 @@
    "aten::new_empty": 2,
    "aten::select.int": 1,
    "aten::sub_.Tensor": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv3d.MSTDPET.b1": {
    "aten::_to_copy": 3,
@@ -318,7 +318,7 @@
    "aten::select.int": 2,
    "aten::sub_.Tensor": 1,
    "aten::unsqueeze": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv3d.MSTDPET.b4": {
    "aten::_to_copy": 3,
@@ -334,7 +334,7 @@
    "aten::select.int": 2,
    "aten::sub_.Tensor": 1,
    "aten::unsqueeze": 1,
-   "aten::view": 3
+   "aten::view": 1
   },
   "conv3d.PostPre.b1": {
    "aten::_local_scalar_dense": 2,
@@ -351,7 +351,7 @@
    "aten::select.int": 2,
    "aten::unbind.int": 1,
    "aten::unfold": 6,
-   "aten::view": 7
+   "aten::view": 5
   },
   "conv3d.PostPre.b4": {
    "aten::_local_scalar_dense": 2,
@@ -368,7 +368,7 @@
    "aten::sum.dim_IntList": 2,
    "aten::unbind.int": 1,
    "aten::unfold": 6,
-   "aten::view": 7
+   "aten::view": 5
   },
   "mcc.DiehlAndCook.b1": {
    "aten::_local_scalar_dense": 1,
@@ -1086,6 +1086,13 @@
    "date": "2026-12-23",
    "commit": "43043ec9e46ec265d107918ce11b42d07326a2e1+uncommitted bindsnet code changes",
    "reason": "Stage 4: workloads for the multicompartment convolutions in 1D to 3D"
+  },
+  {
+   "torch": "2.14.1+cu130",
+   "python": "3.11.9",
+   "date": "2026-12-23",
+   "commit": "22a839ad00d2c92e2fd491b9851594a52f25b0ee+uncommitted bindsnet code changes",
+   "reason": "Shapes return the output in the form of the target layer: a convolution no longer flattens it and shapes it back"
   }
  ]
 }

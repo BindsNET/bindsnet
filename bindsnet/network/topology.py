@@ -1147,15 +1147,13 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         for fn in fold.deferred:
             fn()
         if self.traces:
-            self.activity = out
-        if out.dim() - 1 != len(self.target.shape):
-            return out.view(s.size(0), *self.target.shape)
+            self.activity = out.flatten(1)
         return out
 
     def _output(self, s: torch.Tensor, fold: _Fold) -> torch.Tensor:
-        # ``[batch, target.n]``
+        # ``[batch, *target.shape]``
         if fold.averaged:
-            out = mean_per_sample(s) * fold.a
+            out = mean_per_sample(s, len(self.target.shape)) * fold.a
         else:
             out = self.topology.apply(s, fold.a, fold.bias)
         out = out if fold.offset is None else out + fold.offset
@@ -1283,14 +1281,14 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         if fold is None or not fold.fresh(self.pipeline):
             fold = self._fold(s.flatten(1))
         if fold.offset is None and fold.a.dim() == len(self.topology.param_shape):
-            out = self._output(past.flatten(0, 1), fold).view(*past.shape[:2], -1)
+            out = self._output(past.flatten(0, 1), fold).unflatten(0, past.shape[:2])
         else:  # weights or offsets that may differ per sample
             out = torch.stack([self._output(p, fold) for p in past.unbind(1)], 1)
         for fn in fold.deferred:
             fn()
         if self.traces:
-            self.activity = out[:, -1]
-        return out.view(*past.shape[:2], *self.target.shape)
+            self.activity = out[:, -1].flatten(1)
+        return out
 
     def update(self, mask: Optional[torch.Tensor] = None, **kwargs) -> None:
         # language=rst

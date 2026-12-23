@@ -22,6 +22,8 @@ Covered:
   instead of a Python loop over kernels.
 * Multicompartment ``MSTDP`` adds a batch's update to the weights in one ``addmm_``
   call instead of two, so that they are rounded once.
+* A connection shape returns its output in the form of the target layer; before, it was
+  flattened and the connection gave it that form.
 """
 
 import os
@@ -32,6 +34,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 import bindsnet
 from bindsnet.encoding import rank_order
@@ -54,6 +57,7 @@ from bindsnet.models import DiehlAndCook2015
 from bindsnet.network import Network
 from bindsnet.network.nodes import (
     AdaptiveLIFNodes,
+    CSRMNodes,
     CurrentLIFNodes,
     DiehlAndCookNodes,
     Input,
@@ -61,6 +65,7 @@ from bindsnet.network.nodes import (
     LIFNodes,
     SRM0Nodes,
 )
+from bindsnet.network.shapes import Conv, Dense, Mean
 from bindsnet.network.topology import (
     Connection,
     Conv1dConnection,
@@ -72,7 +77,7 @@ from bindsnet.network.topology import (
     LocalConnection3D,
     MulticompartmentConnection,
 )
-from bindsnet.network.topology_features import Weight
+from bindsnet.network.topology_features import Bias, Mask, MeanField, Weight
 
 
 def _dense_net(rule, batch_size=1, n_in=40, n_out=25, dt=1.0, seed=0, **kwargs):
@@ -976,6 +981,90 @@ def test_input_passes_real_values_unchanged():
     inp.forward(x)
     assert inp.s.dtype == torch.float32
     assert torch.equal(inp.s, x)
+
+
+def _features(name, shape, batch):
+    """New features of a pipeline, the same ones for the same name."""
+    g = torch.Generator().manual_seed(7)
+
+    def value(*front):
+        return torch.rand((*front, *shape), generator=g) - 0.3
+
+    if name == "weight per sample":
+        return [Weight("w", value(batch))]
+    if name == "sparse":
+        return [Weight("w", value() * (value() > 0), sparse=True)]
+    if name == "number":
+        return [Weight("w", value()), Bias("b", torch.tensor(0.1))]
+    if name == "offset per sample":
+        return [Weight("w", value()), Bias("b", value(batch))]
+    mean = [MeanField()] if name.startswith("mean") else []
+    offset = [Bias("b", value())] if name.endswith("offset") else []
+    return [*mean, Weight("w", value()), *offset, Mask("m", value() > 0)]
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("window", [None, "outputs", "spikes"])
+@pytest.mark.parametrize(
+    "topology, name",
+    [
+        *((Dense, n) for n in ("weight", "offset", "number", "sparse")),
+        *((Dense, n) for n in ("weight per sample", "offset per sample")),
+        *((Dense, n) for n in ("mean", "mean and offset")),
+        *((Mean, n) for n in ("weight", "offset", "weight per sample")),
+        pytest.param(lambda: Mean(shared=True), "offset", id="one mean-offset"),
+    ],
+)
+def test_output_has_the_form_of_the_target_layer(topology, name, window, batch):
+    """For a layer of shape (3, 4), the output is what a flat layer of 12 gets, in that
+    form; ``activity`` is that of the newest step, flat.
+
+    Caught: a mean without its extra dimension; an offset left flat; ``activity`` in the
+    form of the layer, or of the first step of a window.
+    """
+    g, runs = torch.Generator().manual_seed(1), []
+    steps = torch.rand(4, batch, 7, generator=g) < 0.5
+    for form in ((3, 4), (12,)):
+        target = LIFNodes(shape=form) if window is None else CSRMNodes(shape=form)
+        layers = Input(n=7), target
+        for layer in layers:
+            layer.compute_decays(1.0)
+            layer.set_batch_size(batch)
+        conn = MulticompartmentConnection(
+            *layers, "cpu", [], traces=True, topology=topology()
+        )
+        for feature in _features(name, conn.topology.param_shape, batch):
+            conn.append_pipeline(feature)
+        conn.dt, conn._old_habits = 1.0, window == "spikes"
+        step = conn.compute if window is None else conn.compute_window
+        runs.append([(step(s), conn.activity) for s in steps])
+    for (out, activity), (flat, flat_activity) in zip(*runs, strict=True):
+        assert flat.any() and torch.equal(out, flat.unflatten(-1, (3, 4)))
+        newest = flat if window is None else flat[:, -1]
+        assert torch.equal(activity, flat_activity) and torch.equal(activity, newest)
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+def test_convolution_output_equals_the_flat_formula(batch):
+    """Before, the output of the convolution was flattened, the offset added to it flat,
+    and the sum given the form of the layer.
+
+    Caught: ``activity`` in the form of the layer; the offset added before the bias.
+    """
+    g = torch.Generator().manual_seed(1)
+    s = (torch.rand(batch, 2, 6, 5, generator=g) < 0.5).float()
+    w, extra = (torch.rand(3, 2, 3, 2, generator=g) for _ in range(2))
+    layers = Input(shape=(2, 6, 5)), LIFNodes(shape=(3, 4, 4))
+    features = [Weight("w", w.clone()), Bias("b", extra.clone())]
+    conn = MulticompartmentConnection(
+        *layers, "cpu", features, traces=True, topology=Conv((3, 2))
+    )
+    conn.dt = 1.0
+    flat = F.conv2d(s, w).flatten(1) + F.conv2d(torch.ones(1, 2, 6, 5), extra).flatten(
+        1
+    )
+    assert torch.equal(conn.compute(s), flat.view(batch, 3, 4, 4))
+    assert torch.equal(conn.activity, flat)
 
 
 class TestMccMstdpBatched:

@@ -284,7 +284,7 @@ def test_apply(name, batch, device):
             out = shape.apply(
                 s.to(device), w.to(device), None if b is None else b.to(device)
             )
-            want = c.output(s, w, b).flatten(1)
+            want = c.output(s, w, b)
             _close(out, want)
             _moved(want)
 
@@ -319,7 +319,7 @@ def test_corr(name, batch, device):
     _moved(want)
 
     w = _uniform(batch, *c.param, seed=3).to(device).requires_grad_()
-    (shape.apply(pre, w) * post.flatten(1)).sum().backward()
+    (shape.apply(pre, w) * post).sum().backward()
     _close(got, w.grad)
 
     for reduction in (torch.sum, torch.mean, torch.amax):
@@ -338,10 +338,10 @@ def test_random_sizes(dims, seed):
     s, post = _uniform(2, *c.source, seed=1), _uniform(2, *c.target, seed=2)
     w = _uniform(*c.param, seed=3)
     each = _uniform(2, *c.param, seed=4)
-    _close(shape.apply(s, w), c.output(s, w).flatten(1))
+    _close(shape.apply(s, w), c.output(s, w))
     _close(shape.corr(s, post), c.synapses.corr(s, post))
-    _close(shape.offset(w), c.synapses.matrix(w).sum(0)[None])
-    _close(shape.offset(each), c.synapses.matrix(each).sum(1))
+    _close(shape.offset(w), c.synapses.matrix(w).sum(0).view(1, *c.target))
+    _close(shape.offset(each), c.synapses.matrix(each).sum(1).view(2, *c.target))
     _moved(c.output(s, w))
     _moved(c.synapses.corr(s, post))
 

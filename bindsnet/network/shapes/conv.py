@@ -125,7 +125,7 @@ class Conv(Topology):
                 return self._apply_each(s, a, bias)
             a = a[0]  # one set of kernels for every sample
         conv = CONV[len(self.conv_size)]
-        return conv(s, a, bias, self.stride, self.padding, self.dilation).flatten(1)
+        return conv(s, a, bias, self.stride, self.padding, self.dilation)
 
     def layout(self, x: torch.Tensor) -> torch.Tensor:
         x = x.float()
@@ -150,7 +150,7 @@ class Conv(Topology):
         bias = None if bias is None else bias.repeat(n)
         conv, geometry = CONV[len(self.conv_size)], self._geometry()
         out = conv(s.flatten(0, 1)[None], a.flatten(0, 1), bias, *geometry, n)
-        return out.view(n, -1)
+        return out.view(n, *self.target.shape)
 
     def _geometry(self) -> tuple:
         return self.stride, self.padding, self.dilation

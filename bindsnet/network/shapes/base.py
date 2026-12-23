@@ -71,12 +71,13 @@ def spread(x: torch.Tensor, shape: tuple) -> torch.Tensor:
     return x if x.shape == batch + shape else x.expand(*batch, *shape)
 
 
-def mean_per_sample(s: torch.Tensor) -> torch.Tensor:
+def mean_per_sample(s: torch.Tensor, n_dims: int = 1) -> torch.Tensor:
     # language=rst
     """
-    Mean activity of each sample, ``[batch, 1]``.
+    Mean activity of each sample, ``[batch, 1, ...]`` with ``n_dims`` ones.
     """
-    return s.float().flatten(1).mean(1, keepdim=True)
+    mean = s.float().flatten(1).mean(1, keepdim=True)
+    return mean if n_dims == 1 else mean.view(-1, *[1] * n_dims)
 
 
 class Topology(ABC):
@@ -130,7 +131,7 @@ class Topology(ABC):
         :param a: Effective weights, ``param_shape``, or ``[batch, *param_shape]`` for one
             set per sample.
         :param bias: Offset per target, ``bias_shape``.
-        :return: Input to the target layer, ``[batch, target.n]``.
+        :return: Input to the target layer, ``[batch, *target.shape]``.
         """
 
     @abstractmethod
@@ -180,11 +181,20 @@ class Topology(ABC):
 
         :param b: ``param_shape``, or what broadcasts to it, with a batch dimension in
             front if it differs per sample.
+        :return: ``target.shape``, or ``[1 or batch, *target.shape]``.
         """
         b = spread(b, self.param_shape)
         n = b.size(0) if b.dim() > len(self.param_shape) else 1
         ones = torch.ones(n, *self.source.shape, device=b.device, dtype=b.dtype)
         return self.apply(ones, b)
+
+    def in_target_form(self, x: torch.Tensor) -> torch.Tensor:
+        # language=rst
+        """
+        ``[..., target.n]`` as ``[..., *target.shape]``.
+        """
+        shape = self.target.shape
+        return x if len(shape) == 1 else x.view(*x.shape[:-1], *shape)
 
     def corr_sum(self, pre, post, reduction, stored=None) -> torch.Tensor:
         # language=rst

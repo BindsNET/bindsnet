@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "Conv reads input without a batch dimension: it has a layout of its own",
+  "reason": "Shapes return the output in the form of the target layer: Topology.in_target_form, mean_per_sample(n_dims)",
   "date": "2026-12-23",
-  "commit": "52c8eaa",
+  "commit": "22a839a",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -71,6 +71,11 @@
    "date": "2026-12-23",
    "commit": "52c8eaa",
    "reason": "Conv reads input without a batch dimension: it has a layout of its own"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "22a839a",
+   "reason": "Shapes return the output in the form of the target layer: Topology.in_target_form, mean_per_sample(n_dims)"
   }
  ],
  "surface": {
@@ -367,6 +372,7 @@
   "bindsnet.network.shapes.base.Topology.corr": "(self, pre, post, stored=None)",
   "bindsnet.network.shapes.base.Topology.corr_sum": "(self, pre, post, reduction, stored=None)",
   "bindsnet.network.shapes.base.Topology.eligibility": "(self, p_plus, s_post, s_pre, p_minus, per_sample, stored=None, out=None)",
+  "bindsnet.network.shapes.base.Topology.in_target_form": "(self, x)",
   "bindsnet.network.shapes.base.Topology.layout": "(self, x)",
   "bindsnet.network.shapes.base.Topology.offset": "(self, b)",
   "bindsnet.network.shapes.base.Topology.rewarded": "(self, rate, reward, e)",
@@ -374,7 +380,7 @@
   "bindsnet.network.shapes.base.Topology.source_positive": "(self, w)",
   "bindsnet.network.shapes.base.change_count": "(x)",
   "bindsnet.network.shapes.base.from_old_arguments": "(source, target, topology, nu, reduction, weight_decay, w_dtype, *, w=None, b=None, wmin=-inf, wmax=inf, norm=None, update_rule=None, Dales_rule=None, decay=None, sparse=False, device=None, manual_update=False, traces=False, **rule_options)",
-  "bindsnet.network.shapes.base.mean_per_sample": "(s)",
+  "bindsnet.network.shapes.base.mean_per_sample": "(s, n_dims=1)",
   "bindsnet.network.shapes.base.one_per_sample": "(reward, n_dims)",
   "bindsnet.network.shapes.base.reduce_batch": "(reduction, x)",
   "bindsnet.network.shapes.base.spread": "(x, shape)",

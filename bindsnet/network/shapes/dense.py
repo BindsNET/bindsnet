@@ -73,12 +73,12 @@ class Dense(Topology):
                 out = s[:, active].to(a.dtype) @ a.index_select(0, active)
         else:
             out = s.to(a.dtype) @ a
-        return out if bias is None else out + bias
+        return self.in_target_form(out if bias is None else out + bias)
 
     def offset(self, b: torch.Tensor) -> torch.Tensor:
         # One row, ``[1, target.n]``, counts once per target, not once per synapse.
         b = b if b.dim() >= 2 else spread(b, self.param_shape)
-        return b.sum(-2)
+        return self.in_target_form(b.sum(-2))
 
     def abs_sum(self, w: torch.Tensor) -> torch.Tensor:
         return w.abs().sum(-2, keepdim=True)
@@ -265,10 +265,10 @@ class Mean(Topology):
         out = mean_per_sample(s) * self._per_target(a)
         if self.shared:
             out = out.expand(-1, self.target.n)
-        return out if bias is None else out + bias.flatten()
+        return self.in_target_form(out if bias is None else out + bias.flatten())
 
     def offset(self, b: torch.Tensor) -> torch.Tensor:
-        return self._per_target(b).expand(-1, self.target.n)
+        return self.in_target_form(self._per_target(b).expand(-1, self.target.n))
 
     def abs_sum(self, w: torch.Tensor) -> torch.Tensor:
         # A shared weight counts once per target neuron.
