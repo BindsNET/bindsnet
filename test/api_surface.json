@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "Shapes return the output in the form of the target layer: Topology.in_target_form, mean_per_sample(n_dims)",
+  "reason": "poisson and PoissonEncoder gain true_poisson, an opt-in Poisson process",
   "date": "2026-12-23",
-  "commit": "22a839a",
+  "commit": "01ade2f",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -76,6 +76,11 @@
    "date": "2026-12-23",
    "commit": "22a839a",
    "reason": "Shapes return the output in the form of the target layer: Topology.in_target_form, mean_per_sample(n_dims)"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "01ade2f",
+   "reason": "poisson and PoissonEncoder gain true_poisson, an opt-in Poisson process"
   }
  ],
  "surface": {
@@ -185,12 +190,12 @@
   "bindsnet.encoding.encoders.BernoulliEncoder": "(time, dt=1.0, **kwargs)",
   "bindsnet.encoding.encoders.Encoder": "(*args, **kwargs)",
   "bindsnet.encoding.encoders.NullEncoder": "()",
-  "bindsnet.encoding.encoders.PoissonEncoder": "(time, dt=1.0, approx=False, **kwargs)",
+  "bindsnet.encoding.encoders.PoissonEncoder": "(time, dt=1.0, approx=False, true_poisson=False, **kwargs)",
   "bindsnet.encoding.encoders.RankOrderEncoder": "(time, dt=1.0, **kwargs)",
   "bindsnet.encoding.encoders.RepeatEncoder": "(time, dt=1.0, **kwargs)",
   "bindsnet.encoding.encoders.SingleEncoder": "(time, dt=1.0, sparsity=0.5, **kwargs)",
   "bindsnet.encoding.encodings.bernoulli": "(datum, time=None, dt=1.0, device='cpu', spike_dtype=None, **kwargs)",
-  "bindsnet.encoding.encodings.poisson": "(datum, time, dt=1.0, device='cpu', approx=False, spike_dtype=None, **kwargs)",
+  "bindsnet.encoding.encodings.poisson": "(datum, time, dt=1.0, device='cpu', approx=False, spike_dtype=None, true_poisson=False, **kwargs)",
   "bindsnet.encoding.encodings.rank_order": "(datum, time, dt=1.0, device='cpu', spike_dtype=None, **kwargs)",
   "bindsnet.encoding.encodings.repeat": "(datum, time, dt=1.0, **kwargs)",
   "bindsnet.encoding.encodings.single": "(datum, time, dt=1.0, sparsity=0.5, device='cpu', spike_dtype=None, **kwargs)",

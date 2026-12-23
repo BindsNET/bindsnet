@@ -95,15 +95,24 @@ class BernoulliEncoder(Encoder):
 
 
 class PoissonEncoder(Encoder):
-    def __init__(self, time: int, dt: float = 1.0, approx: bool = False, **kwargs):
+    def __init__(
+        self,
+        time: int,
+        dt: float = 1.0,
+        approx: bool = False,
+        true_poisson: bool = False,
+        **kwargs,
+    ):
         # language=rst
         """
         Creates a callable PoissonEncoder which encodes as defined in
-        ``bindsnet.encoding.poisson``.
+        ``bindsnet.encoding.poisson``. By default the trains are more regular than a
+        Poisson process; see there.
 
-        :param time: Length of Poisson spike train per input variable.
+        :param time: Length of the spike train per input variable.
         :param dt: Simulation time step.
         :param approx: Bool: use alternate faster, less accurate computation.
+        :param true_poisson: Draw a Poisson process instead.
 
         Keyword arguments:
 
@@ -111,7 +120,9 @@ class PoissonEncoder(Encoder):
             ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
             default becomes ``torch.bool`` in 0.4.0.
         """
-        super().__init__(time, dt=dt, approx=approx, **kwargs)
+        super().__init__(
+            time, dt=dt, approx=approx, true_poisson=true_poisson, **kwargs
+        )
 
         self.enc = encodings.poisson
 

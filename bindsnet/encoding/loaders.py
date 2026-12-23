@@ -53,19 +53,25 @@ def poisson_loader(
     data.
 
     :param data: Tensor of shape ``[n_samples, n_1, ..., n_k]``.
-    :param time: Length of Poisson spike train per input variable.
+    :param time: Length of the spike train per input variable.
     :param dt: Simulation time step.
-    :return: Tensors of shape ``[time, n_1, ..., n_k]`` of Poisson-distributed spikes.
+    :return: Tensors of shape ``[time, n_1, ..., n_k]`` of spikes.
 
     Keyword arguments:
 
+    :param bool true_poisson: Draw a Poisson process instead of the more regular trains
+        of the default (see ``bindsnet.encoding.poisson``).
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or ``torch.uint8``
         (see ``bindsnet.encoding.poisson``).
     """
     for i in range(len(data)):
         # Encode datum as Poisson spike trains.
         yield poisson(
-            datum=data[i], time=time, dt=dt, spike_dtype=kwargs.get("spike_dtype")
+            datum=data[i],
+            time=time,
+            dt=dt,
+            spike_dtype=kwargs.get("spike_dtype"),
+            true_poisson=kwargs.get("true_poisson", False),
         )
 
 

@@ -1,3 +1,4 @@
+import math
 import warnings
 
 import pytest
@@ -148,3 +149,152 @@ class TestSpikeDtype:
         for name, call in self._calls().items():
             with pytest.raises(ValueError, match="spike_dtype"):
                 call(spike_dtype=torch.float32)
+
+
+class TestCallerData:
+    """
+    An encoder leaves the tensor it is given as it was.
+    """
+
+    @pytest.mark.parametrize("encode", [bernoulli, rank_order])
+    def test_input_is_unchanged(self, encode):
+        # Wrong change that fails: ``datum /= datum.max()`` in the encoder.
+        datum = torch.tensor([[2.0, 4.0], [8.0, 16.0]])
+        before = datum.clone()
+        encode(datum, time=10, spike_dtype=torch.bool)
+        assert torch.equal(datum, before)
+
+    @pytest.mark.parametrize("loader", [bernoulli_loader, rank_order_loader])
+    def test_loader_leaves_the_data_set_unchanged(self, loader):
+        # Wrong change that fails: ``datum /= datum.max()`` in the encoder. The loaders
+        # pass views of the data set, so every sample was scaled by its own maximum.
+        data = torch.tensor([[2.0, 4.0], [8.0, 16.0]])
+        before = data.clone()
+        for _ in loader(data, time=10, spike_dtype=torch.bool):
+            pass
+        assert torch.equal(data, before)
+
+
+class TestPoissonStatistics:
+    """
+    Rate and regularity of the trains of ``poisson``, against the exact distribution of
+    the gaps between spikes. Regularity is the coefficient of variation (CV) of the
+    gaps: their standard deviation ``sd`` divided by their mean ``m``.
+
+    Sample size: one train of ``STEPS`` = 2,000,000 steps per rate. That gives about
+    ``STEPS * rate * dt / 1000`` gaps: 5,000 in the smallest case (5 Hz, ``dt`` 0.5) and
+    800,000 in the largest (400 Hz, ``dt`` 1; 775,000 for the default).
+
+    Limits: ``Z`` = 5 standard errors, computed from that sample size. A correct encoder
+    with another seed or torch version fails one comparison with a chance of about 6e-7,
+    or 2e-6 for the CV with the fewest gaps. For independent gaps with skewness ``S`` and kurtosis ``K`` (3 for a normal
+    distribution), to first order:
+
+    - spikes per step in ``STEPS`` steps: ``sd / sqrt(m**3 * STEPS)``
+    - CV of ``n`` gaps: ``CV * sqrt(((K - 1) / 4 - S * CV + CV**2) / n)``
+    """
+
+    STEPS = 2_000_000
+    RATES = [5.0, 20.0, 100.0, 400.0]
+    Z = 5.0
+
+    @staticmethod
+    def _gap_probabilities(hz, dt, true_poisson):
+        """Gap lengths in steps, and the probability of each."""
+        p = hz * dt / 1000
+        # A longer gap has a probability below 1e-17 with either distribution.
+        k = torch.arange(1, int(40 / p) + 1, dtype=torch.float64)
+        if true_poisson:
+            return k, p * (1 - p) ** (k - 1)
+        # Poisson-distributed with mean 1 / p; a gap of 0 becomes 1.
+        prob = torch.exp(-k * math.log(p) - 1 / p - torch.lgamma(k + 1))
+        prob[0] += math.exp(-1 / p)
+        return k, prob
+
+    @pytest.mark.parametrize("dt", [1.0, 0.5])
+    @pytest.mark.parametrize("true_poisson", [False, True])
+    def test_rate_and_regularity(self, true_poisson, dt):
+        # Wrong changes that fail with ``true_poisson``: the argument is ignored; the
+        # chance per step without ``dt``, or as 1 - exp(-rate * dt / 1000). Without it:
+        # the argument is always on; a gap of 0 is not made 1.
+        torch.manual_seed(0)
+        spikes = poisson(
+            torch.tensor(self.RATES),
+            time=self.STEPS * dt,
+            dt=dt,
+            true_poisson=true_poisson,
+            spike_dtype=torch.bool,
+        )
+        assert spikes.shape == (self.STEPS, len(self.RATES))
+        for hz, train in zip(self.RATES, spikes.unbind(1)):
+            k, prob = self._gap_probabilities(hz, dt, true_poisson)
+            assert abs(prob.sum().item() - 1) < 1e-9
+            m = (k * prob).sum().item()
+            sd = ((k - m) ** 2 * prob).sum().sqrt().item()
+            S, K = ((((k - m) / sd) ** i * prob).sum().item() for i in (3, 4))
+            cv = sd / m
+
+            gaps = train.nonzero().squeeze(1).diff().double()
+            rate_error = train.double().mean().item() - 1 / m
+            cv_error = (gaps.std() / gaps.mean()).item() - cv
+            rate_se = sd / math.sqrt(m**3 * self.STEPS)
+            cv_se = cv * math.sqrt(((K - 1) / 4 - S * cv + cv**2) / len(gaps))
+            assert abs(rate_error) < self.Z * rate_se, f"rate at {hz} Hz"
+            assert abs(cv_error) < self.Z * cv_se, f"CV at {hz} Hz"
+
+    @pytest.mark.parametrize("true_poisson", [False, True])
+    def test_chance_of_a_spike_at_each_step(self, true_poisson):
+        # The first gap is counted from the start. By default the first steps are
+        # therefore nearly silent; in a Poisson process every step has the same chance.
+        # Sample size: 100,000 inputs at each of 40 steps; limit: ``Z`` binomial standard
+        # errors of the share of inputs that spike.
+        # Wrong changes that fail: the train starts one step late; one draw shared by all
+        # inputs; by default, too few gaps to fill the train.
+        n, steps, hz = 100_000, 40, 200.0
+        torch.manual_seed(0)
+        spikes = poisson(
+            torch.full((n,), hz),
+            time=steps,
+            true_poisson=true_poisson,
+            spike_dtype=torch.bool,
+        )
+        # A spike at step i follows one at step i - k (or the start) by a gap of k.
+        _, prob = self._gap_probabilities(hz, 1.0, true_poisson)
+        chance = [1.0]
+        for i in range(1, steps + 1):
+            chance.append(
+                sum(prob[k - 1].item() * chance[i - k] for k in range(1, i + 1))
+            )
+        for i, c in enumerate(chance[1:]):
+            limit = self.Z * math.sqrt(c * (1 - c) / n)
+            assert abs(spikes[i].double().mean().item() - c) < limit, f"step {i}"
+
+    def test_true_poisson_refuses_what_it_cannot_do(self):
+        # Wrong change that fails: either check removed. A rate above one spike per
+        # step cannot be reached, and ``approx`` is another way to make the train.
+        rates = torch.tensor([10.0, 1001.0])
+        with pytest.raises(ValueError, match="1000 / dt"):
+            poisson(rates, time=10, true_poisson=True, spike_dtype=torch.bool)
+        poisson(rates, time=10, dt=0.5, true_poisson=True, spike_dtype=torch.bool)
+        with pytest.raises(ValueError, match="approx"):
+            poisson(
+                rates[:1],
+                time=10,
+                approx=True,
+                true_poisson=True,
+                spike_dtype=torch.bool,
+            )
+
+    def test_true_poisson_through_encoder_and_loader(self):
+        # Wrong change that fails: the loader or the encoder drops the argument.
+        rates = torch.tensor([[0.0, 50.0], [100.0, 1000.0]])
+        kwargs = dict(time=200, dt=0.5, true_poisson=True, spike_dtype=torch.bool)
+        torch.manual_seed(0)
+        expected = poisson(rates, **kwargs)
+        assert expected.shape == (400, 2, 2)
+        assert not expected[:, 0, 0].any()
+        torch.manual_seed(0)
+        assert torch.equal(PoissonEncoder(**kwargs)(rates), expected)
+        torch.manual_seed(0)
+        loaded = next(poisson_loader(rates.unsqueeze(0), **kwargs))
+        assert torch.equal(loaded, expected)

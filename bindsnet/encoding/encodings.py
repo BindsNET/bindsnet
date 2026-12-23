@@ -141,7 +141,7 @@ def bernoulli(
 
     # Normalize inputs and rescale (spike probability proportional to input intensity).
     if datum.max() > 1.0:
-        datum /= datum.max()
+        datum = datum / datum.max()
 
     # Make spike data from Bernoulli sampling.
     if time is None:
@@ -161,24 +161,44 @@ def poisson(
     device="cpu",
     approx=False,
     spike_dtype: Optional[torch.dtype] = None,
+    true_poisson: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     # language=rst
     """
-    Generates Poisson-distributed spike trains based on input intensity. Inputs must be
-    non-negative, and give the firing rate in Hz. Inter-spike intervals (ISIs) for
-    non-negative data incremented by one to avoid zero intervals while maintaining ISI
-    distributions.
+    Generates random spike trains based on input intensity. Inputs must be non-negative,
+    and give the firing rate in Hz.
+
+    By default a train is **not** a Poisson process: it is more regular. The gaps
+    between spikes, counted in time steps, are drawn from a Poisson distribution with
+    mean ``m = 1000 / (rate * dt)``. Their coefficient of variation (standard deviation
+    divided by mean) is ``1 / sqrt(m)``: 0.07 at 5 Hz and 0.32 at 100 Hz with ``dt=1``,
+    where a Poisson process has 1. Two more effects follow:
+
+    - The first gap is counted from the start, so the first steps are nearly silent and
+      a train has up to half a spike less than ``rate`` times its length: 4.5 instead of
+      5 at 20 Hz over 250 ms.
+    - A gap of 0 becomes 1, which lowers high rates: with ``dt=1``, 400 Hz gives 387 Hz
+      and 1000 Hz gives 731 Hz.
+
+    With ``true_poisson=True`` each step is a draw of its own, with probability
+    ``rate * dt / 1000`` of a spike: a Poisson process in steps of ``dt``, with at most
+    one spike per step. The rate is exact from the first step on, and the coefficient of
+    variation of the gaps is ``sqrt(1 - rate * dt / 1000)``, which is near 1 when spikes
+    are rare.
 
     :param datum: Tensor of shape ``[n_1, ..., n_k]``.
-    :param time: Length of Poisson spike train per input variable.
+    :param time: Length of the spike train per input variable.
     :param dt: Simulation time step.
     :param device: target destination of poisson spikes.
     :param approx: Bool: use alternate faster, less accurate computation.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
         ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
         default becomes ``torch.bool`` in 0.4.0.
-    :return: Tensor of shape ``[time, n_1, ..., n_k]`` of Poisson-distributed spikes.
+    :param true_poisson: Draw a Poisson process instead of the regular trains of the
+        default. Rates above ``1000 / dt`` Hz (one spike per step) raise an error, and
+        so does ``approx=True``.
+    :return: Tensor of shape ``[time, n_1, ..., n_k]`` of spikes.
     """
     spike_dtype = _spike_dtype(spike_dtype, "poisson")
     assert (datum >= 0).all(), "Inputs must be non-negative"
@@ -187,6 +207,18 @@ def poisson(
     shape, size = datum.shape, datum.numel()
     datum = datum.flatten().to(device)
     time = int(time / dt)
+
+    if true_poisson:
+        if approx:
+            raise ValueError("approx and true_poisson cannot both be True")
+        spike_prob = datum * (dt / 1000)
+        if (spike_prob > 1).any():
+            raise ValueError(
+                f"true_poisson gives at most one spike per step, so rates must not be "
+                f"above 1000 / dt = {1000 / dt:g} Hz; the highest is {datum.max():g} Hz"
+            )
+        spikes = torch.bernoulli(spike_prob.expand(time, size))
+        return spikes.view(time, *shape).to(spike_dtype)
 
     if approx:
         # random normal power awful approximation
@@ -248,7 +280,7 @@ def rank_order(
     time = int(time / dt)
 
     # Create spike times in order of decreasing intensity.
-    datum /= datum.max()
+    datum = datum / datum.max()
     times = torch.zeros(size)
     times[datum != 0] = 1 / datum[datum != 0]
     times *= time / times.max()  # Extended through simulation time.

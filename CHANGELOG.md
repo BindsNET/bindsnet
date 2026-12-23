@@ -303,6 +303,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   against another.
 - `spike_dtype` argument for the spike encoders: `torch.bool` or `torch.uint8` (see
   Deprecated).
+- `true_poisson` argument for `poisson`, `PoissonEncoder` and `poisson_loader`: every step
+  is a draw of its own, with probability `rate * dt / 1000` of a spike, which gives a
+  Poisson process in steps of `dt`. The default stays as it was. It is more regular than a
+  Poisson process, starts nearly silent, and falls short of high rates; the docstring of
+  `poisson` now says so, with numbers. Rates above `1000 / dt` Hz are refused with an
+  error.
 - Contributor rules for AI-assisted work (`CONTRIBUTING.md`, "AI-assisted
   contributions"): AI tools are welcome, a human must have read and run every change,
   and autonomous agents may not submit. The pull request template has an "AI
@@ -362,6 +368,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     every step writes again: `clone()` it to keep it.
 
 ### Fixed
+- `bernoulli` and `rank_order`, with their encoders and loaders, no longer change the
+  tensor they are given. Before, both divided it in place by its maximum (`bernoulli` only
+  if that was above 1) when it was already on the device of the encoder, so a loader
+  scaled every sample of the data set it read. The spikes are the same. Affects code that
+  uses the tensor again after encoding it: it now finds the values it put there.
 - A `MulticompartmentConnection` with one weight set per sample now stops with an error
   when the run has another number of samples. Before, with a source layer of one neuron on
   a GPU and torch 2.13 or later, the extra samples got whatever lay behind the weights in
