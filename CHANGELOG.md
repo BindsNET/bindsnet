@@ -323,6 +323,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     every step writes again: `clone()` it to keep it.
 
 ### Fixed
+- A `MulticompartmentConnection` with one weight set per sample now stops with an error
+  when the run has another number of samples. Before, with a source layer of one neuron on
+  a GPU and torch 2.13 or later, the extra samples got whatever lay behind the weights in
+  memory, without a message. 0.3.5 has this for a `Weight` with `sparse=True`. The missing
+  size check is in `torch.bmm`; torch 2.16.0 still lacks it.
 - The `AI statement` check now counts only a box a reviewer can see: a box ticked inside
   an HTML comment, a fenced code block, or outside the "AI assistance" section no longer
   passes, and the section's heading must be present. Before, a box ticked inside a

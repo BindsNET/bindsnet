@@ -49,6 +49,14 @@ class Dense(Topology):
         if a.dim() == 3 and len(a) == 1 and len(s) > 1:
             a = a[0]  # one set of weights for every sample
         if a.dim() == 3:  # one weight copy per sample
+            if a.size(0) != s.size(0):
+                # WAITING FOR PYTORCH: from 2.13.0 (still in 2.16.0 and the 2.17 nightly of
+                # 2026-12-23), torch.bmm on a GPU does not check this for one source
+                # neuron, and gives the extra samples foreign memory as weights. This
+                # check can go once every torch version that BindsNET supports has it.
+                raise ValueError(
+                    f"weights for {len(a)} samples, and a batch of {len(s)} samples"
+                )
             out = torch.bmm(s.unsqueeze(1).to(a.dtype), a).squeeze(1)
         elif a.is_sparse:
             out = s.to(a.dtype) @ a
@@ -80,8 +88,8 @@ class Dense(Topology):
 
     def corr(self, pre: torch.Tensor, post: torch.Tensor, stored=None) -> torch.Tensor:
         if pre.size(0) != post.size(0):
-            # On a GPU, torch.bmm does not check this for one column times one row and
-            # reads past the end of the smaller tensor (torch 2.14.1).
+            # torch.bmm on a GPU does not check this (see ``apply``), and for ``stored``
+            # one sample would count for all.
             raise ValueError(
                 f"{pre.size(0)} samples on one side, {post.size(0)} on the other"
             )

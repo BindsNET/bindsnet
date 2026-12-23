@@ -1152,8 +1152,7 @@ def test_values_for_more_samples_than_the_batch(feature, window):
     conn._old_habits = window
     step = conn.compute_window if window else conn.compute
     assert len(step(torch.ones(5, N_IN))) == 5
-    # For weights torch has its own error.
-    with pytest.raises((ValueError, RuntimeError), match="5 samples.*batch.*1|batch2"):
+    with pytest.raises(ValueError, match="5 samples.*batch.*1"):
         step(torch.ones(1, N_IN))
 
 
@@ -2886,6 +2885,27 @@ def test_mask_on_weights_made_in_inference_mode():
         conn.update(learning=False, mask=mask)
         want = (_uniform(N_IN, N_OUT) * ~mask * conn.pipeline[1].value).sum(0)
         torch.testing.assert_close(conn.compute(s)[0], want)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("n_in", [1, 3])
+@pytest.mark.parametrize("copies, batch", [(2, 4), (4, 2), (4, 1)])
+def test_run_refuses_weights_for_another_number_of_samples(copies, batch, n_in, device):
+    """One weight set per sample, and a run with more or fewer samples than sets.
+
+    Caught: no check. With one source neuron, ``torch.bmm`` on a GPU (torch 2.13 to 2.16)
+    gives the samples without weights what lies behind the weights in memory.
+    """
+    network = Network(batch_size=batch)
+    network.add_layer(Input(n=n_in), name="X")
+    network.add_layer(LIFNodes(n=N_OUT), name="Y")
+    weights = tf.Weight("w", torch.ones(copies, n_in, N_OUT))
+    conn = MulticompartmentConnection(*network.layers.values(), "cpu", [weights])
+    network.add_connection(conn, "X", "Y")
+    network.to(device)
+    spikes = torch.ones(2, batch, n_in, dtype=torch.bool, device=device)
+    with pytest.raises(ValueError, match=f"{copies} samples.*batch of {batch}"):
+        network.run({"X": spikes}, time=2)
 
 
 @pytest.mark.parametrize("device", DEVICES)
