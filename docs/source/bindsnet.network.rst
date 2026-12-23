@@ -28,6 +28,19 @@ bindsnet.network.nodes module
    :undoc-members:
    :show-inheritance:
 
+bindsnet.network.shapes package
+-------------------------------
+
+.. automodule:: bindsnet.network.shapes.base
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: bindsnet.network.shapes.dense
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 bindsnet.network.topology module
 --------------------------------
 

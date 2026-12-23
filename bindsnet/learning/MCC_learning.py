@@ -1,119 +1,169 @@
+import inspect
 import warnings
+import weakref
 from abc import ABC, abstractmethod
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
 
-from ..network.nodes import SRM0Nodes
+from ..network.shapes.base import (
+    DEFAULT_REDUCTIONS,
+    change_count,
+    one_per_sample,
+    reduce_batch,
+    spread,
+    unchanged,
+)
 from ..network.topology import (
     AbstractMulticompartmentConnection,
     MulticompartmentConnection,
 )
-from ..utils import im2col_indices
+from ..network.topology_features import AbstractFeature, read_polarity
 
 
-def _dense_outer_update_ok(rule, w: torch.Tensor) -> bool:
+def multicompartment_rule(rule: Optional[type]) -> type:
     # language=rst
     """
-    Whether a rule's ``[batch, source.n] x [batch, target.n]`` outer-product
-    update can be applied with a single fused ``w.addmm_`` call: dense float32
-    weights and one of the two default batch reductions (``torch.squeeze`` for
-    batch size 1, ``torch.sum`` otherwise), both equal to the matrix product's
-    contraction over the batch dimension.
+    The rule class a feature uses when it is given ``rule``: any subclass of
+    ``MCC_LearningRule`` as it is, ``NoOp`` for :code:`None`, and for a rule of
+    ``bindsnet.learning`` its version in this module.
+
+    :param rule: The class given as ``learning_rule`` or ``update_rule``.
     """
-    return (
-        isinstance(w, torch.Tensor)
-        and not w.is_sparse
-        and w.dtype == torch.float32
-        and rule.reduction in (torch.squeeze, torch.sum)
-    )
+    from . import learning
+
+    if rule is None:
+        return NoOp
+    if inspect.isclass(rule) and issubclass(rule, MCC_LearningRule):
+        return rule
+    name = getattr(rule, "__name__", repr(rule))
+    if getattr(learning, name, None) is not rule:
+        raise TypeError(
+            f"{name} is not a multicompartment learning rule: a rule of your own must "
+            "be a subclass of bindsnet.learning.MCC_learning.MCC_LearningRule"
+        )
+    twin = globals().get(name)
+    if twin is None:
+        raise NotImplementedError(f"{name} has no multicompartment version yet")
+    if twin is not NoOp:
+        warnings.warn(
+            f"bindsnet.learning.{name} is the rule of the old connection classes. Its "
+            f"multicompartment version, bindsnet.learning.MCC_learning.{name}, is used "
+            "here; pass that class instead.",
+            FutureWarning,
+            stacklevel=3,
+        )
+    return twin
 
 
-def _reduce_batch(reduction, x: torch.Tensor) -> torch.Tensor:
-    # language=rst
-    """
-    Reduce per-sample updates ``x`` (``[batch, ...]``) over the batch. The default
-    ``torch.squeeze`` (chosen for batch size 1) means a sum over a larger batch, as
-    in the fused dense path; for one sample both are exact.
-    """
-    if reduction is not torch.squeeze:
-        return reduction(x, dim=0)
-    return x[0] if len(x) == 1 else x.sum(0)
+class _BareValue:
+    # The value of a rule that was built by hand, without a feature. It answers a rule
+    # as a feature does.
+    entries = AbstractFeature.entries
+    stored = AbstractFeature.stored
+    bounds = AbstractFeature.bounds
+    _make_bounds = AbstractFeature._make_bounds
+    fix_signs = AbstractFeature.fix_signs
+    positive = _bounds = None
+    name = "value"
 
-
-def _add_to_feature(value: torch.Tensor, update: torch.Tensor) -> None:
-    # language=rst
-    """
-    ``value += update`` for a batch-reduced ``update``. A sparse value has shape
-    ``[copies, src, tgt]``: one copy shared by the batch, or one per sample. Every copy
-    gets the same update, so sparse weights learn as the dense (shared) weights do.
-    """
-    if value.is_sparse:
-        update = update.expand(value.shape).to_sparse()
-    value += update
-
-
-def _batch_outer(a: torch.Tensor, b: torch.Tensor, reduction) -> torch.Tensor:
-    # language=rst
-    """
-    ``reduction(bmm(a[:, :, None], b[:, None, :]), dim=0)``: the batch of outer
-    products of ``a`` (``[batch, n]``) and ``b`` (``[batch, m]``) reduced over the
-    batch. For the two default reductions this is the single matmul ``a^T b``.
-    """
-    if reduction in (torch.squeeze, torch.sum):
-        return a.t() @ b
-    return reduction(torch.bmm(a.unsqueeze(2), b.unsqueeze(1)), dim=0)
+    def __init__(self, value, range) -> None:
+        self.value, self.range = value, range
 
 
 class MCC_LearningRule(ABC):
     # language=rst
     """
-    Abstract base class for learning rules.
+    Abstract base class for the learning rules of a ``MulticompartmentConnection``.
+
+    A rule of your own defines :meth:`update` and works on every connection shape. It
+    reads the layers through ``self.connection.pre(name)`` and ``post(name)``, gives a
+    pair of them to :meth:`add`, and ends with ``super().update(**kwargs)``, which
+    applies the decay and the bounds::
+
+        class PreOnly(MCC_LearningRule):
+            def update(self, **kwargs):
+                c = self.connection
+                self.add(c.pre("s"), c.post("x"), self.nu[0], -1.0)
+                super().update(**kwargs)
+
+    Tensors that a rule carries from step to step are named in :attr:`state`; they are
+    then cleared by a reset, moved with the connection and saved in the ``state_dict``.
     """
+
+    # Names of the attributes carried between steps (tensors, counters, or None).
+    state: Tuple[str, ...] = ()
+
+    # Averaging, see PostPre, MSTDP and MSTDPET. 0: every update is applied at once.
+    average_update = 0
+    continues_update = False
 
     def __init__(
         self,
         connection: AbstractMulticompartmentConnection,
-        feature_value: Union[float, int, torch.Tensor],
+        feature_value: Optional[torch.Tensor] = None,
         range: Optional[Union[list, tuple]] = None,
         nu: Optional[Union[float, Sequence[float]]] = None,
         reduction: Optional[callable] = None,
         decay: float = 0.0,
-        enforce_polarity: bool = False,
+        enforce_polarity: Union[bool, torch.Tensor] = False,
+        feature: Optional[AbstractFeature] = None,
+        signal=None,
+        signal_var: str = "s",
         **kwargs,
     ) -> None:
         # language=rst
         """
-        Abstract constructor for the ``LearningRule`` object.
+        Abstract constructor for the ``MCC_LearningRule`` object. A feature builds its
+        rule itself, from the options it was given.
 
-        :param connection: An ``AbstractConnection`` object.
-        :param feature_value: Value(s) to be updated. Can be only tensor (scalar currently not supported)
-        :param range: Allowed range for :code:`feature_value`
+        :param connection: A ``MulticompartmentConnection``.
+        :param feature_value: Tensor to be updated, for a rule built without a feature.
+        :param range: Allowed range for :code:`feature_value`, likewise.
         :param nu: Single or pair of learning rates for pre- and post-synaptic events.
         :param reduction: Method for reducing parameter updates along the batch
             dimension.
         :param decay: Coefficient controlling rate of decay of the weights each iteration.
-        :param enforce_polarity: Will prevent synapses from changing signs if :code:`True`
+        :param enforce_polarity: Keeps every source neuron excitatory or inhibitory
+            (Dale's principle). The sign is that of the sum of the neuron's starting
+            weights; a sum of 0 counts as excitatory. Starting weights of the other sign
+            become 0, and no weight crosses 0 while learning. On a convolution the sign
+            is per input channel.
+        :param feature: The feature whose value the rule changes. It owns the value, its
+            range and its sign.
+        :param signal: Reserved for a layer that modulates the rule.
+        :param signal_var: Reserved: the variable of ``signal`` to read.
         """
+        self._refuse_old_name()
+        if signal is not None:
+            raise NotImplementedError("a layer as a learning signal is not built yet")
+        if not isinstance(connection, MulticompartmentConnection):
+            raise NotImplementedError(
+                "This learning rule is not supported for this Connection type."
+            )
         # Connection parameters.
         self.connection = connection
         self.source = connection.source
         self.target = connection.target
-        self.feature_value = feature_value
-        self.enforce_polarity = enforce_polarity
-        self.min, self.max = range
+        if feature is None:
+            range = self._default_range if range is None else range
+            feature = _BareValue(feature_value, range)
+            polarity = read_polarity(enforce_polarity)
+            if polarity is not False:
+                feature.fix_signs(connection.topology, polarity)
+        self.feature = feature
 
         # Learning rate(s).
         if nu is None:
             nu = [0.2, 0.1]
         elif isinstance(nu, (float, int)):
             nu = [nu, nu]
-
-        # Keep track of polarities
-        if enforce_polarity:
-            self.polarities = torch.sign(self.feature_value)
-
+        if any(isinstance(n, torch.Tensor) and n.numel() != 1 for n in nu):
+            raise NotImplementedError(
+                "a learning rate per weight is not built yet: nu takes one number for "
+                "pre- and one for post-synaptic events"
+            )
         self.nu = torch.zeros(2, dtype=torch.float)
         self.nu[0] = nu[0]
         self.nu[1] = nu[1]
@@ -136,41 +186,192 @@ class MCC_LearningRule(ABC):
         # Weight decay.
         self.decay = 1.0 - decay if decay else 1.0
 
+    # Bounds of a rule that was built without a feature and without a range.
+    _default_range = (-1, +1)
+
+    ### What a rule can use ###
+
+    @property
+    def feature_value(self) -> Optional[torch.Tensor]:
+        # language=rst
+        """
+        The value the rule changes: that of its feature. Assigning copies in place.
+        """
+        return None if self.feature is None else self.feature.value
+
+    @feature_value.setter
+    def feature_value(self, value: torch.Tensor) -> None:
+        if value is not self.feature.value:  # ``*=`` has already written in place
+            self.feature.value.copy_(value)
+
+    @property
+    def min(self):
+        # language=rst
+        """
+        Lower end of the feature's range.
+        """
+        return self.feature.range[0]
+
+    @property
+    def max(self):
+        # language=rst
+        """
+        Upper end of the feature's range.
+        """
+        return self.feature.range[1]
+
+    @property
+    def dt(self) -> float:
+        # language=rst
+        """
+        Simulation time step, which ``Network.add_connection`` gives the connection.
+        """
+        if self.connection.dt is None:
+            raise RuntimeError(
+                f"{type(self).__name__} needs the time step: add the connection to a "
+                "Network, or set connection.dt"
+            )
+        return float(self.connection.dt)
+
+    def add(self, pre, post, rate, sign: float, slot: str = "") -> None:
+        # language=rst
+        """
+        Add ``sign * rate * (pre correlated with post)`` to the value, reduced over the
+        batch.
+
+        :param pre: Source activity, from ``self.connection.pre``.
+        :param post: Target activity, from ``self.connection.post``.
+        :param slot: Names the averaging buffer, when a rule adds more than one term.
+        """
+        shape, f = self.connection.topology, self.feature
+        if self.average_update:
+            change = shape.corr_sum(pre, post * rate, self.reduction, f.stored)
+            self._add_averaged(change, sign, slot)
+        else:
+            shape.add_corr_(f.entries, pre, post, rate, sign, self.reduction, f.stored)
+
+    def _add_averaged(self, change, sign: float = 1.0, slot: str = "", rate=None):
+        # Mean of the last ``average_update`` changes, added at every step
+        # (``continues_update``) or each time the buffer is full.
+        buffer = getattr(self, "average_buffer" + slot)
+        i = getattr(self, "average_buffer_index" + slot)
+        size = (self.average_update, *change.shape)
+        if buffer is None or buffer.shape != size:
+            # The first step; or a file from a network with another ``average_update``,
+            # or with other stored weights.
+            with torch.inference_mode(False):  # it may outlive that mode
+                buffer = torch.zeros(size, device=change.device)
+            setattr(self, "average_buffer" + slot, buffer)
+            i = 0
+        buffer[i] = change
+        i = (i + 1) % self.average_update
+        setattr(self, "average_buffer_index" + slot, i)
+        if self.continues_update or i == 0:
+            change = torch.mean(buffer, dim=0)
+            if rate is not None:
+                change = rate * change
+            self.feature.entries.add_(change, alpha=sign)
+
+    ### Called by the feature ###
+
+    @abstractmethod
     def update(self, **kwargs) -> None:
         # language=rst
         """
-        Abstract method for a learning rule update.
+        One learning step. A rule ends its own with ``super().update(**kwargs)``: the
+        decay, then the bounds, which also hold the sign of each source neuron.
         """
-
-        # Implement decay (self.decay == 1.0 is the no-op default; skip the
-        # full-matrix multiply in that case).
+        w = self.feature.entries
         if self.decay != 1.0:
-            self.feature_value *= self.decay
+            w.mul_(self.decay)
+        low, high = self.feature.bounds
+        if low is not None or high is not None:
+            w.clamp_(low, high)
 
-        # Enforce polarities
-        if self.enforce_polarity:
-            polarity_swaps = self.polarities == torch.sign(self.feature_value)
-            self.feature_value[polarity_swaps == 0] = 0
-
-        # Bound weights.
-        if ((self.min is not None) or (self.max is not None)) and not isinstance(
-            self, NoOp
-        ):
-            if self.feature_value.is_sparse:
-                # In place: the feature (and compute()) holds this same tensor.
-                self.feature_value.copy_(
-                    self.feature_value.to_dense().clamp_(self.min, self.max).to_sparse()
-                )
-            else:
-                self.feature_value.clamp_(self.min, self.max)
-
-    @abstractmethod
     def reset_state_variables(self) -> None:
         # language=rst
         """
-        Contains resetting logic for the feature.
+        Clear everything in :attr:`state`: tensors and numbers become 0.
         """
-        pass
+        for name in self.state:
+            value = getattr(self, name, None)
+            if isinstance(value, torch.Tensor):
+                value.zero_()
+            elif value is not None:
+                setattr(self, name, type(value)(0))
+
+    ### Saving ###
+
+    def state_tensors(self) -> dict:
+        # language=rst
+        """
+        :attr:`state` as tensors, without what does not exist yet: a tensor that is
+        None, a counter that is 0.
+        """
+        values = {name: getattr(self, name, None) for name in self.state}
+        # A number of Python with a fraction has double precision.
+        kinds = {float: torch.float64}
+        return {
+            k: torch.as_tensor(v, dtype=kinds.get(type(v)))
+            for k, v in values.items()
+            if isinstance(v, torch.Tensor) or v
+        }
+
+    def load_state_tensors(self, tensors: dict) -> None:
+        # language=rst
+        """
+        Take over a saved :attr:`state`. What was not saved starts afresh.
+        """
+        # Copies first: a ``state_dict`` of this very network holds the tensors that the
+        # reset clears.
+        tensors = {k: v.detach().clone() for k, v in tensors.items()}
+        self.reset_state_variables()
+        for name, saved in tensors.items():
+            now = getattr(self, name, None)
+            number = isinstance(now, (int, float))
+            saved = saved.item() if number else saved.to(self.feature_value.device)
+            setattr(self, name, saved)
+
+    # Networks pickled whole by 0.3.5: their rules held the value and the bounds, and an
+    # ``update`` bound to this method. (An ``update`` set on the object may call it.)
+    def _connection_update(self, **kwargs) -> None:
+        type(self).update(self, **kwargs)
+
+    def _refuse_old_name(self) -> None:
+        if type(self)._connection_update is not MCC_LearningRule._connection_update:
+            raise TypeError(
+                f"{type(self).__name__} defines _connection_update(), which is not "
+                "called any more: name it update(), see 'A rule of your own' in "
+                "bindsnet/learning/README.md"
+            )
+
+    def _adopt_old_state(self) -> None:
+        # language=rst
+        """
+        Bring the state of a rule pickled by 0.3.5 into its present form: for a sparse
+        value it held a number for every pair of neurons, now one per stored weight. The
+        connection calls it when all parts are loaded.
+        """
+        stored = self.feature.stored
+        if stored is None:
+            return
+        for name in self.state:
+            old = getattr(self, name)
+            if isinstance(old, torch.Tensor) and old.dim() > 2:
+                old = old[:, 0] if old.dim() == 4 else old  # equal copies
+                setattr(self, name, old[..., stored[0], stored[1]])
+
+    def __setstate__(self, state: dict) -> None:
+        self._refuse_old_name()
+        state = dict(state)
+        if getattr(state.get("update"), "__name__", None) == "_connection_update":
+            del state["update"]
+        state.pop("_decay_key", None)  # a change count means nothing in a copy
+        old = {k: state.pop(k) for k in ("feature_value", "min", "max") if k in state}
+        self.__dict__.update(state)
+        if "feature_value" in old:
+            bounds = (old.get("min"), old.get("max"))
+            self.feature = _BareValue(old["feature_value"], bounds)
 
 
 class NoOp(MCC_LearningRule):
@@ -180,18 +381,51 @@ class NoOp(MCC_LearningRule):
     """
 
     # Also the state of rules pickled before they were set in ``__init__``.
-    feature_value = None
+    _feature = None
     decay = 1.0
 
-    def __init__(self, feature_value=None, decay: float = 0.0, **kwargs) -> None:
+    def __init__(
+        self,
+        connection: Optional[AbstractMulticompartmentConnection] = None,
+        feature_value: Optional[torch.Tensor] = None,
+        decay: float = 0.0,
+        feature: Optional[AbstractFeature] = None,
+        **kwargs,
+    ) -> None:
         # language=rst
         """
-        :param feature_value: The value that decays.
+        :param connection: Not used.
+        :param feature_value: The value that decays, for a rule built without a feature.
         :param decay: Fraction of the value lost at each learning step.
+        :param feature: The feature whose value decays.
         """
+        if feature is None and feature_value is not None:
+            feature = _BareValue(feature_value, (None, None))
+        self.feature = feature
         if decay:
-            self.feature_value = feature_value
             self.decay = 1.0 - decay
+
+    @property
+    def feature(self):
+        # language=rst
+        """
+        The feature whose value decays. The rule does not keep it alive: with a reference
+        both ways, a deleted network would hold its memory until Python next looks for
+        cycles.
+        """
+        held = self._feature
+        return held() if isinstance(held, weakref.ref) else held
+
+    @feature.setter
+    def feature(self, feature) -> None:
+        # A bare value belongs to the rule alone.
+        own = feature is None or isinstance(feature, _BareValue)
+        self._feature = feature if own else weakref.ref(feature)
+
+    def __getstate__(self) -> dict:
+        # The copied feature ties its rule to itself.
+        weak = isinstance(self._feature, weakref.ref)
+        return {k: v for k, v in self.__dict__.items() if k != "_feature" or not weak}
 
     def update(self, **kwargs) -> None:
         # language=rst
@@ -199,14 +433,7 @@ class NoOp(MCC_LearningRule):
         Apply the decay. Without one nothing is done, and nothing is written.
         """
         if self.decay != 1.0:
-            self.feature_value *= self.decay
-
-    def reset_state_variables(self) -> None:
-        # language=rst
-        """
-        Contains resetting logic for the feature.
-        """
-        pass
+            self.feature.entries.mul_(self.decay)
 
 
 class PostPre(MCC_LearningRule):
@@ -218,280 +445,94 @@ class PostPre(MCC_LearningRule):
     update is a per-spike increment and does not depend on the simulation step ``dt``.
     """
 
+    state = (
+        "average_buffer_pre",
+        "average_buffer_post",
+        "average_buffer_index_pre",
+        "average_buffer_index_post",
+    )
+    average_buffer_pre = average_buffer_post = None
+    average_buffer_index_pre = average_buffer_index_post = 0
+
     def __init__(
         self,
         connection: AbstractMulticompartmentConnection,
-        feature_value: Union[torch.Tensor, float, int],
-        range: Optional[Sequence[float]] = None,
-        nu: Optional[Union[float, Sequence[float]]] = None,
-        reduction: Optional[callable] = None,
-        decay: float = 0.0,
-        enforce_polarity: bool = False,
+        *args,
+        average_update: int = 0,
+        continues_update: bool = False,
         **kwargs,
     ) -> None:
         # language=rst
         """
-        Constructor for ``PostPre`` learning rule.
+        Constructor for ``PostPre`` learning rule. See ``MCC_LearningRule`` for the
+        arguments of every rule.
 
-        :param connection: An ``AbstractConnection`` object whose weights the
-            ``PostPre`` learning rule will modify.
-        :param feature_value: The object which will be altered
-        :param range: The domain for the feature
-        :param nu: Single or pair of learning rates for pre- and post-synaptic events.
-        :param reduction: Method for reducing parameter updates along the batch
-            dimension.
-        :param decay: Coefficient controlling rate of decay of the weights each iteration.
-        :param enforce_polarity: Will prevent synapses from changing signs if :code:`True`
-
-        Keyword arguments:
+        :param connection: A ``MulticompartmentConnection`` between layers that record
+            spike traces.
         :param average_update: Number of updates to average over, 0=No averaging, x=average over last x updates
         :param continues_update: If True, the update will be applied after every update, if False, only after the average_update buffer is full
         """
-        super().__init__(
-            connection=connection,
-            feature_value=feature_value,
-            range=[-1, +1] if range is None else range,
-            nu=nu,
-            reduction=reduction,
-            decay=decay,
-            enforce_polarity=enforce_polarity,
-            **kwargs,
-        )
+        super().__init__(connection, *args, **kwargs)
 
         assert self.source.traces and self.target.traces, (
             "Both pre- and post-synaptic nodes must record spike traces "
             "(use traces='True' on source/target layers)"
         )
+        self.average_update = average_update
+        self.continues_update = continues_update
 
-        if isinstance(connection, (MulticompartmentConnection)):
-            self.update = self._connection_update
-        # elif isinstance(connection, Conv2dConnection):
-        #     self.update = self._conv2d_connection_update
-        else:
-            raise NotImplementedError(
-                "This learning rule is not supported for this Connection type."
-            )
-
-        # Initialize variables for average update and continues update
-        self.average_update = kwargs.get("average_update", 0)
-        self.continues_update = kwargs.get("continues_update", False)
-
-        if self.average_update > 0:
-            self.average_buffer_pre = torch.zeros(
-                self.average_update,
-                *self.feature_value.shape,
-                device=self.feature_value.device,
-            )
-            self.average_buffer_post = torch.zeros_like(self.average_buffer_pre)
-            self.average_buffer_index_pre = 0
-            self.average_buffer_index_post = 0
-
-    def _connection_update(self, **kwargs) -> None:
+    def update(self, **kwargs) -> None:
         # language=rst
         """
-        Post-pre learning rule for ``Connection`` subclass of ``AbstractConnection``
-        class.
+        ``w += -nu[0] * s_pre x_post + nu[1] * x_pre s_post``.
         """
-        batch_size = self.source.batch_size
-        w = self.feature_value
-
-        if self.average_update == 0 and _dense_outer_update_ok(self, w):
-            # Fused path: ``w += alpha * s^T @ x`` folds the outer product, the
-            # batch reduction and the in-place update into one ``addmm_`` call,
-            # so no ``[batch, source.n, target.n]`` temporary is allocated. The
-            # learning rate is applied to the ``[batch, n]`` factor first (as in
-            # the un-fused formula) and spikes are exactly 0/1, so for batch
-            # size 1 the result is bit-identical.
-            if self.nu[0]:
-                source_s = self.source.s.view(batch_size, -1).float()
-                target_x = self.target.x.view(batch_size, -1) * self.nu[0]
-                w.addmm_(source_s.t(), target_x, alpha=-1.0)
-            if self.nu[1]:
-                target_s = self.target.s.view(batch_size, -1).float() * self.nu[1]
-                source_x = self.source.x.view(batch_size, -1)
-                w.addmm_(source_x.t(), target_s, alpha=1.0)
-            super().update()
-            return
-
-        # Pre-synaptic update.
-        if self.nu[0]:
-            source_s = self.source.s.view(batch_size, -1).unsqueeze(2).float()
-            target_x = self.target.x.view(batch_size, -1).unsqueeze(1) * self.nu[0]
-
-            if self.average_update > 0:
-                self.average_buffer_pre[self.average_buffer_index_pre] = _reduce_batch(
-                    self.reduction, torch.bmm(source_s, target_x)
-                )
-
-                self.average_buffer_index_pre = (
-                    self.average_buffer_index_pre + 1
-                ) % self.average_update
-
-                if self.continues_update or self.average_buffer_index_pre == 0:
-                    _add_to_feature(
-                        self.feature_value,
-                        torch.mean(self.average_buffer_pre, dim=0).neg_(),
-                    )
-            else:
-                if self.feature_value.is_sparse:
-                    _add_to_feature(
-                        self.feature_value,
-                        _reduce_batch(
-                            self.reduction, torch.bmm(source_s, target_x)
-                        ).neg_(),
-                    )
-                else:
-                    self.feature_value -= self.reduction(
-                        torch.bmm(source_s, target_x), dim=0
-                    )
-            del source_s, target_x
-
-        # Post-synaptic update.
-        if self.nu[1]:
-            target_s = (
-                self.target.s.view(batch_size, -1).unsqueeze(1).float() * self.nu[1]
-            )
-            source_x = self.source.x.view(batch_size, -1).unsqueeze(2)
-
-            if self.average_update > 0:
-                self.average_buffer_post[self.average_buffer_index_post] = (
-                    _reduce_batch(self.reduction, torch.bmm(source_x, target_s))
-                )
-
-                self.average_buffer_index_post = (
-                    self.average_buffer_index_post + 1
-                ) % self.average_update
-
-                if self.continues_update or self.average_buffer_index_post == 0:
-                    _add_to_feature(
-                        self.feature_value, torch.mean(self.average_buffer_post, dim=0)
-                    )
-            else:
-                if self.feature_value.is_sparse:
-                    _add_to_feature(
-                        self.feature_value,
-                        _reduce_batch(self.reduction, torch.bmm(source_x, target_s)),
-                    )
-                else:
-                    self.feature_value += self.reduction(
-                        torch.bmm(source_x, target_s), dim=0
-                    )
-            del source_x, target_s
-
-        super().update()
-
-    def reset_state_variables(self) -> None:
-        # language=rst
-        """
-        Clear the moving-average buffers so a new episode does not average over
-        updates accumulated during the previous one.
-        """
-
-        if self.average_update > 0:
-            self.average_buffer_pre.zero_()
-            self.average_buffer_post.zero_()
-            self.average_buffer_index_pre = 0
-            self.average_buffer_index_post = 0
+        c = self.connection
+        rate_pre, rate_post = self.nu
+        if rate_pre:
+            self.add(c.pre("s"), c.post("x"), rate_pre, -1.0, "_pre")
+        if rate_post:
+            self.add(c.pre("x"), c.post("s"), rate_post, 1.0, "_post")
+        super().update(**kwargs)
 
 
 class Hebbian(MCC_LearningRule):
     # language=rst
     """
-    Simple Hebbian learning rule. Pre- and post-synaptic updates are both positive.
+    Simple Hebbian learning rule. Pre- and post-synaptic updates are both positive. With
+    ``enforce_polarity`` it learns the size of the weights: both kinds of neuron grow
+    away from 0.
     """
 
     def __init__(
-        self,
-        connection: AbstractMulticompartmentConnection,
-        feature_value: Union[torch.Tensor, float, int],
-        range: Optional[Sequence[float]] = None,
-        nu: Optional[Union[float, Sequence[float]]] = None,
-        reduction: Optional[callable] = None,
-        decay: float = 0.0,
-        **kwargs,
+        self, connection: AbstractMulticompartmentConnection, *args, **kwargs
     ) -> None:
         # language=rst
         """
-        Constructor for ``Hebbian`` learning rule.
+        Constructor for ``Hebbian`` learning rule. See ``MCC_LearningRule`` for the
+        arguments of every rule.
 
-        :param connection: An ``AbstractConnection`` object whose weights the
-            ``Hebbian`` learning rule will modify.
-        :param nu: Single or pair of learning rates for pre- and post-synaptic events.
-        :param reduction: Method for reducing parameter updates along the batch
-            dimension.
-        :param decay: Coefficient controlling rate of decay of the weights each iteration.
+        :param connection: A ``MulticompartmentConnection`` between layers that record
+            spike traces.
         """
-        super().__init__(
-            connection=connection,
-            feature_value=feature_value,
-            range=[-1, +1] if range is None else range,
-            nu=nu,
-            reduction=reduction,
-            decay=decay,
-            **kwargs,
-        )
+        super().__init__(connection, *args, **kwargs)
 
         assert (
             self.source.traces and self.target.traces
         ), "Both pre- and post-synaptic nodes must record spike traces."
 
-        if isinstance(connection, MulticompartmentConnection):
-            self.update = self._connection_update
-            self.feature_value = feature_value
-        # elif isinstance(connection, Conv2dConnection):
-        #     self.update = self._conv2d_connection_update
-        else:
-            raise NotImplementedError(
-                "This learning rule is not supported for this Connection type."
-            )
-
-    def _connection_update(self, **kwargs) -> None:
+    def update(self, **kwargs) -> None:
         # language=rst
         """
-        Hebbian learning rule for ``Connection`` subclass of ``AbstractConnection``
-        class.
+        ``w += nu[0] * s_pre x_post + nu[1] * x_pre s_post``.
         """
-
-        # Add polarities back to feature after updates
-        if self.enforce_polarity:
-            self.feature_value.abs_()
-
-        batch_size = self.source.batch_size
-
-        if _dense_outer_update_ok(self, self.feature_value):
-            # Fused path (see ``PostPre._connection_update``).
-            source_s = self.source.s.view(batch_size, -1).float()
-            source_x = self.source.x.view(batch_size, -1)
-            target_s = self.target.s.view(batch_size, -1).float()
-            target_x = self.target.x.view(batch_size, -1)
-            self.feature_value.addmm_(source_s.t(), target_x * self.nu[0], alpha=1.0)
-            self.feature_value.addmm_(source_x.t(), target_s * self.nu[1], alpha=1.0)
-        else:
-            source_s = self.source.s.view(batch_size, -1).unsqueeze(2).float()
-            source_x = self.source.x.view(batch_size, -1).unsqueeze(2)
-            target_s = self.target.s.view(batch_size, -1).unsqueeze(1).float()
-            target_x = self.target.x.view(batch_size, -1).unsqueeze(1)
-
-            # Pre-synaptic update.
-            update = _reduce_batch(self.reduction, torch.bmm(source_s, target_x))
-            _add_to_feature(self.feature_value, self.nu[0] * update)
-
-            # Post-synaptic update.
-            update = _reduce_batch(self.reduction, torch.bmm(source_x, target_s))
-            _add_to_feature(self.feature_value, self.nu[1] * update)
-
-        # Add polarities back to feature after updates
-        if self.enforce_polarity:
-            self.feature_value *= self.polarities
-
-        super().update()
-
-    def reset_state_variables(self) -> None:
-        # language=rst
-        """
-        Nothing to reset: the rule holds no state between steps, deriving each
-        update from the layers' current spikes and traces.
-        """
+        c, positive = self.connection, self.feature.positive
+        if positive is not None:
+            self.feature.entries.abs_()
+        self.add(c.pre("s"), c.post("x"), self.nu[0], 1.0)
+        self.add(c.pre("x"), c.post("s"), self.nu[1], 1.0)
+        if positive is not None:
+            self.feature.entries.mul_(positive * 2.0 - 1.0)
+        super().update(**kwargs)
 
 
 class DiehlAndCook(MCC_LearningRule):
@@ -512,89 +553,106 @@ class DiehlAndCook(MCC_LearningRule):
     ``bindsnet.learning.DiehlAndCook``.
     """
 
+    _default_range = (0.0, 1.0)
+
     def __init__(
         self,
         connection: AbstractMulticompartmentConnection,
-        feature_value: Union[torch.Tensor, float, int],
-        range: Optional[Sequence[float]] = None,
-        nu: Optional[Union[float, Sequence[float]]] = None,
-        reduction: Optional[callable] = None,
-        decay: float = 0.0,
+        *args,
+        x_tar: float = 0.0,
+        mu: float = 1.0,
         **kwargs,
     ) -> None:
         # language=rst
         """
-        Constructor for the ``DiehlAndCook`` learning rule.
+        Constructor for the ``DiehlAndCook`` learning rule. See ``MCC_LearningRule`` for
+        the arguments of every rule. The upper end of the feature's ``range``
+        (:math:`w_\\max`) must be finite. Of the learning rates only the second
+        (post-synaptic) is used, as :math:`\\eta`.
 
-        :param connection: A ``MulticompartmentConnection`` whose weight feature the
-            rule will modify.
-        :param feature_value: The weight tensor.
-        :param range: ``[w_min, w_max]``; ``w_max`` must be finite.
-        :param nu: Learning rate :math:`\\eta`. A pair is accepted for API symmetry;
-            only the second (post-synaptic) entry is used.
-        :param reduction: Method for reducing parameter updates along the batch
-            dimension.
-        :param decay: Coefficient controlling rate of decay of the weights each iteration.
-
-        Keyword arguments:
-
-        :param float x_tar: Target pre-synaptic trace :math:`x_\\text{tar}` (default 0).
-        :param float mu: Weight-dependence exponent :math:`\\mu` (default 1).
+        :param connection: A ``MulticompartmentConnection`` whose source layer records
+            spike traces.
+        :param x_tar: Target pre-synaptic trace :math:`x_\\text{tar}`.
+        :param mu: Weight-dependence exponent :math:`\\mu`.
         """
-        super().__init__(
-            connection=connection,
-            feature_value=feature_value,
-            range=[0.0, 1.0] if range is None else range,
-            nu=nu,
-            reduction=reduction,
-            decay=decay,
-            **kwargs,
-        )
+        super().__init__(connection, *args, **kwargs)
 
         assert self.source.traces, "Pre-synaptic nodes must record spike traces."
-        assert self.max is not None and np.isfinite(
-            self.max
+        assert (
+            self.max is not None and torch.isfinite(torch.as_tensor(self.max)).all()
         ), "DiehlAndCook needs a finite upper weight bound (range[1] = w_max)."
+        self.x_tar = float(x_tar)
+        self.mu = float(mu)
 
-        if isinstance(connection, MulticompartmentConnection):
-            self.update = self._connection_update
-        else:
-            raise NotImplementedError(
-                "This learning rule is not supported for this Connection type."
-            )
-
-        self.x_tar = float(kwargs.get("x_tar", 0.0))
-        self.mu = float(kwargs.get("mu", 1.0))
-
-    def _connection_update(self, **kwargs) -> None:
+    def update(self, **kwargs) -> None:
         # language=rst
         """
-        ``w += eta * ((x_pre - x_tar) outer s_post) * (w_max - w) ** mu`` reduced
-        over the batch.
+        ``w += nu[1] * (x_pre - x_tar) s_post * (w_max - w) ** mu``.
         """
-        if not self.nu[1]:
-            super().update()
-            return
-        batch_size = self.source.batch_size
-        w = self.feature_value
-        source_x = self.source.x.view(batch_size, -1) - self.x_tar
-        target_s = self.target.s.view(batch_size, -1).float()
-        outer = _batch_outer(source_x, target_s, self.reduction)
-        factor = self.max - (w.to_dense() if w.is_sparse else w)
-        if self.mu != 1.0:
-            factor = factor.clamp(min=0.0) ** self.mu
-        if w.is_sparse:
-            _add_to_feature(w, self.nu[1] * outer * factor)
-        else:
-            w += self.nu[1] * outer * factor
-        super().update()
+        rate = self.nu[1]
+        if rate:
+            c, f = self.connection, self.feature
+            pre, post = c.pre("x") - self.x_tar, c.post("s")
+            corr = c.topology.corr_sum(pre, post, self.reduction, f.stored)
+            high = self.max
+            if f.stored is not None and isinstance(high, torch.Tensor):
+                high = high.expand(f.value.shape[1:])[f.stored]
+            factor = high - f.entries
+            if self.mu != 1.0:
+                factor = factor.clamp(min=0.0) ** self.mu
+            f.entries.add_(rate * corr * factor)
+        super().update(**kwargs)
 
-    def reset_state_variables(self) -> None:
-        # language=rst
-        """
-        Nothing to reset: the rule holds no state between steps, deriving each
-        update from the source trace, the target spikes and the current weight.
-        """
+
+### Reward rules ###
+
+
+def _fit_reward(reward, shape, stored):
+    # A reward per sample arrives as ``[batch, 1, 1]`` and gets one 1 for each dimension
+    # that a correlation has after the batch. Any other tensor broadcasts to
+    # ``[batch, *param_shape]``, so ``[target.n]`` is a reward per target neuron.
+    if not isinstance(reward, torch.Tensor) or reward.dim() == 0:
+        return reward
+    if reward.dim() >= 3 and reward.numel() == len(reward):
+        n_dims = 1 if stored is not None else len(shape.param_shape)
+        return reward if reward.dim() == n_dims + 1 else reward.view(-1, *[1] * n_dims)
+    if stored is not None and reward.numel() > 1:
+        return spread(reward, shape.param_shape)[..., stored[0], stored[1]]
+    return reward
+
+
+def _update_decays(rule) -> None:
+    # exp(-dt / tc) of each trace, computed again only when dt, the device or a time
+    # constant changes.
+    names = ("tc_plus", "tc_minus", "tc_e_trace")
+    constants = [getattr(rule, n, None) for n in names]
+    device = rule.feature_value.device
+    key, kept = (rule.dt, device), rule._decay_key
+    if (
+        kept is None
+        or kept[0] != key
+        or not all(unchanged(tc, *was) for tc, was in zip(constants, kept[1]))
+    ):
+        rule._decay_key = (key, [(tc, change_count(tc)) for tc in constants])
+        rule._decay_plus, rule._decay_minus, rule._decay_e_trace = (
+            None if tc is None else torch.exp(-rule.dt / torch.as_tensor(tc).to(device))
+            for tc in constants
+        )
+
+
+def _step_traces(rule, s_pre: torch.Tensor, s_post: torch.Tensor, kwargs: dict) -> None:
+    # P+ and P- after this step's spikes (Florian 2007, eqs. 3.11 and 3.12), with
+    # a_plus = 1 and a_minus = -1 unless they are given.
+    a_plus, a_minus = kwargs.get("a_plus", None), kwargs.get("a_minus", None)
+    device = rule.p_plus.device
+    if a_plus is not None:
+        s_pre = torch.as_tensor(a_plus, device=device) * s_pre
+    rule.p_plus.mul_(rule._decay_plus).add_(s_pre)
+    rule.p_minus.mul_(rule._decay_minus)
+    if a_minus is None:
+        rule.p_minus.sub_(s_post)
+    else:
+        rule.p_minus.add_(torch.as_tensor(a_minus, device=device) * s_post)
 
 
 class MSTDP(MCC_LearningRule):
@@ -610,237 +668,122 @@ class MSTDP(MCC_LearningRule):
     same way.
     """
 
+    # The eligibility of a step is made from P+, P- and the spikes of that step, so only
+    # these are kept, not a value per weight. None: nothing yet.
+    state = (
+        "p_plus",
+        "p_minus",
+        "_prev_source_s",
+        "_prev_target_s",
+        "average_buffer",
+        "average_buffer_index",
+    )
+    p_plus = p_minus = _prev_source_s = _prev_target_s = None
+    average_buffer = None
+    average_buffer_index = 0
+    zero_lag = False
+    _decay_key = None
+
     def __init__(
         self,
         connection: AbstractMulticompartmentConnection,
-        feature_value: Union[torch.Tensor, float, int],
-        range: Optional[Sequence[float]] = None,
-        nu: Optional[Union[float, Sequence[float]]] = None,
-        reduction: Optional[callable] = None,
-        decay: float = 0.0,
-        enforce_polarity: bool = False,
+        *args,
+        tc_plus: float = 20.0,
+        tc_minus: float = 20.0,
+        zero_lag: bool = False,
+        average_update: int = 0,
+        continues_update: bool = False,
         **kwargs,
     ) -> None:
         # language=rst
         """
-        Constructor for ``MSTDP`` learning rule.
+        Constructor for ``MSTDP`` learning rule. See ``MCC_LearningRule`` for the
+        arguments of every rule.
 
-        :param connection: An ``AbstractConnection`` object whose weights the ``MSTDP``
-            learning rule will modify.
-        :param feature_value: The object which will be altered
-        :param range: The domain for the feature
-        :param nu: Single or pair of learning rates for pre- and post-synaptic events,
-            respectively.
-        :param reduction: Method for reducing parameter updates along the minibatch
-            dimension.
-        :param decay: Coefficient controlling rate of decay of the weights each iteration.
-        :param enforce_polarity: Will prevent synapses from changing signs if :code:`True`
-
-        Keyword arguments:
-
-        :param average_update: Number of updates to average over, 0=No averaging, x=average over last x updates
-        :param continues_update: If True, the update will be applied after every update, if False, only after the average_update buffer is full
-
+        :param connection: A ``MulticompartmentConnection``.
         :param tc_plus: Time constant for pre-synaptic firing trace.
         :param tc_minus: Time constant for post-synaptic firing trace.
+        :param zero_lag: :code:`False` is the discrete eq. 3.9 of Florian (2007): the
+            reward of a step meets the eligibility of the step before. :code:`True` lets
+            it meet the eligibility that includes the step's own spikes.
+        :param average_update: Number of updates to average over, 0=No averaging, x=average over last x updates
+        :param continues_update: If True, the update will be applied after every update, if False, only after the average_update buffer is full
         """
-        super().__init__(
-            connection=connection,
-            feature_value=feature_value,
-            range=[-1, +1] if range is None else range,
-            nu=nu,
-            reduction=reduction,
-            decay=decay,
-            enforce_polarity=enforce_polarity,
-            **kwargs,
-        )
+        super().__init__(connection, *args, **kwargs)
+        self.tc_plus = torch.tensor(tc_plus)
+        self.tc_minus = torch.tensor(tc_minus)
+        self.zero_lag = zero_lag
+        self.average_update = average_update
+        self.continues_update = continues_update
 
-        if isinstance(connection, (MulticompartmentConnection)):
-            self.update = self._connection_update
-        # elif isinstance(connection, Conv2dConnection):
-        #     self.update = self._conv2d_connection_update
-        else:
-            raise NotImplementedError(
-                "This learning rule is not supported for this Connection type."
-            )
+    def _past(self) -> tuple:
+        # What the eligibility of the last step is made from, in the order of
+        # ``Topology.eligibility``.
+        return self.p_plus, self._prev_target_s, self._prev_source_s, self.p_minus
 
-        self.tc_plus = torch.tensor(kwargs.get("tc_plus", 20.0))
-        self.tc_minus = torch.tensor(kwargs.get("tc_minus", 20.0))
-
-        # State the update path fills in lazily, because it needs the batch
-        # size and device that only the first update knows: P+/P-, the previous
-        # step's spikes kept by the fast path for its rank-1 update, and the
-        # dense path's eligibility. None means "not built yet", which is also
-        # the state ``reset_state_variables`` restores.
-        self.p_plus = None
-        self.p_minus = None
-        self._prev_source_s = None
-        self._prev_target_s = None
-        self.eligibility = None
-
-        # Initialize variables for average update and continues update
-        self.average_update = kwargs.get("average_update", 0)
-        self.continues_update = kwargs.get("continues_update", False)
-
-        if self.average_update > 0:
-            self.average_buffer = torch.zeros(
-                self.average_update,
-                *self.feature_value.shape,
-                device=self.feature_value.device,
-            )
-            self.average_buffer_index = 0
-
-    def _connection_update(self, **kwargs) -> None:
+    @property
+    def eligibility(self) -> Optional[torch.Tensor]:
         # language=rst
         """
-        MSTDP learning rule for ``Connection`` subclass of ``AbstractConnection`` class.
+        Point eligibility of the last step, one per sample; None before the first.
+        """
+        if self._prev_target_s is None:
+            return None
+        shape, stored = self.connection.topology, self.feature.stored
+        return shape.eligibility(*self._past(), per_sample=True, stored=stored)
+
+    def update(self, **kwargs) -> None:
+        # language=rst
+        """
+        ``w += nu[0] * reward * eligibility``.
 
         Keyword arguments:
 
         :param Union[float, torch.Tensor] reward: Reward signal from reinforcement
-        learning task.
-            A per-sample reward has shape ``[batch, 1, 1]``.
+            learning task.
+            A per-sample reward has shape ``[batch, 1, 1]``. Any other tensor
+            broadcasts to ``[batch, *weights]``: ``[target.n]`` rewards each target
+            neuron by itself.
         :param float a_plus: Learning rate (post-synaptic).
         :param float a_minus: Learning rate (pre-synaptic).
         """
-        batch_size = self.source.batch_size
+        c, f = self.connection, self.feature
+        s_pre, s_post = c.pre("s"), c.post("s")
+        _update_decays(self)
+        past = self._prev_source_s
+        if past is not None and len(past) != len(s_pre):  # another batch size
+            self.p_plus = self.p_minus = None
+            self._prev_source_s = self._prev_target_s = None
+        if self.p_plus is None or len(self.p_plus) != len(s_pre):
+            self.p_plus = torch.zeros_like(s_pre)
+        if self.p_minus is None or len(self.p_minus) != len(s_post):
+            self.p_minus = torch.zeros_like(s_post)
+        if self.zero_lag:
+            self._remember(s_pre, s_post, kwargs)
 
-        # Initialize eligibility, P^+, and P^-.
-        if self.p_plus is None:
-            self.p_plus = torch.zeros(
-                # batch_size, *self.source.shape, device=self.source.s.device
-                batch_size,
-                self.source.n,
-                device=self.source.s.device,
-            )
-        if self.p_minus is None:
-            self.p_minus = torch.zeros(
-                # batch_size, *self.target.shape, device=self.target.s.device
-                batch_size,
-                self.target.n,
-                device=self.target.s.device,
-            )
-        # Reshape pre- and post-synaptic spikes.
-        source_s = self.source.s.view(batch_size, -1).float()
-        target_s = self.target.s.view(batch_size, -1).float()
-
-        # Reward from current time step
-        reward = kwargs["reward"]
-
-        # Build learning-rate and decay tensors, cached on (dt, device) so a
-        # change to either (network.dt edits, .to(device) moves) recomputes them.
-        dev = self.feature_value.device
-        dt = float(self.connection.dt)
-        if getattr(self, "_decay_key", None) != (dt, dev):
-            self._decay_key = (dt, dev)
-            self._a_plus_default = torch.tensor(1.0, device=dev)
-            self._a_minus_default = torch.tensor(-1.0, device=dev)
-            self._decay_plus = torch.exp(-dt / self.tc_plus.to(dev))
-            self._decay_minus = torch.exp(-dt / self.tc_minus.to(dev))
-        a_plus = kwargs.get("a_plus", None)
-        a_plus = (
-            self._a_plus_default
-            if a_plus is None
-            else torch.as_tensor(a_plus, device=self.feature_value.device)
-        )
-        a_minus = kwargs.get("a_minus", None)
-        a_minus = (
-            self._a_minus_default
-            if a_minus is None
-            else torch.as_tensor(a_minus, device=self.feature_value.device)
-        )
-
-        # With no averaging and the standard batch reductions (squeeze for
-        # batch size 1, sum otherwise), the [batch, src, tgt] eligibility never
-        # needs to be materialized: its batch reduction is a sum of two matrix
-        # products applied to the weights directly. The eligibility of the past
-        # timestep is outer(p_plus, target_s) + outer(source_s, p_minus), with
-        # p_plus/p_minus still holding their previous-step values here.
-        fast = (
-            self.average_update == 0
-            and self.reduction in (torch.squeeze, torch.sum)
-            and not self.feature_value.is_sparse
-        )
-        if fast:
-            if self._prev_target_s is not None:
-                if isinstance(reward, torch.Tensor):
-                    # Keep reward on-device (no host sync for tensor rewards).
-                    p_plus, source_prev = self.p_plus, self._prev_source_s
-                    if reward.dim() == 3 and reward.shape[1:] == (1, 1):
-                        # One reward per sample: weigh each sample's rows with it.
-                        r = reward.view(-1, 1).to(p_plus)
-                        p_plus, source_prev, reward = p_plus * r, source_prev * r, 1.0
-                    update = (
-                        p_plus.t() @ self._prev_target_s
-                        + source_prev.t() @ self.p_minus
-                    )
-                    self.feature_value += (self.nu[0].to(dev) * reward) * update
-                else:
-                    alpha = float(self.nu[0]) * reward
-                    if alpha != 0.0:
-                        if batch_size == 1:
-                            self.feature_value.addmm_(
-                                self.p_plus.t(), self._prev_target_s, alpha=alpha
-                            )
-                            self.feature_value.addmm_(
-                                self._prev_source_s.t(), self.p_minus, alpha=alpha
-                            )
-                        else:
-                            # Both products in one call, so the weights are rounded
-                            # once per step. Two calls round twice: over a batch of 64
-                            # the error grew to 1.5 times that of ``learning.MSTDP``.
-                            # With one sample it stays within 1.15 times, and two
-                            # calls are faster. (Measured on CUDA and on MKL's normal
-                            # paths. With MKL_CBWR=COMPATIBLE one call can round as
-                            # badly as two.)
-                            self.feature_value.addmm_(
-                                torch.cat((self.p_plus, self._prev_source_s)).t(),
-                                torch.cat((self._prev_target_s, self.p_minus)),
-                                alpha=alpha,
-                            )
-        else:
-            # Dense-eligibility path: averaging buffers, custom reductions, or
-            # sparse weights.
-            if self.eligibility is None:
-                self.eligibility = torch.zeros(
-                    batch_size,
-                    self.source.n,
-                    self.target.n,
-                    device=self.feature_value.device,
-                )
-
-            # Compute weight update based on the eligibility value of the past timestep.
-            update = _reduce_batch(self.reduction, reward * self.eligibility)
-
-            if self.average_update > 0:
-                self.average_buffer[self.average_buffer_index] = update
-                self.average_buffer_index = (
-                    self.average_buffer_index + 1
-                ) % self.average_update
-
-                if self.continues_update or self.average_buffer_index == 0:
-                    update = torch.mean(self.average_buffer, dim=0)
-                    _add_to_feature(self.feature_value, self.nu[0] * update)
+        reward = _fit_reward(kwargs["reward"], c.topology, f.stored)
+        if self.average_update:
+            if self._prev_target_s is None:
+                form = c.topology.param_shape if f.stored is None else f.entries.shape
+                change = s_pre.new_zeros(form)
             else:
-                _add_to_feature(self.feature_value, self.nu[0] * update)
+                change = c.topology.rewarded_sum(
+                    self._past(), reward, self.reduction, f.stored
+                )
+            self._add_averaged(change, rate=self.nu[0])
+        elif self._prev_target_s is not None:
+            c.topology.add_rewarded_(
+                f.entries, self._past(), self.nu[0], reward, self.reduction, f.stored
+            )
 
-        # Update P^+ and P^- values.
-        self.p_plus *= self._decay_plus
-        self.p_plus += a_plus * source_s
-        self.p_minus *= self._decay_minus
-        self.p_minus += a_minus * target_s
+        if not self.zero_lag:
+            self._remember(s_pre, s_post, kwargs)
+        super().update(**kwargs)
 
-        if fast:
-            # Keep this step's spikes for the next step's rank-1 update.
-            self._prev_source_s = source_s.clone()
-            self._prev_target_s = target_s.clone()
-        else:
-            # Calculate point eligibility value.
-            self.eligibility = torch.bmm(
-                self.p_plus.unsqueeze(2), target_s.unsqueeze(1)
-            ) + torch.bmm(source_s.unsqueeze(2), self.p_minus.unsqueeze(1))
-
-        super().update()
+    def _remember(self, s_pre, s_post, kwargs) -> None:
+        _step_traces(self, s_pre, s_post, kwargs)
+        # Copies: a layer may write into its spikes in place.
+        self._prev_source_s, self._prev_target_s = s_pre.clone(), s_post.clone()
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -848,18 +791,17 @@ class MSTDP(MCC_LearningRule):
         Clear every variable that carries across time steps, so a new episode
         starts from the same state as a freshly-built rule.
         """
+        super().reset_state_variables()
+        self._prev_source_s = self._prev_target_s = None
 
-        for state in (self.eligibility, self.p_plus, self.p_minus):
-            if state is not None:
-                state.zero_()
-        if self.average_update > 0:
-            self.average_buffer.zero_()
-            self.average_buffer_index = 0
-        # The fast path keeps the previous step's spikes to build the next
-        # rank-1 update. Drop them, or the first step of a new episode pairs
-        # with the last step of the old one.
-        self._prev_source_s = None
-        self._prev_target_s = None
+    def _adopt_old_state(self) -> None:
+        super()._adopt_old_state()
+        # With averaging, a reduction or a sparse value, 0.3.5 kept the eligibility in
+        # place of the spikes it is made from. The layers still hold those.
+        if self.__dict__.pop("eligibility", None) is not None:
+            c = self.connection
+            self._prev_source_s = c.pre("s").clone()
+            self._prev_target_s = c.post("s").clone()
 
 
 class MSTDPET(MCC_LearningRule):
@@ -869,204 +811,135 @@ class MSTDPET(MCC_LearningRule):
     `(Florian 2007) <https://florian.io/papers/2007_Florian_Modulated_STDP.pdf>`_.
     """
 
+    state = (
+        "p_plus",
+        "p_minus",
+        "eligibility",
+        "eligibility_trace",
+        "average_buffer",
+        "average_buffer_index",
+    )
+    p_plus = p_minus = eligibility = eligibility_trace = None
+    average_buffer = None
+    average_buffer_index = 0
+    zero_lag = False
+    _decay_key = None
+
     def __init__(
         self,
         connection: AbstractMulticompartmentConnection,
-        feature_value: Union[torch.Tensor, float, int],
-        range: Optional[Sequence[float]] = None,
-        nu: Optional[Union[float, Sequence[float]]] = None,
-        reduction: Optional[callable] = None,
-        decay: float = 0.0,
-        enforce_polarity: bool = False,
+        *args,
+        tc_plus: float = 20.0,
+        tc_minus: float = 20.0,
+        tc_e_trace: float = 25.0,
+        zero_lag: bool = False,
+        average_update: int = 0,
+        continues_update: bool = False,
         **kwargs,
     ) -> None:
         # language=rst
         """
-        Constructor for ``MSTDPET`` learning rule.
+        Constructor for ``MSTDPET`` learning rule. See ``MCC_LearningRule`` for the
+        arguments of every rule.
 
-        :param connection: An ``AbstractConnection`` object whose weights the
-            ``MSTDPET`` learning rule will modify.
-        :param feature_value: The object which will be altered
-        :param range: The domain for the feature
-        :param nu: Single or pair of learning rates for pre- and post-synaptic events,
-            respectively.
-        :param reduction: Method for reducing parameter updates along the minibatch
-            dimension.
-        :param decay: Coefficient controlling rate of decay of the weights each iteration.
-        :param enforce_polarity: Will prevent synapses from changing signs if :code:`True`
-
-        Keyword arguments:
-
-        :param float tc_plus: Time constant for pre-synaptic firing trace.
-        :param float tc_minus: Time constant for post-synaptic firing trace.
-        :param float tc_e_trace: Time constant for the eligibility trace.
+        :param connection: A ``MulticompartmentConnection``.
+        :param tc_plus: Time constant for pre-synaptic firing trace.
+        :param tc_minus: Time constant for post-synaptic firing trace.
+        :param tc_e_trace: Time constant for the eligibility trace.
+        :param zero_lag: :code:`False` is Florian (2007), eqs. 2.7-2.8: the trace of a
+            step takes in the eligibility of the step before. :code:`True` takes in the
+            eligibility that includes the step's own spikes.
         :param average_update: Number of updates to average over, 0=No averaging, x=average over last x updates
         :param continues_update: If True, the update will be applied after every update, if False, only after the average_update buffer is full
-
         """
-        super().__init__(
-            connection=connection,
-            feature_value=feature_value,
-            range=[-1, +1] if range is None else range,
-            nu=nu,
-            reduction=reduction,
-            decay=decay,
-            enforce_polarity=enforce_polarity,
-            **kwargs,
-        )
+        super().__init__(connection, *args, **kwargs)
+        self.tc_plus = torch.tensor(tc_plus)
+        self.tc_minus = torch.tensor(tc_minus)
+        self.tc_e_trace = torch.tensor(tc_e_trace)
+        self.zero_lag = zero_lag
+        self.average_update = average_update
+        self.continues_update = continues_update
 
-        if isinstance(connection, (MulticompartmentConnection)):
-            self.update = self._connection_update
-        # elif isinstance(connection, Conv2dConnection):
-        #     self.update = self._conv2d_connection_update
-        else:
-            raise NotImplementedError(
-                "This learning rule is not supported for this Connection type."
-            )
-
-        self.tc_plus = torch.tensor(
-            kwargs.get("tc_plus", 20.0)
-        )  # How long pos reinforcement effects weights
-        self.tc_minus = torch.tensor(
-            kwargs.get("tc_minus", 20.0)
-        )  # How long neg reinforcement effects weights
-        self.tc_e_trace = torch.tensor(
-            kwargs.get("tc_e_trace", 25.0)
-        )  # How long trace effects weights
-        # Per-sample state ([batch, ...]), created on the first update.
-        self.p_plus = None
-        self.p_minus = None
-        self.eligibility = None
-        self.eligibility_trace = None
-
-        # Initialize variables for average update and continues update
-        self.average_update = kwargs.get("average_update", 0)
-        self.continues_update = kwargs.get("continues_update", False)
-        if self.average_update > 0:
-            self.average_buffer = torch.zeros(
-                self.average_update,
-                *self.feature_value.shape,
-                device=self.feature_value.device,
-            )
-            self.average_buffer_index = 0
-
-    # @profile
-    def _connection_update(self, **kwargs) -> None:
+    def update(self, **kwargs) -> None:
         # language=rst
         """
-        MSTDPET learning rule for ``Connection`` subclass of ``AbstractConnection``
-        class.
+        ``z = z * exp(-dt / tc_e_trace) + eligibility / tc_e_trace``, then
+        ``w += nu[0] * dt * reward * z``.
 
         Keyword arguments:
 
         :param Union[float, torch.Tensor] reward: Reward signal from reinforcement
             learning task.
-            A per-sample reward has shape ``[batch, 1, 1]``.
+            A per-sample reward has shape ``[batch, 1, 1]``. Any other tensor
+            broadcasts to ``[batch, *weights]``: ``[target.n]`` rewards each target
+            neuron by itself.
         :param float a_plus: Learning rate (post-synaptic).
         :param float a_minus: Learning rate (pre-synaptic).
         """
-        # Reshape pre- and post-synaptic spikes.
-        batch_size = self.source.batch_size
-        source_s = self.source.s.view(batch_size, -1).float()
-        target_s = self.target.s.view(batch_size, -1).float()
-
-        # Parse keyword arguments.
-        reward = kwargs["reward"]
-
-        dev = self.feature_value.device
-        if self.p_plus is None or self.p_plus.size(0) != batch_size:
-            n_pre, n_post = self.source.n, self.target.n
-            self.p_plus = torch.zeros(batch_size, n_pre, device=dev)
-            self.p_minus = torch.zeros(batch_size, n_post, device=dev)
-            self.eligibility = torch.zeros(batch_size, n_pre, n_post, device=dev)
-            self.eligibility_trace = torch.zeros(batch_size, n_pre, n_post, device=dev)
-
-        # Build learning-rate and decay tensors, cached on (dt, device) so a
-        # change to either (network.dt edits, .to(device) moves) recomputes them.
-        dt = float(self.connection.dt)
-        if getattr(self, "_decay_key", None) != (dt, dev):
-            self._decay_key = (dt, dev)
-            self._a_plus_default = torch.tensor(1.0, device=dev)
-            self._a_minus_default = torch.tensor(-1.0, device=dev)
-            self._decay_plus = torch.exp(-dt / self.tc_plus.to(dev))
-            self._decay_minus = torch.exp(-dt / self.tc_minus.to(dev))
-            self._decay_e_trace = torch.exp(-dt / self.tc_e_trace.to(dev))
-        a_plus = kwargs.get("a_plus", None)
-        a_plus = (
-            self._a_plus_default
-            if a_plus is None
-            else torch.as_tensor(a_plus, device=dev)
+        c, shape, f = self.connection, self.connection.topology, self.feature
+        s_pre, s_post = c.pre("s"), c.post("s")
+        _update_decays(self)
+        form = shape.param_shape if f.stored is None else f.entries.shape
+        reward = _fit_reward(kwargs["reward"], shape, f.stored)
+        several = isinstance(reward, torch.Tensor) and reward.numel() > 1
+        # One trace per sample, unless the shape may sum the batch first and nothing
+        # treats the samples differently.
+        per_sample = (
+            shape.keeps_samples or self.reduction not in DEFAULT_REDUCTIONS or several
         )
-        a_minus = kwargs.get("a_minus", None)
-        a_minus = (
-            self._a_minus_default
-            if a_minus is None
-            else torch.as_tensor(a_minus, device=dev)
-        )
-
-        # Calculate value of eligibility trace based on the value
-        # of the point eligibility value of the past timestep.
-        # Note: eligibility = [source.n, target.n] > 0 where source and target spiked
-        # Note: high negs. ->
-        self.eligibility_trace *= self._decay_e_trace  # Decay
-        self.eligibility_trace += self.eligibility / self.tc_e_trace  # Additive changes
-        # ^ Also effected by delay in last step
-
-        # Compute weight update.
-
-        # Weights are shared across the batch: reduce the per-sample updates (a
-        # sparse value's per-sample copies all get the same update).
-        update = self.nu[0] * self.connection.dt * reward * self.eligibility_trace
-        update = _reduce_batch(self.reduction, update)
-
-        if self.average_update > 0:
-            self.average_buffer[self.average_buffer_index] = update
-            self.average_buffer_index = (
-                self.average_buffer_index + 1
-            ) % self.average_update
-
-            if self.continues_update or self.average_buffer_index == 0:
-                _add_to_feature(
-                    self.feature_value, torch.mean(self.average_buffer, dim=0)
-                )
-        else:
-            _add_to_feature(self.feature_value, update)
-
-        # Update P^+ and P^- values.
-        self.p_plus *= self._decay_plus  # Decay
-        self.p_plus += a_plus * source_s  # Scaled source spikes
-        self.p_minus *= self._decay_minus  # Decay
-        self.p_minus += a_minus * target_s  # Scaled target spikes
-
-        # Notes:
-        #
-        # a_plus -> How much a spike in src contributes to the eligibility
-        # a_minus -> How much a spike in trg contributes to the eligibility (neg)
-        # p_plus -> +a_plus every spike, with decay
-        # p_minus -> +a_minus every spike, with decay
-
-        # Calculate point eligibility value (per sample).
-        self.eligibility = torch.bmm(
-            self.p_plus.unsqueeze(2), target_s.unsqueeze(1)
-        ) + torch.bmm(source_s.unsqueeze(2), self.p_minus.unsqueeze(1))
-
-        super().update()
-
-    def reset_state_variables(self) -> None:
-        # language=rst
-        """
-        Clear every variable that carries across time steps, so a new episode
-        starts from the same state as a freshly-built rule.
-        """
-
-        for state in (
-            self.eligibility,
-            self.eligibility_trace,
-            self.p_plus,
-            self.p_minus,
+        n, trace = len(s_pre) if per_sample else 1, self.eligibility_trace
+        if (
+            trace is None
+            or self.p_plus is None
+            or len(self.p_plus) != len(s_pre)
+            or trace.shape[1:] != form  # a sparse weight got other stored entries
         ):
-            if state is not None:
-                state.zero_()
-        if self.average_update > 0:
-            self.average_buffer.zero_()
-            self.average_buffer_index = 0
+            self.p_plus, self.p_minus = torch.zeros_like(s_pre), torch.zeros_like(
+                s_post
+            )
+            self.eligibility = s_pre.new_zeros(n, *form)
+            self.eligibility_trace = s_pre.new_zeros(n, *form)
+        elif len(self.eligibility_trace) != n:
+            raise ValueError(
+                "MSTDPET cannot change between one reward and a reward per sample in "
+                "the middle of a run on this connection shape: reset first"
+            )
+        if self.zero_lag:
+            self._remember(s_pre, s_post, kwargs, per_sample)
+
+        self.eligibility_trace *= self._decay_e_trace
+        # In place without zero_lag: it is made anew at the end of this step.
+        e, tc = self.eligibility, self.tc_e_trace
+        self.eligibility_trace += e / tc if self.zero_lag else e.div_(tc)
+        trace, rate, summed = self.eligibility_trace, self.nu[0] * self.dt, False
+        if len(trace) > 1 and self.reduction in DEFAULT_REDUCTIONS:
+            # The batch first, so that only one sum of the size of the weights is made.
+            if not several:
+                trace = trace.sum(0, keepdim=True)
+            else:
+                summed = one_per_sample(reward, len(form))
+        if summed:
+            r = (rate * reward).view(1, -1).to(trace)
+            change = (r @ trace.flatten(1)).view(form)
+        else:
+            change = reduce_batch(self.reduction, shape.rewarded(rate, reward, trace))
+        if self.average_update:
+            self._add_averaged(change)
+        else:
+            f.entries.add_(change)
+
+        if not self.zero_lag:
+            self._remember(s_pre, s_post, kwargs, per_sample)
+        super().update(**kwargs)
+
+    def _remember(self, s_pre, s_post, kwargs, per_sample) -> None:
+        _step_traces(self, s_pre, s_post, kwargs)
+        self.eligibility = self.connection.topology.eligibility(
+            self.p_plus,
+            s_post,
+            s_pre,
+            self.p_minus,
+            per_sample,
+            self.feature.stored,
+            out=self.eligibility,
+        )

@@ -1,18 +1,14 @@
 """Old connection classes against their multicompartment twins.
 
 Each case builds the same seeded network twice: once with an old connection
-(``Connection``, ``SparseConnection``, ``MeanFieldConnection``) and once with the
-``MulticompartmentConnection`` pipeline meant to replace it. Both run on their own
+(``Connection``, ``SparseConnection``, ``MeanFieldConnection``) and once with what
+replaces it: a ``MulticompartmentConnection`` with a ``Weight`` ("twin"), or the
+``MCC_`` function that takes the old arguments ("moved"). Both run on their own
 copy of the same input in three chunks. The reward changes sign between chunks, and
 the network is reset before the last one. The output spikes and voltages of every
 step and the weights after each chunk must be equal with ``torch.equal`` at batch
 size 1 (PLAN.md, rule 3). Where the two sides run different arithmetic for the same
 formula, spikes must be equal and the rest within a stated tolerance.
-
-The mean-field pairs do not match yet and are strict expected failures: what mean field
-should mean is decided in Stage 2 of PLAN.md. When a later stage makes one match, its
-marker fails and must be removed. A strict marker hides any other change to the same
-pair, so each has a companion test, outside the marker, that pins what holds today.
 
 Caught (44 deliberate wrong changes, one at a time, 2026-12-22; 43 fail a test here):
 
@@ -45,6 +41,9 @@ from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input, LIFNodes
 from bindsnet.network.topology import (
     Connection,
+    MCC_Connection,
+    MCC_MeanFieldConnection,
+    MCC_SparseConnection,
     MeanFieldConnection,
     MulticompartmentConnection,
     SparseConnection,
@@ -63,12 +62,16 @@ RULES = {
 }
 REWARD_RULES = ("MSTDP", "MSTDPET")
 RULE_KWARGS = {"DiehlAndCook": {"x_tar": 0.2}}
+CLASSES = {
+    "dense": (Connection, MCC_Connection),
+    "sparse": (SparseConnection, MCC_SparseConnection),
+    "meanfield": (MeanFieldConnection, MCC_MeanFieldConnection),
+}
 MEANFIELD_SCALE = 10.0  # mean(s) is about 0.3: unit weights never make a spike
 
 
 class EmptyComparison(Exception):
-    """The run cannot show a difference. Not an AssertionError or a RuntimeError, so
-    no expected-failure marker can hide it."""
+    """The run cannot show a difference."""
 
 
 def _data(kind, low, steps, batch=1):
@@ -93,21 +96,23 @@ def _nu(batch):
     return tuple(n / batch for n in NU)
 
 
-def _old(kind, rule, w0, low, dt, decay=0.0, norm=None, batch=1, **rule_kw):
+def _old(kind, rule, w0, low, dt, decay=0.0, norm=None, batch=1, side=0, **rule_kw):
     net = _network(dt, batch)
-    old_rule = RULES[rule][0]
+    update_rule = RULES[rule][side]
     high = MEANFIELD_SCALE if kind == "meanfield" else 1.0
-    kw = dict(wmin=low, wmax=high, update_rule=old_rule, weight_decay=decay, norm=norm)
-    if old_rule is not None:
-        kw.update(nu=_nu(batch), **{**RULE_KWARGS.get(rule, {}), **rule_kw})
-    cls = {
-        "dense": Connection,
-        "sparse": SparseConnection,
-        "meanfield": MeanFieldConnection,
-    }[kind]
+    kw = dict(wmin=low, wmax=high, weight_decay=decay, norm=norm)
+    if update_rule is not None:
+        kw.update(update_rule=update_rule, nu=_nu(batch))
+        kw.update({**RULE_KWARGS.get(rule, {}), **rule_kw})
+    cls = CLASSES[kind][side]
     conn = cls(net.layers["in"], net.layers["out"], w=w0.clone(), **kw)
     net.add_connection(conn, "in", "out")
     return net, lambda: conn.w.to_dense()
+
+
+def _moved(*args, twin_kw=None, **kw):
+    """The same call as ``_old``, with ``MCC_`` before the name of the class."""
+    return _old(*args, **kw, **(twin_kw or {}), side=1)
 
 
 def _new(
@@ -171,8 +176,14 @@ def _run(built, rule, x, dt, reference=True, device="cpu", as_reward=float):
     return record
 
 
+# On a torch without Intel's maths library, voltages near -60 behind sparse weights
+# differed from the old class by up to 7.7e-6 (measured on emulated ARM).
+ROUNDING = 0.0 if torch.backends.mkl.is_available() else 2e-5
+
+
 def _assert_same(a, b, w_atol=0.0, v_atol=0.0):
     """Equal spikes; weights and voltages equal, or within the tolerances given."""
+    v_atol = max(v_atol, ROUNDING)
     for chunk, ((s0, v0, w0), (s1, v1, w1)) in enumerate(zip(a, b, strict=True)):
         assert torch.equal(s0, s1), f"spikes differ in chunk {chunk}"
         for name, p, q, atol in (("weights", w0, w1, w_atol), ("v", v0, v1, v_atol)):
@@ -191,22 +202,22 @@ def _compare(
     v_atol=0.0,
     device="cpu",
     as_reward=float,
+    build=None,
     **kw,
 ):
     w0, x = _data(kind, low, steps, batch)
     twin_kw = kw.pop("twin_kw", None)
     how = {"device": device, "as_reward": as_reward}
     old = _run(_old(kind, rule, w0, low, dt, batch=batch, **kw), rule, x, dt, **how)
-    twin = _new(kind, rule, w0, low, dt, twin_kw=twin_kw, batch=batch, **kw)
+    build = build or _new
+    twin = build(kind, rule, w0, low, dt, twin_kw=twin_kw, batch=batch, **kw)
     new = _run(twin, rule, x, dt, reference=False, **how)
     _assert_same(old, new, w_atol, v_atol)
 
 
-def _known_gap(reason, raises):
-    return pytest.mark.xfail(reason=reason, raises=raises, strict=True)
-
-
 CASES = [(kind, rule) for kind in ("dense", "sparse") for rule in RULES]
+# The old MeanFieldConnection cannot learn (every rule but NoOp raises).
+MOVED_CASES = CASES + [("meanfield", "NoOp")]
 # The multicompartment MSTDP applies a fused rank-1 update instead of building the
 # eligibility matrix. Same formula, other rounding: accepted by the maintainer
 # (2026-12-22). The gaps below were measured over 180 steps.
@@ -222,18 +233,43 @@ def test_twin_matches_old_class(kind, rule, dt):
     _compare(kind, rule, dt=dt, **(MSTDP_ATOL if rule == "MSTDP" else {}))
 
 
+@pytest.mark.parametrize("dt", [1.0, 0.5])
+@pytest.mark.parametrize("kind, rule", MOVED_CASES)
+def test_moved_connection_matches_old_class(kind, rule, dt):
+    """Only the name of the class, and of the rule, changes.
+
+    Caught: the mean divided by the number of targets, learning rates swapped, a dropped
+    ``wmin``.
+    """
+    atol = MSTDP_ATOL if rule == "MSTDP" else {}
+    _compare(kind, rule, dt=dt, build=_moved, **atol)
+
+
+@pytest.mark.parametrize("build", [_new, _moved], ids=["twin", "moved"])
+@pytest.mark.parametrize("batch", [16, 64])
 @pytest.mark.parametrize("kind, rule", CASES)
-def test_twin_matches_at_batch_16(kind, rule):
+def test_twin_matches_at_larger_batches(kind, rule, batch, build):
     """The rules sum over the batch, so the two sides may add in another order."""
-    _compare(kind, rule, batch=16, w_atol=2e-6, v_atol=1e-4)
+    # The fused MSTDP update rounds worse in the MKL mode that the tests pin (see
+    # regression/cpu_pins.py): at batch 64 it is 6e-6 from a double-precision run, the
+    # old class 6e-7. In MKL's normal mode both are 6e-7 away.
+    w_atol = 1e-5 if (kind, rule, batch) == ("dense", "MSTDP", 64) else 2e-6
+    _compare(kind, rule, batch=batch, build=build, w_atol=w_atol, v_atol=1e-4)
+
+
+@pytest.mark.parametrize("batch", [16, 64])
+def test_moved_meanfield_matches_at_larger_batches(batch):
+    _compare("meanfield", "NoOp", batch=batch, build=_moved)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("batch", [1, 16])
-@pytest.mark.parametrize("kind, rule", CASES)
+@pytest.mark.parametrize("kind, rule", MOVED_CASES)
 def test_twin_matches_on_gpu(kind, rule, batch):
     """CUDA fuses multiply and add differently in the two sides' formulas."""
-    _compare(kind, rule, batch=batch, device="cuda", w_atol=2e-6, v_atol=1e-4)
+    build = _moved if kind == "meanfield" else _new
+    atol = {"w_atol": 2e-6, "v_atol": 1e-4}
+    _compare(kind, rule, batch=batch, device="cuda", build=build, **atol)
 
 
 @pytest.mark.parametrize("rule", ["NoOp", "PostPre"])
@@ -270,9 +306,28 @@ def test_twin_matches_with_weight_dependence(kind):
     _compare(kind, "DiehlAndCook", mu=2.0)
 
 
-def test_twin_matches_with_normalization():
+@pytest.mark.parametrize(
+    "kind, rule, build",
+    [("dense", "PostPre", _new), ("dense", "PostPre", _moved)]
+    + [("meanfield", "NoOp", _moved)],
+    ids=["twin", "moved", "moved meanfield"],
+)
+def test_twin_matches_with_normalization(kind, rule, build):
     """Old ``norm`` and the feature's ``norm`` rescale alike after each run."""
-    _compare("dense", "PostPre", norm=4.0)
+    norm = 90.0 if kind == "meanfield" else 4.0  # of 12 weights up to 10, or 40 up to 1
+    _compare(kind, rule, norm=norm, build=build)
+
+
+@pytest.mark.parametrize("nu", [(1e-2, 0.0), (0.0, 1e-2)], ids=["pre", "post"])
+@pytest.mark.parametrize("rule", ["PostPre", "Hebbian"])
+def test_moved_connection_matches_with_one_learning_rate(rule, nu):
+    w0, x = _data("dense", 0.0, STEPS)
+    runs = []
+    for build in (_old, _moved):
+        net, weights = build("dense", rule, w0, 0.0, 1.0)
+        net.connections[("in", "out")].update_rule.nu[:] = torch.tensor(nu)
+        runs.append(_run((net, weights), rule, x, 1.0))
+    _assert_same(*runs)
 
 
 def test_twin_matches_over_a_long_run():
@@ -432,54 +487,11 @@ def test_twin_matches_normalization_of_signed_weights():
         torch.testing.assert_close(weights(), want)
 
 
-# --- Known gaps, each with a pin of what holds today ---------------------------------
+# --- Mean field written as a plain weight ---------------------------------------------
 
 
-# The old MeanFieldConnection cannot learn (every rule but NoOp raises).
-@_known_gap(
-    "a plain weight of w / n is the same function, but sums w/n k times instead of "
-    "multiplying k/n by w: rounding differs",
-    AssertionError,
-)
-def test_meanfield_twin_matches():
-    _compare("meanfield", "NoOp")
-
-
-def test_meanfield_twin_is_within_rounding():
-    """Pin for the mean-field rounding."""
+def test_meanfield_as_a_plain_weight_is_within_rounding():
+    """A dense weight of ``w / n`` is the same function as the old class, but adds
+    ``w / n`` once per spike instead of multiplying the mean by ``w``. The ``MeanField``
+    feature is tested in ``test_shape_dense.py``."""
     _compare("meanfield", "NoOp", w_atol=1e-5, v_atol=1e-4)
-
-
-def _meanfield_outputs():
-    """One step through the old class and through ``[MeanField(), Weight(w)]``."""
-    w0, x = _data("meanfield", 0.0, STEPS)
-    s = x[0]
-    source, target = Input(n=N_IN), LIFNodes(n=N_OUT)
-    old = MeanFieldConnection(source, target, w=w0.clone())
-    new = MulticompartmentConnection(
-        source,
-        target,
-        device="cpu",
-        pipeline=[tf.MeanField(), tf.Weight("w", w0.expand(N_IN, N_OUT).clone())],
-    )
-    return w0, s, old.compute(s), new.compute(s)
-
-
-@_known_gap(
-    "MeanField feature computes mean(s) * (s @ W), the old class mean(s) * w: the "
-    "output is k times the old one, k = number of spiking sources",
-    AssertionError,
-)
-def test_meanfield_feature_matches():
-    _, _, old, new = _meanfield_outputs()
-    torch.testing.assert_close(new, old)
-
-
-def test_meanfield_feature_is_k_times_the_old_class():
-    """Pin for the mean-field feature: both sides against their own formula."""
-    w0, s, old, new = _meanfield_outputs()
-    k = int(s.sum())
-    if k < 2:
-        raise EmptyComparison(f"{k} spiking sources: k times and once look the same")
-    torch.testing.assert_close(old[0], k / N_IN * w0)
-    torch.testing.assert_close(new[0], k * (k / N_IN) * w0)

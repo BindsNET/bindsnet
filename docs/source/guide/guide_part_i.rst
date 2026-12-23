@@ -153,6 +153,8 @@ To create a simple all-to-all connection with a weight and bias:
 
 .. code-block:: python
 
+    import torch
+
     from bindsnet.network.nodes import Input, LIFNodes
     from bindsnet.network.topology import MulticompartmentConnection
     from bindsnet.network.topology_features import Weight, Bias
@@ -168,8 +170,30 @@ To create a simple all-to-all connection with a weight and bias:
 
     # Connect the two layers.
     connection = MulticompartmentConnection(
-        source=source_layer, target=target_layer,
-        pipeline=[weight, bias]
+        source=source_layer, target=target_layer, device="cpu",
+        pipeline=[weights, bias]
+    )
+
+A bias of shape :code:`[100, 1000]` has one value per synapse: target neuron :code:`j` gets the sum of column :code:`j` at every
+time step, whether or not a spike arrived. For one value per target neuron, give the bias the shape :code:`[1000]`.
+
+How the weights lie between the two layers is set by the connection's :code:`topology`, an object of
+:py:mod:`bindsnet.network.shapes`. The default, :code:`Dense`, has one weight for every pair of neurons.
+
+If you know the older connection classes, three functions take their arguments and return a MulticompartmentConnection:
+:code:`MCC_Connection`, :code:`MCC_SparseConnection` and :code:`MCC_MeanFieldConnection`. The connection has the
+attributes :code:`w`, :code:`b`, :code:`wmin`, :code:`wmax` and :code:`norm`, as before:
+
+.. code-block:: python
+
+    from bindsnet.learning.MCC_learning import PostPre
+    from bindsnet.network.topology import MCC_Connection
+
+    source_layer = Input(n=100, traces=True)
+    target_layer = LIFNodes(n=1000, traces=True)
+    connection = MCC_Connection(
+        source_layer, target_layer, w=0.3 * torch.rand(100, 1000),
+        wmin=0, wmax=1, norm=78.4, update_rule=PostPre, nu=(1e-4, 1e-2)
     )
 
 Feature values (e.g., weights, biases) can be represented as sparse tensors for memory efficiency.
@@ -192,6 +216,7 @@ Example 2: A different value for each sample, with the batch dimension first:
 
 A sparse Probability feature draws separately for each sample, so give it the batch_size parameter.
 
+A learning rule changes only the values that are stored: a synapse that is missing at the start stays missing.
 
 Note that subtraction and addition operations for sparse tensors are 90 times slower than those for dense tensors (tested on RTX 3060)
 
@@ -228,7 +253,13 @@ The user must specify a :code:`Nodes` or :code:`AbstractConnection` object from 
 object to record (:code:`state_vars`), and, optionally, how many time steps the simulation(s) will last, in order to
 save time by pre-allocating memory. 
 
-Monitors are not officially supported for MulticompartmentConnection
+To record the weights of a MulticompartmentConnection, monitor its :code:`w`:
+
+.. code-block:: python
+
+    from bindsnet.network.monitors import Monitor
+
+    monitor = Monitor(obj=connection, state_vars=("w",), time=500)
 
 To add a monitor to the network (thereby enabling monitoring), use the :code:`add_monitor` function of the
 :py:class:`bindsnet.network.Network` class:
@@ -462,7 +493,7 @@ It can be specified as the :code:`value_dtype` parameter of the Weight class.
             Weight(
                 'weight',
                 w,
-                value_dtype='float16',
+                value_dtype=torch.float16,
                 ...
             )
         ]

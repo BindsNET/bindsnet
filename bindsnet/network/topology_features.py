@@ -1,4 +1,6 @@
+import copy
 import warnings
+import weakref
 from abc import ABC, abstractmethod
 from typing import Optional, Sequence, Tuple, Union
 
@@ -10,6 +12,26 @@ from torch import device
 from torch.nn import Parameter
 
 import bindsnet.learning
+from bindsnet.network.shapes import Dense, Mean
+from bindsnet.network.shapes.base import change_count, spread, unchanged
+
+
+def read_polarity(how) -> Union[bool, torch.Tensor]:
+    # language=rst
+    """
+    The option ``enforce_polarity`` as :code:`False`, :code:`True` or a bool tensor of
+    signs.
+    """
+    if isinstance(how, (np.ndarray, list, tuple)):
+        how = torch.as_tensor(how)
+    if not isinstance(how, torch.Tensor) or how.dim() == 0:
+        return bool(how)
+    if how.dtype != torch.bool:
+        raise TypeError(
+            "enforce_polarity takes True, False or a bool tensor (True for excitatory), "
+            f"not a tensor of {how.dtype}"
+        )
+    return how
 
 
 class AbstractFeature(ABC):
@@ -24,12 +46,41 @@ class AbstractFeature(ABC):
     # returned by :meth:`compute`).
     op = "mul"
 
-    # Whether :meth:`compute` returns the same value every step until the
-    # feature is mutated through the connection (learning update, normalize,
-    # reset, device move). Static-only pipelines let the connection cache the
-    # folded factors between mutations. Features whose value depends on the
-    # incoming spikes or is resampled per step must set this to ``False``.
+    # Whether :meth:`compute` returns the same value every step until the feature is
+    # changed through the connection (learning step, normalize, reset, move) or its
+    # :attr:`value` changes. The connection keeps the combined features until then.
+    # Features whose value depends on the incoming spikes or is resampled per step must
+    # set this to ``False``.
     is_static = True
+
+    # Whether the result of :meth:`compute` follows from :attr:`value` alone. If so, the
+    # connection keeps it also through a learning step that leaves ``value`` as it is. A
+    # subclass that defines ``compute`` or ``update`` has to say so itself.
+    value_only = False
+
+    # True for a feature that needs one value per pair of neurons (the Dense shape).
+    dense_only = False
+
+    # A function the connection calls after each step's output is computed.
+    defer = None
+
+    # True where the source neuron is excitatory, False where it is inhibitory; None
+    # without ``enforce_polarity``. Broadcasts to ``value``.
+    positive = None
+    _bounds = None
+    _used = None  # see normalize
+    # The shape of its connection. A feature keeps it, so one that is copied, saved or
+    # kept without the connection can still be normalized.
+    _shape = Dense()
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+
+        def place(name):  # of the class that defines ``name`` for this one
+            return next(i for i, c in enumerate(cls.__mro__) if name in c.__dict__)
+
+        if place("value_only") > min(place("compute"), place("update")):
+            cls.value_only = False
 
     @abstractmethod
     def __init__(
@@ -87,26 +138,10 @@ class AbstractFeature(ABC):
         self.batch_size = batch_size
         self.kwargs = kwargs
 
+        self.value_dtype = value_dtype
+
         ## Backend ##
         self.is_primed = False
-
-        from ..learning.MCC_learning import (
-            MSTDP,
-            MSTDPET,
-            DiehlAndCook,
-            Hebbian,
-            NoOp,
-            PostPre,
-        )
-
-        supported_rules = [
-            NoOp,
-            PostPre,
-            Hebbian,
-            DiehlAndCook,
-            MSTDP,
-            MSTDPET,
-        ]
 
         #### Assertions ####
         # Assert correct instance of feature values
@@ -123,11 +158,11 @@ class AbstractFeature(ABC):
         ), "Feature {0}'s norm should be of type float, int, or torch.Tensor, not {1}".format(
             name, type(norm)
         )
-        assert learning_rule is None or (
-            learning_rule in supported_rules
-        ), "Feature {0}'s learning_rule should be of type bindsnet.LearningRule not {1}".format(
-            name, type(learning_rule)
-        )
+        # Note: DO NOT move to global; cyclical dependency
+        from ..learning.MCC_learning import multicompartment_rule
+
+        if learning_rule is not None:
+            self.learning_rule = multicompartment_rule(learning_rule)
         assert nu is None or isinstance(
             nu, (list, tuple)
         ), "Feature {0}'s nu should be of type list or tuple, not {1}".format(
@@ -149,17 +184,19 @@ class AbstractFeature(ABC):
             return
 
         self.assert_feature_in_range()
-        self.value = self.cast_dtype_if_needed(self.value, value_dtype)
+        if isinstance(value, torch.Tensor):
+            self.value = self._stored_form(
+                self.cast_dtype_if_needed(self.value, value_dtype)
+            )
+
+    def _stored_form(self, value: torch.Tensor) -> torch.Tensor:
+        # A sparse feature keeps ``[copies, source, target]``: one copy shared by the
+        # batch, or one per sample.
         if not self.sparse:
-            return
-
-        if len(self.value.shape) == 2:
-            self.value = self.value.unsqueeze(0)  # one copy, shared by the batch
-
-        self.value = self.value.to_sparse()
-        assert not getattr(
-            self, "enforce_polarity", False
-        ), "enforce_polarity isn't supported for sparse tensors"
+            return value
+        if value.dim() == 2:
+            value = value.unsqueeze(0)
+        return value.to_sparse().coalesce()
 
     @staticmethod
     def cast_dtype_if_needed(value, value_dtype):
@@ -170,6 +207,163 @@ class AbstractFeature(ABC):
             return value.to(dtype=value_dtype)
         else:
             return value
+
+    def _may_learn(self) -> bool:
+        # language=rst
+        """
+        Whether a learning step may change the result of :meth:`compute`.
+        """
+        owner = self
+        while owner.parent_feature is not None:
+            owner = owner.parent_feature
+        fixed = self.value_only and owner.value_only
+        no_rule = bindsnet.learning.MCC_learning.NoOp
+        return not (fixed and type(owner.learning_rule) is no_rule)
+
+    @property
+    def connection(self):
+        # language=rst
+        """
+        The connection this feature was placed in; None before. The feature does not keep
+        it alive: with a reference both ways, a deleted network would hold its memory
+        until Python next looks for cycles.
+        """
+        held = self.__dict__.get("_connection")
+        return None if held is None else held()
+
+    @connection.setter
+    def connection(self, connection) -> None:
+        self._connection = None if connection is None else weakref.ref(connection)
+
+    def __getstate__(self) -> dict:
+        # A change count means nothing in a copy, and the copied connection ties its
+        # features to itself.
+        skip = ("_used", "_bounds", "_connection")
+        return {k: v for k, v in self.__dict__.items() if k not in skip}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        rule = state.get("learning_rule")
+        if isinstance(rule, bindsnet.learning.MCC_learning.NoOp):
+            # It does not keep its feature, see there.
+            if rule.feature is not None:  # of the feature that ``copy.copy`` was given
+                self.learning_rule = rule = copy.copy(rule)
+            rule.feature = self
+
+    def __deepcopy__(self, memo: dict):
+        value = self.__dict__.get("value")
+        if isinstance(value, Parameter) and value.is_sparse:
+            # torch cannot copy a sparse ``Parameter``, only the tensor in it.
+            twin = Parameter(value.detach().clone(), requires_grad=value.requires_grad)
+            memo[id(value)] = twin
+        memo[id(self)] = new = type(self).__new__(type(self))
+        new.__setstate__(copy.deepcopy(self.__getstate__(), memo))
+        return new
+
+    ### The value, as learning rules and the connection use it ###
+
+    def __getattr__(self, name):
+        # Called only for what is not found: a linked feature has no value of its own.
+        parent = self.__dict__.get("parent_feature")
+        if name == "value" and parent is not None:
+            return parent.value
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
+    @property
+    def entries(self) -> torch.Tensor:
+        # language=rst
+        """
+        The writable numbers of :attr:`value`: the tensor itself, or for a sparse value
+        its stored entries. What a sparse value does not store never changes.
+        """
+        return self.value._values() if self.value.is_sparse else self.value
+
+    @property
+    def stored(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        # language=rst
+        """
+        Source and target index of each stored entry of a sparse value, else None.
+        """
+        return tuple(self.value._indices()[1:]) if self.value.is_sparse else None
+
+    @property
+    def bounds(self) -> tuple:
+        # language=rst
+        """
+        Lowest and highest allowed :attr:`entries`: the range, and 0 on the side that
+        the sign of the source neuron forbids. ``(None, None)`` if nothing is forbidden.
+        """
+        (low, high), sign, kept = self.range, self.positive, self._bounds
+        if (
+            kept is None
+            or not unchanged(low, *kept[0])
+            or not unchanged(high, *kept[1])
+            or kept[2] is not sign
+        ):
+            made_from = [(r, change_count(r)) for r in (low, high)]
+            kept = self._bounds = (*made_from, sign, *self._make_bounds())
+        low, high = kept[3:]
+        if self.value.is_sparse and isinstance(low, torch.Tensor):
+            # Not kept: loading or assigning a value may change which entries are stored.
+            shape, stored = self.value.shape[1:], self.stored
+            low, high = low.expand(shape)[stored], high.expand(shape)[stored]
+        return low, high
+
+    def _make_bounds(self) -> tuple:
+        low, high = self.range
+        numbers = not any(isinstance(r, torch.Tensor) for r in (low, high))
+        if numbers and self.positive is None:
+            unlimited = low in (None, -np.inf) and high in (None, np.inf)
+            return (None, None) if unlimited else (low, high)
+        value = self.value
+        low, high = (
+            torch.as_tensor(r, dtype=value.dtype, device=value.device)
+            for r in (-np.inf if low is None else low, np.inf if high is None else high)
+        )
+        if self.positive is not None:
+            low = torch.where(self.positive, low.clamp(min=0), low)
+            high = torch.where(self.positive, high, high.clamp(max=0))
+        return low, high
+
+    def fix_signs(self, topology, how: Union[bool, torch.Tensor] = True) -> None:
+        # language=rst
+        """
+        Give every source neuron one sign, and set its weights of the other sign to 0.
+
+        :param topology: The shape of the connection, which knows the source neuron of
+            each weight.
+        :param how: :code:`True` takes the sign of the sum of a neuron's weights; a bool
+            tensor gives the signs.
+        """
+        if self.value.is_sparse:
+            raise ValueError("enforce_polarity isn't supported for sparse tensors")
+        how = read_polarity(how)
+        if isinstance(how, torch.Tensor):
+            how = how.to(self.value.device)
+            form, shape = tuple(topology.param_shape), tuple(self.value.shape)
+            try:
+                if how.dim() < len(form):
+                    raise RuntimeError("one list could be per source or per target")
+                torch.broadcast_to(how, shape)
+            except RuntimeError as e:
+                raise ValueError(
+                    f"signs of shape {tuple(how.shape)} do not fit weights of shape "
+                    f"{shape}: give one per weight, or one per source neuron as "
+                    f"[source, 1]"
+                ) from e
+        else:
+            how = topology.source_positive(self.value)
+        self.positive = how
+        self.value.masked_fill_(torch.where(how, self.value < 0, self.value > 0), 0)
+
+    def mask_(self, mask: torch.Tensor) -> None:
+        # language=rst
+        """
+        Set the values where ``mask`` is :code:`True` to 0, in place.
+        """
+        self.entries.masked_fill_(mask if self.stored is None else mask[self.stored], 0)
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -201,68 +395,154 @@ class AbstractFeature(ABC):
         value initialization, and asserting that features have proper shape. Should occur after primary constructor.
         """
 
-        # Note: DO NOT move NoOp to global; cyclical dependency
-        from ..learning.MCC_learning import NoOp
-
         # Check if feature is already primed
         if self.is_primed:
             return
         self.is_primed = True
+        self.connection = connection
+        self._shape = topology = connection.topology
+        self._check_supported(topology)
 
         # Check if feature is a child feature
         if self.parent_feature is not None:
             self.link(self.parent_feature)
             return
 
-        # Check if values/norms are the correct shape
-        if isinstance(self.value, torch.Tensor):
-            if self.sparse:
-                assert tuple(self.value.shape[1:]) == (
-                    connection.source.n,
-                    connection.target.n,
-                )
-            else:
-                assert tuple(self.value.shape) == (
-                    connection.source.n,
-                    connection.target.n,
-                )
-
-        if self.norm is not None and isinstance(self.norm, torch.Tensor):
-            assert self.norm.shape[0] == connection.target.n
-
         #### Initialize feature value ####
         if self.value is None:
-            self.value = (
-                self.initialize_value()
-            )  # This should be defined per the sub-class
-
-        if isinstance(self.value, (int, float)):
-            self.value = torch.Tensor([self.value])
+            # This should be defined per the sub-class
+            self.value = self._stored_form(self.initialize_value())
+        elif isinstance(self.value, (int, float)):
+            # A plain number is the value of every weight.
+            number, dtype = float(self.value), self.value_dtype
+            held = torch.tensor(number, dtype=torch.float64).to(dtype)
+            if not (held.is_floating_point() or held.is_complex() or held == number):
+                raise ValueError(
+                    f"feature {self.name!r}: {dtype} cannot hold the value {number}"
+                )
+            self.value = self._stored_form(held.expand(topology.param_shape).clone())
+        self._check_shape(topology)
 
         # Parameterize and send to proper device
         # Note: Floating is used here to avoid dtype conflicts
+        options = {**self.kwargs, **kwargs}
+        polarity = read_polarity(
+            options.pop("enforce_polarity", getattr(self, "enforce_polarity", None))
+        )
+        signed = polarity is not False
+        if signed:  # a copy: the caller's weights keep their signs
+            self.value = spread(self.value, topology.param_shape).clone()
         self.value = Parameter(self.value, requires_grad=False).to(device)
+        self.range = [
+            r.to(device) if isinstance(r, torch.Tensor) else r for r in self.range
+        ]
+        if signed:
+            self.fix_signs(topology, polarity)
+
+        if isinstance(self.norm, torch.Tensor):
+            self.norm = self.norm.to(device)
+            # On the meta device: only the shape is worked out, nothing is allocated.
+            groups = topology.abs_sum(torch.empty(topology.param_shape, device="meta"))
+            try:
+                self.norm.expand(groups.shape)
+            except RuntimeError as e:
+                raise ValueError(
+                    f"feature {self.name!r}: norm of shape {tuple(self.norm.shape)} does "
+                    f"not give one number per normalized group, {tuple(groups.shape)}"
+                ) from e
 
         ##### Initialize learning rule #####
+        from ..learning.MCC_learning import multicompartment_rule
 
-        # Default is NoOp
-        if self.learning_rule is None:
-            self.learning_rule = NoOp
-
+        rule = multicompartment_rule(self.learning_rule)
         # Rule-specific options given to the feature (e.g. ``x_tar``, ``mu``,
         # ``tc_plus``) are forwarded to the rule; connection-level kwargs win.
-        self.learning_rule = self.learning_rule(
+        self.learning_rule = rule(
             connection=connection,
             feature_value=self.value,
             range=self.range,
             nu=self.nu,
             reduction=self.reduction,
             decay=self.decay,
-            **{**self.kwargs, **kwargs},
+            feature=self,
+            **options,
         )
+        # Also when the rule did not pass ``feature`` on: it then sees every change here.
+        self.learning_rule.feature = self
 
         #### Recycle unnecessary variables ####
-        del self.nu, self.reduction, self.decay, self.range
+        del self.nu, self.reduction, self.decay
+
+    def initialize_value(self) -> torch.Tensor:
+        # language=rst
+        """
+        The value of a feature that was given none, in the form of the weights,
+        ``self.connection.topology.param_shape``, and of type ``self.value_dtype``.
+        """
+        raise ValueError(f"feature {self.name!r} ({type(self).__name__}) needs a value")
+
+    def _draw(self, device=None) -> torch.Tensor:
+        # Starting values from [0, 1). They are drawn in torch's default type and then
+        # converted, so one seed starts from the same numbers in every ``value_dtype``.
+        if not self.value_dtype.is_floating_point:
+            raise ValueError(
+                f"feature {self.name!r} ({type(self).__name__}) was given no value, and "
+                "random starting values from 0 to 1 need a floating-point type, not "
+                f"{self.value_dtype}"
+            )
+        shape = self.connection.topology.param_shape
+        return torch.rand(shape, device=device).to(self.value_dtype)
+
+    def _refuse(self, topology, why: str) -> None:
+        raise ValueError(
+            f"feature {self.name!r} ({type(self).__name__}) cannot be used on a "
+            f"{type(topology).__name__} connection: {why}"
+        )
+
+    def _check_supported(self, topology) -> None:
+        # Raises for a feature that has no meaning on this connection shape.
+        from ..learning.MCC_learning import NoOp
+
+        if topology.param_shape is None:
+            self._refuse(topology, "the shape has no weights")
+        if not isinstance(topology, Dense):
+            if self.sparse:
+                self._refuse(topology, "only Dense weights can be stored sparse")
+            if self.dense_only:
+                self._refuse(topology, "it needs one value per pair of neurons")
+        if not topology.learns:
+            if self.learning_rule not in (None, NoOp):
+                self._refuse(topology, "no learning rule works on this shape")
+            if read_polarity(getattr(self, "enforce_polarity", None)) is not False:
+                self._refuse(
+                    topology, "its weights have no source neuron to give a sign"
+                )
+
+    def _check_shape(self, topology) -> None:
+        # One value per weight, or one set of them per sample; or, for a value that does
+        # not learn, fewer: a tensor of at most one dimension that broadcasts. What a
+        # class with its own ``compute`` keeps in ``value`` is its own affair.
+        if not self.value_only:
+            return
+        from ..learning.MCC_learning import NoOp
+
+        shape, want = tuple(self.value.shape), topology.param_shape
+        few = len(shape) < 2 and all(
+            a in (1, b) for a, b in zip(shape[::-1], want[::-1])
+        )
+        if self.learning_rule not in (None, NoOp):
+            few = few and type(self.learning_rule) is NoOp
+        exact = shape == want and not self.value.is_sparse
+        if not (exact or few or shape[1:] == want):
+            raise ValueError(
+                f"feature {self.name!r} has a value of shape {shape}; a "
+                f"{type(topology).__name__} connection of this size needs {want}, or "
+                "that with a batch dimension in front"
+            )
+        if self.norm is not None and few and not exact:
+            raise ValueError(
+                f"feature {self.name!r}: norm needs one value per weight, not {shape}"
+            )
 
     def update(self, **kwargs) -> None:
         # language=rst
@@ -276,20 +556,40 @@ class AbstractFeature(ABC):
         # language=rst
         """
         Normalize feature so each target neuron has a sum of absolute feature values
-        equal to ``self.norm``.
+        equal to ``self.norm``. (Which values are summed belongs to the connection's
+        shape, see ``Topology.abs_sum``.)
         """
 
-        if self.norm is not None:
-            if self.sparse:
-                abs_sum = self.value.abs().sum(1).to_dense()
-                abs_sum[abs_sum == 0] = 1.0
-                abs_sum = abs_sum.unsqueeze(1).expand(-1, *self.value.shape[1:])
-                # In place: the learning rule holds this same tensor.
-                self.value.copy_(self.value * (self.norm / abs_sum))
-            else:
-                abs_sum = self.value.abs().sum(0).unsqueeze(0)
-                abs_sum[abs_sum == 0] = 1.0
-                self.value *= self.norm / abs_sum
+        if self.norm is None:
+            return
+        value = self.value
+        if value.is_sparse:
+            place, entries = value._indices(), value._values()
+            # Entries that learning took to 0 are left out of the sum: with them, torch
+            # adds the others in another order, and the last digit changes. Looking for
+            # them makes a GPU wait, so it is done only if something else has written to
+            # the value since the last time.
+            count, kept = change_count(value), self._used
+            if None in (count, kept) or kept[0] is not value or kept[1] != count:
+                used = entries.nonzero().squeeze(1)
+                used = None if len(used) == len(entries) else used
+                kept = (value, None, used, place if used is None else place[:, used])
+            used = kept[2]
+            total = torch.sparse_coo_tensor(
+                kept[3],
+                (entries if used is None else entries[used]).abs(),
+                value.shape,
+                is_coalesced=True,
+                check_invariants=False,
+            )
+            total = total.sum(1).to_dense()  # [copies, target.n]
+            total[total == 0] = 1.0
+            entries.mul_((self.norm / total)[place[0], place[2]])
+            self._used = (value, change_count(value), *kept[2:])
+        else:
+            total = self._shape.abs_sum(value)
+            total[total == 0] = 1.0
+            value.mul_(self.norm / total)
 
     def link(self, parent_feature) -> None:
         # language=rst
@@ -311,9 +611,12 @@ class AbstractFeature(ABC):
         # Note: DO NOT move NoOp to global; cyclical dependency
         from ..learning.MCC_learning import NoOp
 
-        # Link values, disable learning for this feature
-        self.value = parent_feature.value
+        # Read the parent's value from now on (__getattr__), and disable learning here.
+        self.parent_feature = parent_feature
+        self.__dict__.pop("value", None)
         self.learning_rule = NoOp()
+        if self.connection is not None:
+            self._check_shape(self.connection.topology)
 
     def assert_valid_range(self):
         # language=rst
@@ -334,11 +637,11 @@ class AbstractFeature(ABC):
         ## Check min/max relation ##
         if isinstance(r[0], torch.Tensor) or isinstance(r[1], torch.Tensor):
             assert (
-                r[0] < r[1]
+                r[0] <= r[1]
             ).all(), f"Invalid range for feature {self.name}: a min is larger than an adjacent max"
         else:
             assert (
-                r[0] < r[1]
+                r[0] <= r[1]
             ), f"Invalid range for feature {self.name}: the min value is larger than the max value"
 
     def assert_feature_in_range(self):
@@ -362,23 +665,6 @@ class AbstractFeature(ABC):
             assert (
                 f <= r[1]
             ), f"Feature out of range for {self.name}: Features values not in [{r[0]}, {r[1]}]"
-
-    def assert_valid_shape(self, source_shape, target_shape, f):
-        # Multidimensional feat
-        if (not self.sparse and len(f.shape) > 1) or (
-            self.sparse and len(f.shape[1:]) > 1
-        ):
-            if self.sparse:
-                f_shape = f.shape[1:]
-                expected = ("batch_size", source_shape, target_shape)
-            else:
-                f_shape = f.shape
-                expected = (source_shape, target_shape)
-            assert f_shape == (
-                source_shape,
-                target_shape,
-            ), f"Feature {self.name} has an incorrect shape of {f.shape}. Should be of shape {expected}"
-        # Else assume scalar, which is a valid shape
 
 
 class Probability(AbstractFeature):
@@ -448,6 +734,7 @@ class Probability(AbstractFeature):
 
     # Resampled every step; never cacheable.
     is_static = False
+    value_only = True
 
     def compute(self, s) -> Union[torch.Tensor, float, int]:
         # Factor: a fresh Bernoulli draw each step (resampled, never cached).
@@ -455,16 +742,9 @@ class Probability(AbstractFeature):
             return self.sparse_bernoulli()
         return torch.bernoulli(self.value)
 
-    def prime_feature(self, connection, device, **kwargs) -> None:
-        ## Initialize value ###
-        if self.value is None:
-            self.initialize_value = lambda: torch.clamp(
-                torch.rand(connection.source.n, connection.target.n, device=device),
-                self.range[0],
-                self.range[1],
-            )
-
-        super().prime_feature(connection, device, **kwargs)
+    def initialize_value(self) -> torch.Tensor:
+        draw = self._draw(self.connection.device)
+        return torch.clamp(draw, self.range[0], self.range[1])
 
     def assert_valid_range(self):
         super().assert_valid_range()
@@ -502,7 +782,7 @@ class Mask(AbstractFeature):
 
         :param name: Name of the feature
         :param value: Boolean mask. :code:`True` means a signal can pass, :code:`False` means the synapse is impassable
-        :param sparse: Should :code:`value` parameter be sparse tensor or not
+        :param sparse: Has no effect: a mask is always stored dense.
         :param batch_size: Mini-batch size.
         """
 
@@ -513,7 +793,7 @@ class Mask(AbstractFeature):
             ), "Mask must be of type bool, not {}".format(value.dtype)
         elif value is not None:
             assert isinstance(value, bool), "Mask must be of type bool, not {}".format(
-                value.dtype
+                type(value)
             )
 
             # Send boolean to tensor (priming wont work if it's not a tensor)
@@ -526,79 +806,56 @@ class Mask(AbstractFeature):
             sparse=sparse,
             batch_size=batch_size,
         )
-        self.name = name
-        self.value = value
+
+    is_static = True
+    value_only = True
 
     def compute(self, s) -> torch.Tensor:
         return self.value
 
-    def prime_feature(self, connection, device, **kwargs) -> None:
-        # Check if feature is already primed
-        if self.is_primed:
-            return
-        self.is_primed = True
+    def initialize_value(self) -> torch.Tensor:
+        return torch.rand(self.connection.topology.param_shape) > 0.99
 
-        #### Initialize feature value ####
-        if self.value is None:
-            self.value = (
-                torch.rand(connection.source.n, connection.target.n) > 0.99
-            ).to(device=device)
-        self.value = Parameter(self.value, requires_grad=False).to(device)
-
-        #### Assertions ####
-        # Check if tensor values are the correct shape
-        if isinstance(self.value, torch.Tensor):
-            self.assert_valid_shape(
-                connection.source.n, connection.target.n, self.value
-            )
-
-        ##### Initialize learning rule #####
-        # Note: DO NOT move NoOp to global; cyclical dependency
-        from ..learning.MCC_learning import NoOp
-
-        # Default is NoOp
-        if self.learning_rule is None:
-            self.learning_rule = NoOp
-
-        self.learning_rule = self.learning_rule(
-            connection=connection,
-            feature=self.value,
-            range=self.range,
-            nu=self.nu,
-            reduction=self.reduction,
-            decay=self.decay,
-            **kwargs,
-        )
+    def _stored_form(self, value: torch.Tensor) -> torch.Tensor:
+        return value  # a mask stays dense, also with ``sparse=True``
 
 
 class MeanField(AbstractFeature):
-    # Depends on the incoming spikes; never cacheable.
-    is_static = False
+    # language=rst
+    """
+    Mean-field input: every spike of a sample is replaced by the mean of that sample's
+    spikes, and the other features act as always. On a dense connection the output is
+    ``mean(s[b]) * W.sum(0)``. Its place in the pipeline does not matter. Learning rules
+    still read the layers' own spikes and traces.
+
+    (``MCC_MeanFieldConnection`` has one weight per target instead of a sum of them.)
+    """
+
+    op = "mean"
+    is_static = True
+    value_only = True
 
     def __init__(self, name: str = "mean_field") -> None:
         # language=rst
         """
-        Takes the mean of each sample's incoming spikes, and outputs that mean across
-        every synapse in the connection.
-
         :param name: Name of the feature.
         """
         super().__init__(name=name)
 
-    def compute(self, s) -> Union[torch.Tensor, float, int]:
-        # One [source.n, target.n] factor per sample: samples do not mix.
-        mean = s.float().flatten(1).mean(1)
-        return mean.view(-1, 1, 1).expand(-1, self.source_n, self.target_n)
+    def compute(self, s) -> None:
+        # The connection takes the mean of the spikes; there is no factor to give.
+        return None
 
-    def initialize_value(self):
-        # The output depends only on the spikes; the value is a placeholder.
-        return torch.ones(1)
+    def initialize_value(self) -> torch.Tensor:
+        return torch.ones(1)  # a placeholder
 
-    def prime_feature(self, connection, device, **kwargs) -> None:
-        self.source_n = connection.source.n
-        self.target_n = connection.target.n
+    def _check_shape(self, topology) -> None:
+        pass
 
-        super().prime_feature(connection, device, **kwargs)
+    def _check_supported(self, topology) -> None:
+        super()._check_supported(topology)
+        if isinstance(topology, Mean):
+            self._refuse(topology, "this shape already takes the mean of the spikes")
 
 
 class Weight(AbstractFeature):
@@ -638,7 +895,12 @@ class Weight(AbstractFeature):
         :param nu: Learning rate for the learning rule
         :param reduction: Method for reducing parameter updates along the minibatch
             dimension
-        :param enforce_polarity: Will prevent synapses from changing signs if :code:`True`
+        :param enforce_polarity: Keeps every source neuron excitatory or inhibitory
+            (Dale's principle). The sign is that of the sum of the neuron's starting
+            weights; a sum of 0 counts as excitatory. Starting weights of the other sign
+            become 0, and no weight crosses 0 while learning. On a convolution the sign
+            is per input channel. A bool tensor in the form of the weights gives the
+            signs by hand: :code:`True` for 0 or more, :code:`False` for 0 or less.
         :param decay: Fraction of :code:`value` lost at each learning step, with or without a learning rule
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
@@ -650,11 +912,7 @@ class Weight(AbstractFeature):
         self.norm_frequency = norm_frequency
         self.enforce_polarity = enforce_polarity
         if norm_frequency == "time step":
-            # Normalization mutates ``value`` on every compute; the connection
-            # runs ``defer`` after the fold has consumed the pre-normalization
-            # value (this avoids cloning the full matrix every step).
-            self.is_static = False
-            self.defer = lambda: self.normalize(time_step_norm=True)
+            self.is_static = False  # normalization changes ``value`` at every step
         super().__init__(
             name=name,
             value=value,
@@ -670,32 +928,26 @@ class Weight(AbstractFeature):
             **kwargs,
         )
 
-    def compute(self, s) -> Union[torch.Tensor, float, int]:
-        if self.enforce_polarity:
-            pos_mask = ~torch.logical_xor(self.value > 0, self.positive_mask)
-            neg_mask = ~torch.logical_xor(self.value < 0, ~self.positive_mask)
-            # In place: the learning rule holds this same tensor.
-            self.value *= torch.logical_or(pos_mask, neg_mask)
-            self.value[~pos_mask] = 0.0001
-            self.value[~neg_mask] = -0.0001
+    is_static = True
+    value_only = True
 
+    def compute(self, s) -> Union[torch.Tensor, float, int]:
         return self.value
 
-    def prime_feature(self, connection, device, **kwargs) -> None:
-        #### Initialize value ####
-        if self.value is None:
-            self.initialize_value = lambda: torch.rand(
-                connection.source.n, connection.target.n
-            )
+    def initialize_value(self) -> torch.Tensor:
+        return self._draw()
 
-        super().prime_feature(
-            connection, device, enforce_polarity=self.enforce_polarity, **kwargs
-        )
-        if self.enforce_polarity:
-            self.positive_mask = ((self.value > 0).sum(1) / self.value.shape[1]) > 0.5
-            tmp = torch.zeros_like(self.value)
-            tmp[self.positive_mask, :] = 1
-            self.positive_mask = tmp.bool()
+    @property
+    def defer(self) -> Optional[callable]:
+        # language=rst
+        """
+        What the connection runs once a step's output is computed: normalization at
+        every time step. The output uses the weights from before it, without a copy.
+        """
+        return self._normalize_step if self.norm_frequency == "time step" else None
+
+    def _normalize_step(self) -> None:
+        self.normalize(time_step_norm=True)
 
     def normalize(self, time_step_norm=False) -> None:
         # 'time_step_norm' will indicate if normalize is being called from compute()
@@ -724,7 +976,10 @@ class Bias(AbstractFeature):
         Adds scalars to signals
 
         :param name: Name of the feature
-        :param value: Values to add to the signals
+        :param value: Values to add to the signals, whether or not a synapse carried a
+            spike: one per synapse (``[source, target]``), which a target sums over its
+            synapses, or one per target neuron (``[target]``; per output channel of a
+            convolution).
         :param value_dtype: Data type for :code:`value` tensor
         :param range: Range of acceptable values for the :code:`value` parameter
         :param norm: Value which all values in :code:`value` will sum to. Normalization of values occurs after each sample
@@ -745,19 +1000,28 @@ class Bias(AbstractFeature):
 
     # Bias is additive: folds as ``B <- B + value`` in the connection's pipeline.
     op = "add"
+    is_static = True
+    value_only = True
+
+    # Whether ``value`` holds one number per target neuron.
+    per_target = False
 
     def compute(self, s) -> Union[torch.Tensor, float, int]:
         # Additive offset added to every synapse (independent of the spikes).
         return self.value
 
-    def prime_feature(self, connection, device, **kwargs) -> None:
-        #### Initialize value ####
-        if self.value is None:
-            self.initialize_value = lambda: torch.rand(
-                connection.source.n, connection.target.n
-            )
+    def initialize_value(self) -> torch.Tensor:
+        return self._draw()
 
-        super().prime_feature(connection, device, **kwargs)
+    def _check_shape(self, topology) -> None:
+        shape = tuple(self.value.shape)
+        self.per_target = shape == topology.bias_shape != topology.param_shape
+        if not self.per_target:
+            super()._check_shape(topology)
+        elif self.norm is not None:
+            raise ValueError(
+                f"feature {self.name!r}: norm needs one value per synapse, not per target"
+            )
 
 
 class Intensity(AbstractFeature):
@@ -789,21 +1053,15 @@ class Intensity(AbstractFeature):
             batch_size=batch_size,
         )
 
+    is_static = True
+    value_only = True
+
     def compute(self, s) -> Union[torch.Tensor, float, int]:
         return self.value
 
-    def prime_feature(self, connection, device, **kwargs) -> None:
-        #### Initialize value ####
-        if self.value is None:
-            self.initialize_value = lambda: torch.clamp(
-                torch.sign(
-                    torch.randint(-1, +2, (connection.source.n, connection.target.n))
-                ),
-                self.range[0],
-                self.range[1],
-            )
-
-        super().prime_feature(connection, device, **kwargs)
+    def initialize_value(self) -> torch.Tensor:
+        signs = torch.sign(torch.randint(-1, +2, self.connection.topology.param_shape))
+        return torch.clamp(signs, self.range[0], self.range[1]).to(self.value_dtype)
 
 
 class Degradation(AbstractFeature):
@@ -842,6 +1100,7 @@ class Degradation(AbstractFeature):
 
     # Degradation is subtractive: folded as ``B <- B - degrade_function(value)``.
     op = "sub"
+    is_static = True
 
     def compute(self, s) -> Union[torch.Tensor, float, int]:
         # Subtractive offset (via degrade_function) applied to every synapse.
@@ -851,6 +1110,8 @@ class Degradation(AbstractFeature):
 
 
 class _AdaptationState:
+    dense_only = True
+
     # The adaptation features' state besides ``value``, saved in the state_dict by
     # MulticompartmentConnection (``feature.<name>.<key>``).
     def extra_state_tensors(self) -> dict:
@@ -1129,6 +1390,9 @@ class AbstractSubFeature(ABC):
     # around it.
     is_static = False
 
+    # Whether it runs the learning rule of its parent.
+    drives_update = False
+
     @abstractmethod
     def __init__(
         self,
@@ -1162,7 +1426,12 @@ class AbstractSubFeature(ABC):
     # value of its own: its work runs in compute(), and its parent feature is
     # primed, updated, normalized and reset as a pipeline entry itself.
     def prime_feature(self, connection, device, **kwargs) -> None:
-        pass
+        topology = connection.topology
+        if topology.param_shape is None or (self.drives_update and not topology.learns):
+            raise ValueError(
+                f"sub-feature {self.name!r} ({type(self).__name__}) cannot be used on a "
+                f"{type(topology).__name__} connection: there is nothing to run it on"
+            )
 
     def update(self, **kwargs) -> None:
         pass

@@ -19,6 +19,7 @@ multiplies by one and is invisible.
 import io
 import lzma
 import os
+import platform
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Tuple
@@ -412,7 +413,8 @@ def deterministic():
             "(test/conftest.py) or regen.py, which apply cpu_pins.PINS"
         )
     capability = torch.backends.cpu.get_cpu_capability()
-    if capability != "AVX2":
+    x86 = platform.machine().lower() in ("x86_64", "amd64")
+    if x86 and capability != "AVX2":  # other processors (ARM, Apple) have no AVX2
         raise RuntimeError(
             f"PyTorch CPU capability is {capability}, not AVX2: run through pytest "
             "(test/conftest.py) or regen.py, which pin it before torch starts"
@@ -572,7 +574,17 @@ def threshold_margins(net, rec, prefix):
 
 GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
 MARGIN = 1e-5  # smallest allowed distance between v and threshold (step 6)
-FLOAT_ATOL = 1e-6  # floats may differ at about 1e-8 across CPUs; spikes may not
+# The golden files were made with Intel's maths library (MKL). A torch without it (ARM and
+# Apple processors, OpenBLAS builds) adds the same numbers in another order: voltages near
+# -60 then differ by up to 3.5e-5 and no spike moves (measured 2026-12-23, OpenBLAS).
+# On ARM (emulated) Izhikevich voltages differed by up to 0.41, also without a moved
+# spike: their equation has a square in it, and enlarges a small difference.
+MKL = torch.backends.mkl.is_available()
+FLOAT_ATOL = 1e-6 if MKL else 1e-4
+
+
+def float_atol(key):
+    return FLOAT_ATOL if MKL or ".izh" not in key else 1.0
 
 
 def golden_path(name):
@@ -596,7 +608,7 @@ def compare(expected, actual):
     """List of human-readable differences between two ``{key: tensor}`` dicts.
 
     Spikes and every other non-float tensor: ``torch.equal``. Floats:
-    ``torch.allclose(atol=FLOAT_ATOL, rtol=0)``.
+    ``torch.allclose(atol=float_atol(key), rtol=0)``.
     """
     problems = []
     for key in sorted(set(expected) - set(actual)):
@@ -610,9 +622,10 @@ def compare(expected, actual):
                 f"{key}: golden {e.dtype}{list(e.shape)}, now {a.dtype}{list(a.shape)}"
             )
         elif e.is_floating_point():
-            if not torch.allclose(e, a, atol=FLOAT_ATOL, rtol=0, equal_nan=True):
+            atol = float_atol(key)
+            if not torch.allclose(e, a, atol=atol, rtol=0, equal_nan=True):
                 diff = (e - a).abs().nan_to_num(float("inf")).max().item()
-                problems.append(f"{key}: max abs diff {diff:.3e} > {FLOAT_ATOL}")
+                problems.append(f"{key}: max abs diff {diff:.3e} > {atol}")
         elif not torch.equal(e, a):
             n = int((e != a).sum())
             problems.append(f"{key}: {n} of {e.numel()} elements differ (exact)")

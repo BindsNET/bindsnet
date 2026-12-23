@@ -261,6 +261,31 @@ forced spike does not reset the neuron's voltage or start its refractory period.
 (Before September 2026 the clamp was applied after the trace update, so clamped
 spikes entered the same-step potentiation term but never the trace.)
 
+Sign of the weights (``enforce_polarity``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+``enforce_polarity=True`` on a multicompartment ``Weight`` keeps every source neuron
+excitatory or inhibitory (Dale's principle). The sign is that of the sum of the neuron's
+starting weights; a sum of 0 counts as excitatory. Starting weights of the other sign
+become 0, and no weight crosses 0 while learning: 0 is the lower limit of an excitatory
+neuron's weights and the upper limit of an inhibitory one's. On a convolution the sign is
+per input channel, because all neurons of a channel share one kernel. A bool tensor
+(``True`` for excitatory) sets the signs by hand. The signs are saved with the weights.
+
+Sparse weights
+~~~~~~~~~~~~~~
+Learning on a sparse multicompartment ``Weight`` applies the rule to the stored weights
+only. A synapse that is missing at the start stays missing; a stored weight that reaches 0
+stays stored and can grow again. The old ``SparseConnection`` fills in missing synapses.
+
+Mean-field input
+~~~~~~~~~~~~~~~~
+``MCC_MeanFieldConnection`` (and the old ``MeanFieldConnection``) gives target :math:`j`
+of sample :math:`b` the input :math:`w_j\,\langle s_b\rangle`, where
+:math:`\langle s_b\rangle` is the mean over the source neurons of that sample's spikes.
+The ``MeanField`` feature replaces every spike by the same mean and keeps one weight per
+pair of neurons: :math:`\langle s_b\rangle \sum_i w_{ij}`. The two are equal when
+:math:`w_{ij} = w_j / n_\text{source}`.
+
 Known deviations from the papers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 * ``PostPre`` is not the Diehl & Cook (2015) rule (see the note above). The

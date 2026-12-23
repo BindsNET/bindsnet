@@ -7,6 +7,114 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 ## [Unreleased]
 
 ### Results changes (read this before upgrading)
+- Learning on a sparse multicompartment weight changes only the weights that are stored.
+  Before, the first updates filled in the missing ones: a matrix that was 10% full was
+  90% full after 50 steps of `PostPre`. Now a missing synapse stays missing, and a stored
+  weight that reaches 0 stays stored and can grow again. Affects a `Weight` with
+  `sparse=True`, a learning rule and zeros in its starting value; if every weight is
+  stored, as in a new `DiehlAndCook2015(sparse=True)`, only rounding changes. It also
+  affects a sparse `Probability` that learns, full or not: a stored probability of 0 now
+  uses up a random number, so the later draws are others. To get the old numbers, use a
+  dense weight (`sparse=False`): it learns what the sparse one learned before, up to
+  rounding. The old `SparseConnection` is unchanged and still fills in.
+- A network with a sparse multicompartment weight that an older version saved may go on
+  differently when it learns again. The old version did not store a weight that was
+  exactly 0 at that moment and filled it in at the next update; now it stays missing.
+  Affects such files of every sparse network that learned, `DiehlAndCook2015(sparse=True)`
+  too, whether saved whole or as a `state_dict`. To let these weights grow again, train on
+  with a dense weight (`sparse=False`) made from the saved one with `to_dense()`.
+- `enforce_polarity=True` now keeps every source neuron excitatory or inhibitory (Dale's
+  principle). The sign is that of the sum of the neuron's starting weights; a sum of 0
+  counts as excitatory. Starting weights of the other sign become 0, and no weight
+  crosses 0 while learning. Before, the option gave each weight a sign of its own, set a
+  weight that crossed 0 to 0.0001 or -0.0001, and never let a weight that started at 0
+  change. Affects every network with this option, also without learning if a neuron has
+  weights of both signs. A bool tensor (`True` for excitatory) sets the signs by hand. To
+  keep the sign of each weight as before, pass `weights >= 0` as that tensor; the writes
+  of 0.0001 are gone.
+- `Network.run(masks={(source, target): mask})` now acts on a
+  `MulticompartmentConnection`, as on the old connections: at the end of every step the
+  weights where the mask is `True` are set to 0, also while learning is off. Before, the
+  mask was ignored without a message. Affects code that passes `masks` for such a
+  connection.
+  To get the old numbers, leave the mask out.
+- The `MeanField` feature is now a mean field: every spike of a sample is replaced by the
+  mean of that sample's spikes, and the weights act as always, so a target gets
+  `mean(s) * sum of its weights`. Before, it multiplied the usual input by that mean
+  (`mean(s) * (s @ w)`), so its output grew with the square of the activity. Affects every
+  network with this feature. The old numbers cannot be restored with an option. For one
+  weight per target instead of a sum, use `MCC_MeanFieldConnection`.
+- A copy (`copy.deepcopy`) of a network with a multicompartment `Weight` that has
+  `norm_frequency="time step"` now normalizes its own weights. Before, every step of the
+  copy normalized the weights of the network it was copied from, and its own never.
+  Affects code that copies such a network and runs the copy. The old numbers cannot be
+  restored with an option.
+- `load_state_dict` on a network that has already run now clears what its
+  multicompartment learning rules carry from step to step (the traces of `MSTDP` and
+  `MSTDPET`, the buffers of `average_update`), unless the file holds them (see Added).
+  Before, they stayed as the last run had left them, next to weights from the file.
+  Affects code that loads weights into such a network in the middle of a run, without
+  `reset_state_variables()`. The old numbers cannot be restored with an option.
+- The multicompartment `MSTDP` rule starts its traces afresh when the batch size changes
+  between two runs. Before, this raised an error, except on a GPU for a run with one
+  sample after runs with more: there a sparse weight, `average_update` and a `reduction`
+  of your own learned wrong weights without a message. Affects networks that train on a
+  GPU in batches and then go on learning with single samples. The old numbers cannot be
+  restored with an option. The older classes still have this fault with `MSTDP` and
+  `MSTDPET`: `Conv1dConnection`, `Conv2dConnection` and `Conv3dConnection` always,
+  `Connection`, `SparseConnection` and `LocalConnection` with a `reduction` of your own.
+  The weights then take numbers from unrelated GPU memory. To avoid it, call
+  `network.reset_state_variables()` before the run with single samples.
+- What you change by hand on a multicompartment feature or its learning rule, after the
+  connection was built, now reaches the learning. Before, three such changes were ignored
+  without a message:
+  - `feature.value = new_tensor`: the rule went on changing the old tensor, so the new
+    weights never learned.
+  - `feature.range = [low, high]`: the rule kept the old limits.
+  - `rule.tc_plus`, `tc_minus` or, for `MSTDPET`, `tc_e_trace`, by a new number or in
+    place (`rule.tc_plus *= 0.1`): the rule kept the old decay of its traces.
+
+  Affects code that does this and then learns. To get the old numbers, leave out the
+  change; for the first one, leave out the learning rule.
+- Several multicompartment learning steps do the same sum in another order. The formulas
+  are the same. With more than one sample per batch the weights may differ in the last
+  digits (about 1e-7 of their value) for: every rule on a sparse weight; `MSTDPET`; `PostPre` and
+  `MSTDP` with `average_update`; `MSTDP` with a reward that is a tensor; `Hebbian` with a
+  `reduction` of your own; `PostPre` and `Hebbian` on a weight in `float64`. In a long run
+  a spike can then move, and from there the run differs. With one sample per batch the
+  numbers are the same bit for bit, with these exceptions:
+  - A sparse weight with `decay`: on a GPU the last digits may differ. In half precision
+    on a CPU the difference is larger: in `float16` up to 0.01 after 40 steps with
+    `decay=0.001`, where both versions are equally far from the exact value, and in
+    `bfloat16` up to 0.06 after 40 steps with `decay=0.01`, where the new one is nearer
+    (largest error 0.03, before 0.05).
+  - `Hebbian` with a `reduction` of your own, or on a weight that is not `float32`, when
+    the spikes are not 0 or 1 (an `Input` layer passes on any number): about 1e-7.
+  - `MSTDPET` after `network.to("cuda")` with a reward in `float16`: up to 2e-4 in tests.
+    The learning rate is no longer rounded to `float16` first.
+  - After `network.double()` or `.half()` on a network that has already run: the last
+    digit, on a GPU.
+- `value_dtype` now counts for a multicompartment feature that is built without a starting
+  value: `Weight("w", value_dtype=torch.float16)` holds `float16`. Before, the option was
+  ignored there without a message and the value was `float32`. Affects a `Weight`, `Bias`,
+  `Probability` or `Intensity` without a value, if `value_dtype` is set or PyTorch's
+  default type was changed. The random starting numbers are the same ones, converted. To
+  get the old numbers, leave `value_dtype` out. A type for whole numbers is refused for
+  the first three, whose starting values from 0 to 1 would all become 0.
+- A write that PyTorch does not count (`feature.value.data[...] = x`, or through
+  `feature.value.numpy()`) is no longer seen by the next learning step of a
+  `MulticompartmentConnection` whose features neither learn nor decay, if it has two or
+  more of them, or one that is sparse, holds whole numbers, or is a `Bias` with one
+  number per synapse. A limit in `range` is the same: a rule sees a write into the
+  tensor, but not always one through `.data`. Affects code that makes such a write
+  between two steps, also during `Network.run` (a layer or a reward function of your
+  own). Between two runs it is seen, because each run ends with a normalization. Write to
+  the tensor itself (`feature.value[...] = x`), or call `normalize()` after the write.
+- `w`, `b`, `wmin`, `wmax`, `norm` and `update_rule` are now properties of a
+  `MulticompartmentConnection` (see Added). Affects a subclass of your own that keeps
+  something else under one of these names: `self.norm = None` switches off the
+  normalization of its `Weight`, and `self.w = x` overwrites the weights. Use another
+  name, and you get the old numbers.
 - `Conv1dConnection`, `Conv2dConnection`, `Conv3dConnection` and `MeanFieldConnection`
   now clamp a `w` passed to the constructor into `[wmin, wmax]`, as `Connection` does.
   Before, the check was reversed (`==` instead of `!=`): a given `w` was clamped only
@@ -33,8 +141,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   same effect.) Affects every network that sets the option together with a learning
   rule, and a feature linked to such a weight when the weight has a `norm`. To get the
   old numbers, leave out the learning rule, and `decay` if it is set. A network that was
-  pickled whole (`Network.save`) by an older version still does not learn after loading:
-  build it anew and load its `state_dict`.
+  pickled whole (`Network.save`) by 0.3.5 learns after loading too, from the weights it
+  really used.
 - `Network.reset_state_variables()` no longer erases the last time step that was run from
   the tensor given to `Network.run`, and `clamp` and `unclamp` on an `Input` layer no
   longer write into it. `Input` layers use the caller's tensor without a copy, and these
@@ -91,7 +199,56 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
   `MeanFieldConnection` with their `MulticompartmentConnection` versions, step by step
   with learning, at batch sizes 1 and 16, on the CPU and the GPU, and with averaged
-  updates and rewards per sample. Known differences are strict expected failures.
+  updates and rewards per sample.
+- `MCC_Connection`, `MCC_SparseConnection` and `MCC_MeanFieldConnection` (in
+  `bindsnet.network.topology`): functions that take the arguments of `Connection`,
+  `SparseConnection` and `MeanFieldConnection` and return a `MulticompartmentConnection`.
+  The results equal those of the old classes bit for bit with one sample, and up to
+  rounding with more. The exceptions: `MSTDP` differs in the last digits, and on a GPU
+  `MSTDPET` too; sparse learning keeps its pattern (above); and `Dales_rule`, which set
+  every weight to 0, now works.
+  `MCC_MeanFieldConnection` adds `b`, which `MeanFieldConnection` accepts and ignores, and
+  draws its default weights between `wmin` and `wmax`, where the old class can start
+  outside them. Not there yet, and refused with an error: the rules
+  `WeightDependentPostPre` and `Rmax`, and `nu` as a tensor with one rate per weight. Use
+  the old classes for these. Also refused, because the form is unclear or wrong: signs in
+  one list (give `[source, 1]`), `norm` with one number per source neuron or per weight,
+  `norm` as a tensor on a mean field, `b` with one row per sample, `wmin` above `wmax`,
+  and weights that are not a number (NaN).
+- `conn.w` of a sparse weight is a tensor to read: a write into it would be lost, so it
+  raises an error. `conn.w = x` and `conn.w *= 2` work. To build another connection from
+  it, give `conn.w.clone()`. `conn.wmin` and `conn.wmax` are a number or a tensor, as the
+  limit was given; for the older classes they are always tensors.
+- `bindsnet.network.shapes`: a `MulticompartmentConnection` takes a `topology=` that says
+  how its weights lie between the layers. `Dense` is the default; `Mean` is the mean
+  field. A shape of your own needs `bind`, which sets the form of its weights, and four
+  methods. It then works with every rule and feature, except values stored sparse and the
+  two adaptation features, which need the `Dense` shape.
+- A dense feature value may hold one set of weights per sample, `[batch, source, target]`,
+  as a sparse one already could.
+- Learning rules of your own on a `MulticompartmentConnection`: a subclass of
+  `MCC_LearningRule` with an `update` method. See `bindsnet/learning/README.md`.
+- `MulticompartmentConnection` has the properties `w`, `b`, `wmin`, `wmax` and `norm`,
+  which read and set those of its weight and bias features, and `update_rule`, which can
+  only be read. A `Monitor` can record `w`, and `NetworkMonitor(network, state_vars=["w"])`
+  now includes these connections.
+- `Network.state_dict()` holds the state of the multicompartment learning rules
+  (`MSTDP`, `MSTDPET`, and `PostPre` with `average_update`), so a network saved in the
+  middle of a trial continues exactly. The keys are `feature.<name>.rule.<tensor>`. Files
+  without them load, and the rule starts from zero. Weights trained with one rule load
+  into a network with another rule or none, which then starts from zero too. With
+  `MSTDPET` the file holds two more tensors of the size of the weights for each sample.
+  Such files do not go back to 0.3.5: these keys, and `feature.<name>.positive` for
+  `enforce_polarity`, need `strict=False` there, a sparse weight from a batch above 1 has
+  another shape, and a network saved whole does not open. Each of these is an error.
+- A `Bias` may hold one value per target neuron.
+- `value_only` on a feature class of your own: set it to `True` if `compute` depends on
+  nothing but `value`. The connection then keeps the combined features through learning
+  steps that do not change it, which is faster. Without it nothing changes.
+- `test/network/test_shape_dense.py` and `test_shape_reference.py`: compare the shapes and
+  rules with a plain double-precision loop, and test saving, loading and the interface for
+  features and rules of your own. `test/network/pickled_0_3_5.pt.xz` holds networks that
+  0.3.5 saved whole; they must go on exactly as they did there.
 - `examples/benchmark/mcc_vs_old_bench.py`: time and memory of the old connection
   classes against their multicompartment versions, and of one version of the code
   against another.
@@ -134,6 +291,26 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - The `parent_feature` argument of the `Degradation` feature. It raised an error for every
   parent: `Degradation` is not among the features that can be linked. Leave out
   `parent_feature=None`, and give `sparse` and `batch_size` by name.
+- For code that subclasses the multicompartment features and rules. Each of these raises
+  an error, except the one marked:
+  - `_connection_update` in a rule of your own, or put on a rule class: name the method
+    `update`.
+  - Attributes of your own called `dt` in a rule; `bounds`, `entries` or `stored` in a
+    feature; `pre` or `post` in a connection: these names are taken now. Exception: set
+    in the body of your class, such a name raises no error and is used (`dt = 0.1` in a
+    rule changes its learning). Rename it.
+  - Reading `enforce_polarity` of a rule: ask its feature.
+  - Assigning to `min` or `max` of a rule: set the `range` of its feature.
+  - Assigning to `defer` of a `Weight`: set `norm_frequency`, or give a feature class of
+    your own a `defer`.
+  - Assigning to `update_rule` of a connection, which had no effect: give the
+    `learning_rule` to the feature.
+  - `assert_valid_shape`: the shape of a value is checked when the connection is built.
+  - `enforce_polarity` as an argument of the connection: give it to the `Weight`. (Before,
+    this raised an error too if the connection had a `Weight`.)
+  - Assigning to `eligibility` of an `MSTDP` rule: it is computed from the traces when
+    read. The `eligibility` of `MSTDPET` can be read as before, but it is one tensor that
+    every step writes again: `clone()` it to keep it.
 
 ### Fixed
 - The `AI statement` check now counts only a box a reviewer can see: a box ticked inside
@@ -163,6 +340,31 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   raised an error.
 - Two `MulticompartmentConnection`s built without a `pipeline` no longer share one list:
   a feature appended to the first one also appeared in the second.
+- The stored combined weight of a `MulticompartmentConnection` is made again whenever a
+  feature's value was replaced or changed in place. Before, with two or more constant
+  features, it stayed out of date after an edit by hand while learning was off, and after
+  `feature.update()` on a connection with `manual_update=True`. (A write through
+  `tensor.data` is not seen by PyTorch, and so not here: write to the tensor itself.) The
+  `defer` of a feature class of your own now runs after every step; before, only after a
+  step that made the combined weight.
+- The multicompartment `MSTDP` rule no longer raises an error for a dense weight in
+  `float16` or `float64` with a reward that is a tensor.
+- `NetworkMonitor` records the weights of a `SparseConnection`, as dense tensors. Before,
+  it raised an error at the first step.
+- Every multicompartment learning rule goes on after `network.double()` or `.half()` on a
+  network that has already run. Before, most raised an error about two number types.
+- `copy.deepcopy` works on a network with a sparse multicompartment weight. Before, it
+  raised an error, because PyTorch cannot copy a sparse `Parameter`.
+- `Network.save` works with a `Weight` built without a value or with
+  `norm_frequency="time step"`.
+- A feature accepts a plain number as its value, as its docstring says. The value is made
+  in `value_dtype`.
+- The multicompartment `DiehlAndCook` rule accepts one upper limit per weight, as the old
+  rule does. Before, it raised an error.
+- `MSTDP` and `MSTDPET` on a connection that is not part of a network say that the time
+  step is missing, and accept `connection.dt = 1.0`. Before, an `AttributeError`.
+- A multicompartment feature given a value of the wrong size raises a `ValueError` that
+  names the feature and the size it needs. Before, an `AssertionError` without a message.
 - A feature linked to another one with a direct call to `link` can be updated and reset.
   Before, `link` gave it a rule class made for the old connections, and the next learning
   step raised an error. Features linked with `parent_feature=` already worked.

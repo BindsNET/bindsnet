@@ -699,8 +699,8 @@ class TestMultiCompartmentConnection:
         dynamic.compute(s)
         assert dynamic._fold_cache is None
 
-        # A learning step through connection.update must drop the cache and
-        # the next compute must see the new weights.
+        # After a learning step through connection.update the next compute must see the
+        # new weights.
         learned = self._make_mcc(
             [
                 tf.Weight(
@@ -720,7 +720,6 @@ class TestMultiCompartmentConnection:
         learned.source.x = torch.ones(1, 6)
         learned.target.x = torch.ones(1, 4)
         learned.update(learning=True)
-        assert learned._fold_cache is None
         w_new = learned.pipeline[0].value
         assert torch.allclose(learned.compute(s), s.float() @ w_new, atol=1e-5)
 

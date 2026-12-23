@@ -10,6 +10,15 @@ from torch.nn import Module, Parameter
 from torch.nn.modules.utils import _pair, _triple
 
 from bindsnet.network.nodes import Nodes
+from bindsnet.network.shapes import (
+    Dense,
+    MCC_Connection,
+    MCC_MeanFieldConnection,
+    MCC_SparseConnection,
+    Topology,
+)
+from bindsnet.network.shapes.base import change_count, mean_per_sample, spread
+from bindsnet.network.shapes.dense import LARGEST_DENSE
 from bindsnet.utils import im2col_indices
 
 
@@ -199,6 +208,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
         target: Nodes,
         device: device,
         pipeline: list = None,
+        topology: Optional[Topology] = None,
         **kwargs,
     ) -> None:
         # language=rst
@@ -209,6 +219,8 @@ class AbstractMulticompartmentConnection(ABC, Module):
         :param target: A layer of nodes to which the connection connects.
         :param device: The device which the connection will run on
         :param pipeline: An ordered list of topology features to be used on the connection
+        :param topology: The shape of the connection; :code:`None` means ``Dense()``. A
+            shape belongs to one connection.
         """
 
         super().__init__()
@@ -221,6 +233,13 @@ class AbstractMulticompartmentConnection(ABC, Module):
         self.source = source
         self.target = target
         self.device = device
+        self.topology = Dense() if topology is None else topology
+        if self.topology.connected:
+            raise ValueError(
+                "a shape belongs to one connection: make a new one for each"
+            )
+        self.topology.bind(source, target)
+        self.topology.connected = True
         self.pipeline = (
             [] if pipeline is None else pipeline
         )  # <- *Ordered* executables for features
@@ -232,15 +251,25 @@ class AbstractMulticompartmentConnection(ABC, Module):
         for feature in self.pipeline:
             self.feature_index[feature.name] = feature
             feature.prime_feature(connection=self, device=self.device, **kwargs)
-        self._check_sub_features()
+        self._check_pipeline()
 
-    def _check_sub_features(self) -> None:
+    def _check_pipeline(self) -> None:
         # language=rst
         """
         A sub-feature (``Normalization``, ``Updating``) runs a method of its parent
-        feature, which must be primed as an entry of the same pipeline.
+        feature, which must be primed as an entry of the same pipeline. An offset given
+        once per target cannot be multiplied, because a factor differs per source.
         """
+        per_target = None
         for f in self.pipeline:
+            if getattr(f, "per_target", False):
+                per_target = f
+            elif per_target is not None and getattr(f, "op", None) == "mul":
+                raise ValueError(
+                    f"feature {f.name!r} would multiply {per_target.name!r}, which has "
+                    "one value per target neuron: put it before, or give the bias one "
+                    "value per synapse"
+                )
             parent = getattr(f, "parent", None)
             if parent is not None and not any(parent is g for g in self.pipeline):
                 raise ValueError(
@@ -287,7 +316,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
         self.pipeline.append(feature)
         feature.prime_feature(connection=self, device=self.device)
         self.feature_index[feature.name] = feature
-        self._check_sub_features()
+        self._check_pipeline()
 
     def insert_pipeline(self, feature, index) -> None:
         # language=rst
@@ -300,7 +329,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
         self.pipeline.insert(index, feature)
         feature.prime_feature(connection=self, device=self.device)
         self.feature_index[feature.name] = feature
-        self._check_sub_features()
+        self._check_pipeline()
 
     def remove_pipeline(self, feature) -> None:
         # language=rst
@@ -319,29 +348,113 @@ class AbstractMulticompartmentConnection(ABC, Module):
         Relocate pipeline features (and their learning rules) along with the connection
         on ``.to()`` / ``.cuda()`` / ``.cpu()``.
 
-        Feature tensors (e.g. ``Weight.value``) and the per-feature learning-rule state
-        live on non-``Module`` objects in ``self.pipeline``, so they are not moved by
-        ``torch.nn.Module._apply``. Without this, ``network.to(device)`` leaves them on
-        their original device and ``compute``/``update`` raise a cpu/cuda device
-        mismatch. The feature value is moved in place (via ``.data``) so it stays
-        aliased to the learning rule's cached reference.
+        Feature tensors (e.g. ``Weight.value``), the per-feature learning-rule state and
+        the tensors of the shape live on non-``Module`` objects, so they are not moved
+        by ``torch.nn.Module._apply``. Without this, ``network.to(device)`` leaves them
+        on their original device and ``compute``/``update`` raise a cpu/cuda device
+        mismatch. The feature value is moved in place (via ``.data``), so whoever holds
+        it keeps the same tensor. A rule's learning rates stay on the CPU, where reading
+        them costs no sync. With ``.double()`` or ``.half()`` its tensors keep their type:
+        a rule reads the layers in ``float32``, whatever the type of the weights.
         """
         super()._apply(fn, recurse)
         for feature in self.pipeline:
             value = getattr(feature, "value", None)
             if isinstance(value, torch.Tensor):
-                value.data = fn(value.data)
+                _write_data(value, fn(value.data))
                 self.device = value.device
-            for attr, val in list(vars(feature).items()):
-                if attr != "value" and isinstance(val, torch.Tensor):
-                    setattr(feature, attr, fn(val))
+            _move_tensors(feature, fn, skip=("value",))
+            bounds = getattr(feature, "range", None)
+            if bounds is not None:
+                feature.range = [
+                    fn(r) if isinstance(r, torch.Tensor) else r for r in bounds
+                ]
+                feature._bounds = None
             rule = getattr(feature, "learning_rule", None)
             if rule is not None:
-                for attr, val in list(vars(rule).items()):
-                    # feature_value is aliased to (the already-moved) feature.value.
-                    if attr != "feature_value" and isinstance(val, torch.Tensor):
-                        setattr(rule, attr, fn(val))
+                _move_tensors(rule, fn, skip=("nu",), keep_type=True)
+                if isinstance(getattr(rule, "nu", None), torch.Tensor):
+                    rule.nu = rule.nu.cpu()  # a file may have put it elsewhere
+        _move_tensors(self.topology, fn)
         return self
+
+
+def _move_tensors(owner, fn, skip=(), keep_type=False) -> None:
+    for attr, val in list(vars(owner).items()):
+        if attr not in skip and isinstance(val, torch.Tensor):
+            new = fn(val)
+            if keep_type and new.dtype != val.dtype:
+                new = val.to(new.device)
+            setattr(owner, attr, new)
+
+
+def _write_data(tensor: torch.Tensor, data: torch.Tensor) -> None:
+    # Through ``.data`` a tensor can change its device, type or sparse pattern and stay
+    # the same object. Torch does not count such a write; the fold cache must see it.
+    tensor.data = data
+    if change_count(tensor) is not None:
+        torch.autograd.graph.increment_version(tensor)
+
+
+def _matrix(value: torch.Tensor) -> torch.Tensor:
+    # The ``[source, target]`` matrix over the numbers of a sparse value that is stored
+    # once for the batch, ``[1, source, target]``.
+    return torch.sparse_coo_tensor(
+        value._indices()[1:],
+        value._values(),
+        value.shape[1:],
+        check_invariants=False,
+        is_coalesced=True,
+    )
+
+
+class _ReadOnly(torch.Tensor):
+    # What ``conn.w`` returns for a sparse weight. The feature holds it in another form,
+    # so what is written into this tensor would be lost, or missed by the cache: that is
+    # an error. ``conn.w *= 2`` assigns.
+
+    @classmethod
+    def of(cls, x: torch.Tensor, connection, value: torch.Tensor) -> torch.Tensor:
+        # (``as_subclass`` does not take a sparse tensor.)
+        x = torch.Tensor._make_subclass(cls, x)
+        x._connection, x._whole = connection, value
+        return x
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        name, kwargs = func.__name__, kwargs or {}
+        x = kwargs.get("out", args[0] if args else None)
+        if isinstance(x, cls):
+            in_place = name[-1] == "_" != name[-2] or name in ("__set__", "__setitem__")
+            if in_place or "out" in kwargs:
+                raise RuntimeError(
+                    "conn.w only shows the numbers of a sparse weight, and a write into "
+                    "it would be lost: assign with conn.w = ..., or take conn.w.clone()"
+                )
+            if name == "detach" or func == torch.Tensor.data.__get__:
+                return x
+            if name in ("_values", "values"):
+                return x._whole._values()  # the weights themselves
+        with torch._C.DisableTorchFunctionSubclass():
+            return func(*args, **kwargs)
+
+    def __deepcopy__(self, memo):
+        return self.clone()
+
+    def __reduce_ex__(self, protocol):
+        return self.clone().__reduce_ex__(protocol)
+
+
+def _assigning(op):
+    def write(self, other):
+        self._connection.w = op(self, other)
+        return self._connection.w
+
+    return write
+
+
+for _op in "add sub mul truediv floordiv mod pow".split():
+    setattr(_ReadOnly, f"__i{_op}__", _assigning(getattr(torch.Tensor, f"__{_op}__")))
 
 
 class Connection(AbstractConnection):
@@ -498,11 +611,51 @@ class Connection(AbstractConnection):
         self.s_w = None
 
 
+class _Fold:
+    # language=rst
+    """
+    The features of a pipeline combined, for one step or more: effective weights ``a``,
+    offset per target, and what to run after the output is computed.
+    """
+
+    __slots__ = (
+        "a",  # effective weights; with ``averaged``, what each target gets of a mean
+        "bias",  # offset given once per target, applied by the shape
+        "offset",  # offset per target from values per weight, added to the output
+        "averaged",  # whether the spikes of a sample are replaced by their mean
+        "deferred",  # called after the output is computed
+        "made_from",  # (feature, value, change count or None) of the constant features
+        "pipeline",  # the features themselves, to see an edit of the list by hand
+        "may_learn",  # whether a learning step may change it
+    )
+
+    def fresh(self, pipeline: list) -> bool:
+        # language=rst
+        """
+        Whether these are the features this was made from, and each still holds the same
+        value. Torch counts the in-place changes of a tensor in ``_version``.
+        """
+        if self.pipeline != pipeline:
+            return False
+        for feature, value, version in self.made_from:
+            if feature.value is not value:
+                return False
+            if version is not None and change_count(value) != version:
+                return False
+        return True
+
+
 class MulticompartmentConnection(AbstractMulticompartmentConnection):
     # language=rst
     """
     Specifies synapses between one or two populations of neurons.
     """
+
+    # Simulation time step, set by ``Network.add_connection``.
+    dt = None
+
+    # Set by the ``MCC_`` functions, see ``shapes.base.from_old_arguments``.
+    _old_habits = False
 
     def __init__(
         self,
@@ -513,6 +666,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         manual_update: bool = False,
         traces: bool = False,
         sparse_compute: bool = False,
+        topology: Optional[Topology] = None,
         **kwargs,
     ) -> None:
         # language=rst
@@ -530,36 +684,220 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             weight for source neurons that spiked. A win when few sources are active;
             on CUDA it is applied only for large connections
             (``source.n * target.n >= 4e6``), where the required device sync pays
-            for itself. Ignored otherwise.
+            for itself. Ignored otherwise. Only for the ``Dense`` shape.
+        :param topology: The shape of the connection, from ``bindsnet.network.shapes``;
+            by default ``Dense()``, one weight for every pair of neurons.
         """
 
-        super().__init__(source, target, device, pipeline, **kwargs)
+        if "enforce_polarity" in kwargs:
+            raise TypeError(
+                "enforce_polarity belongs to a feature, not to the connection: "
+                "Weight(..., enforce_polarity=True)"
+            )
+        # The combined features of the last step, see _Fold.
+        self._fold_cache = None
+        super().__init__(source, target, device, pipeline, topology, **kwargs)
+        if sparse_compute:
+            self.sparse_compute = True
         self.traces = traces
         self.manual_update = manual_update
         if self.traces:
             self.activity = None
 
-        self.sparse_compute = sparse_compute
+        # Windows for CSRM targets (see compute_window): recent outputs, or recent
+        # input spikes.
+        self.register_buffer("out_w", None)
+        self.register_buffer("s_w", None)
 
-        # Cached (a_eff, b_sum) for pipelines whose features are all static
-        # (see AbstractFeature.is_static). Invalidated whenever a feature can
-        # change: learning updates, normalize, reset, device/dtype moves.
+    ### What learning rules read ###
+
+    def pre(self, var: str) -> torch.Tensor:
+        # language=rst
+        """
+        Variable ``var`` of the source layer (``"s"``, ``"x"``, ...), one row per sample,
+        in the form in which the shape's ``corr`` takes it.
+        """
+        return self.topology.layout(getattr(self.source, var))
+
+    def post(self, var: str) -> torch.Tensor:
+        # language=rst
+        """
+        Variable ``var`` of the target layer, likewise.
+        """
+        return self.topology.layout(getattr(self.target, var))
+
+    ### The names of the older connection classes, over the first ``Weight`` feature ###
+
+    def __setattr__(self, name, value) -> None:
+        # ``Module`` would register an assigned Parameter past the property.
+        if isinstance(getattr(type(self), name, None), property):
+            object.__setattr__(self, name, value)
+        else:
+            super().__setattr__(name, value)
+
+    @property
+    def _weight(self):
+        from bindsnet.network.topology_features import Weight
+
+        return next((f for f in self.pipeline if isinstance(f, Weight)), None)
+
+    def _get_weight(self):
+        weight = self._weight
+        if weight is None:
+            raise AttributeError("this connection has no Weight feature")
+        return weight
+
+    @property
+    def w(self) -> torch.Tensor:
+        # language=rst
+        """
+        The tensor of the ``Weight`` feature. For a sparse weight that the batch shares,
+        the ``[source, target]`` matrix over the same stored numbers, to read only.
+        Assigning copies into the feature. If a sparse matrix that is assigned stores
+        other weights than before, the learning rule starts afresh, because it holds one
+        number per stored weight.
+        """
+        value = self._get_weight().value
+        if not value.is_sparse or len(value) > 1:
+            return value
+        matrix = _matrix(value)
+        # A gradient would not pass through the class.
+        return matrix if matrix.requires_grad else _ReadOnly.of(matrix, self, value)
+
+    @w.setter
+    def w(self, new: torch.Tensor) -> None:
+        weight = self._get_weight()
+        value, moved = weight.value, False
+        if new is value:  # ``conn.w -= x`` has already written in place
+            return
+        if value.is_sparse:
+            new = new if new.is_sparse else new.to_sparse()
+            new = new.unsqueeze(0) if new.dim() < value.dim() else new
+            new = new.coalesce().to(value.device)
+            moved = not torch.equal(new._indices(), value._indices())
+        if new.shape != value.shape:
+            raise ValueError(
+                f"w has shape {tuple(value.shape)}, not {tuple(new.shape)}"
+            )
+        with torch.no_grad():
+            value.copy_(new)
+        self._fold_cache = None
+        if moved:
+            weight.learning_rule.reset_state_variables()
+
+    @property
+    def _target_bias(self):
+        from bindsnet.network.topology_features import Bias
+
+        shape = self.topology.bias_shape
+        return next(
+            (
+                f
+                for f in self.pipeline
+                if isinstance(f, Bias) and f.value.shape == shape
+            ),
+            None,
+        )
+
+    @property
+    def b(self) -> Optional[torch.Tensor]:
+        # language=rst
+        """
+        The value of the ``Bias`` feature that has one number per target; None without.
+        """
+        self._get_weight()
+        bias = self._target_bias
+        return None if bias is None else bias.value
+
+    @b.setter
+    def b(self, new: torch.Tensor) -> None:
+        b = self.b
+        if new is b:  # ``conn.b += x`` has already written in place
+            return
+        if b is None:
+            raise AttributeError(
+                "this connection has no bias per target: build it with a Bias feature"
+            )
+        if new.shape != b.shape:
+            raise ValueError(f"b has shape {tuple(b.shape)}, not {tuple(new.shape)}")
+        with torch.no_grad():
+            b.copy_(new)
         self._fold_cache = None
 
-        # Window of recent outputs for CSRM targets (see compute_window).
-        self.register_buffer("out_w", None)
+    @property
+    def wmin(self) -> Union[float, torch.Tensor]:
+        # language=rst
+        """
+        Lower end of the weight's range, a number or a tensor as it was given.
+        """
+        return self._limit(0)
 
-    # Pipeline features are not submodules, so their values are saved and
-    # loaded here, under "<prefix>feature.<feature name>".
-    def _feature_values(self):
-        # (key, tensor, feature, extra-state name or None) for every saved tensor.
-        for f in self.pipeline:
-            value = getattr(f, "value", None)  # sub-features have no value
-            if isinstance(value, torch.Tensor):
-                yield f"feature.{f.name}", value, f, None
-                extra = getattr(f, "extra_state_tensors", None)
-                for name, t in (extra() if extra else {}).items():
-                    yield f"feature.{f.name}.{name}", t, f, name
+    @wmin.setter
+    def wmin(self, low) -> None:
+        self._set_limit(0, low)
+
+    def _limit(self, i: int) -> Union[float, torch.Tensor]:
+        r = self._get_weight().range[i]
+        return (-np.inf, np.inf)[i] if r is None else r
+
+    def _set_limit(self, i: int, new) -> None:
+        weight = self._get_weight()
+        if isinstance(new, (torch.Tensor, np.ndarray)):
+            new = torch.as_tensor(new, device=weight.value.device)
+        weight.range = [new if j == i else r for j, r in enumerate(weight.range)]
+
+    @property
+    def wmax(self) -> Union[float, torch.Tensor]:
+        # language=rst
+        """
+        Upper end of the weight's range, likewise.
+        """
+        return self._limit(1)
+
+    @wmax.setter
+    def wmax(self, high) -> None:
+        self._set_limit(1, high)
+
+    @property
+    def norm(self) -> Optional[Union[float, torch.Tensor]]:
+        # language=rst
+        """
+        What ``normalize`` makes the absolute weights of a target sum to.
+        """
+        return self._get_weight().norm
+
+    @norm.setter
+    def norm(self, norm) -> None:
+        self._get_weight().norm = norm
+
+    @property
+    def update_rule(self):
+        # language=rst
+        """
+        The learning rule of the ``Weight`` feature.
+        """
+        return self._get_weight().learning_rule
+
+    @property
+    def sparse_compute(self) -> bool:
+        # language=rst
+        """
+        Whether only the weights of source neurons that spiked are read, see ``Dense``.
+        """
+        return getattr(self.topology, "sparse_compute", False)
+
+    @sparse_compute.setter
+    def sparse_compute(self, on: bool) -> None:
+        if not isinstance(self.topology, Dense):
+            raise ValueError("sparse_compute works only on the Dense shape")
+        self.topology.sparse_compute = on
+
+    ### Saving and loading ###
+
+    # Pipeline features are not submodules, so their values are saved and loaded here,
+    # under "<prefix>feature.<feature name>". Behind a dot follow the feature's other
+    # state, its sign per source neuron ("positive") and the state of its learning rule
+    # ("rule.<x>"). The shape's own state is under "<prefix>topology.<x>".
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         super()._save_to_state_dict(destination, prefix, keep_vars)
@@ -569,7 +907,25 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             raise ValueError(
                 f"pipeline feature names must be unique to save the state: {repeated}"
             )
-        for key, value, _, _ in self._feature_values():
+        saved = {}
+        for f in self.pipeline:
+            value = getattr(f, "value", None)  # sub-features have no value
+            if not isinstance(value, torch.Tensor):
+                continue
+            key = f"feature.{f.name}"
+            saved[key] = value
+            extra = getattr(f, "extra_state_tensors", dict)()
+            saved.update({f"{key}.{k}": v for k, v in extra.items()})
+            if getattr(f, "positive", None) is not None:
+                saved[f"{key}.positive"] = f.positive
+            rule = getattr(f, "learning_rule", None)
+            if getattr(rule, "state", ()):
+                state = rule.state_tensors()
+                saved.update({f"{key}.rule.{k}": v for k, v in state.items()})
+        for name in self.topology.state:
+            if getattr(self.topology, name) is not None:
+                saved[f"topology.{name}"] = getattr(self.topology, name)
+        for key, value in saved.items():
             destination[prefix + key] = value if keep_vars else value.detach()
 
     def _load_from_state_dict(
@@ -582,47 +938,61 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         unexpected_keys,
         error_msgs,
     ):
+        self._rename_old_keys(state_dict, prefix, error_msgs)
         _load_window(self, state_dict, prefix, "out_w")
-        loaded, extras = set(), {}
-        for key, value, feature, extra in list(self._feature_values()):
-            key = prefix + key
-            if key not in state_dict:
-                if strict:
-                    missing_keys.append(key)
+        _load_window(self, state_dict, prefix, "s_w")
+        loaded = set()
+
+        def take(key, missing=True):
+            if key in state_dict:
+                loaded.add(key)
+                return state_dict[key]
+            if strict and missing:
+                missing_keys.append(key)
+            return None
+
+        for f in self.pipeline:
+            value = getattr(f, "value", None)
+            if not isinstance(value, torch.Tensor):
                 continue
-            saved = state_dict[key]
-            loaded.add(key)
-            if (
-                extra is None
-                and saved.is_sparse
-                and value.is_sparse
-                and saved.dim() == value.dim() == 3
-                and saved.shape[1:] == value.shape[1:]
-                and saved.size(0) != value.size(0)
-            ):
-                # Another number of copies: up to 0.3.5 a sparse value was saved once
-                # per sample. Copies that are equal, up to the rounding of their
-                # normalization, become the shared one. Others are kept.
-                copies = saved.to_dense()
-                if torch.allclose(copies, copies[:1].expand_as(copies)):
-                    copies = copies[:1]
-                # Through ``.data``: rules hold the same tensor.
-                value.data = copies.to(value.device, value.dtype).to_sparse()
-            elif saved.shape != value.shape or saved.is_sparse != value.is_sparse:
-                error_msgs.append(
-                    f"size mismatch for {key}: copying a "
-                    f"{'sparse' if saved.is_sparse else 'dense'} tensor of shape "
-                    f"{tuple(saved.shape)} from checkpoint, the current one is "
-                    f"{'sparse' if value.is_sparse else 'dense'} with shape "
-                    f"{tuple(value.shape)}."
-                )
-            elif extra is None:
-                with torch.no_grad():  # in place: rules hold the same tensor
-                    value.copy_(saved)
-            else:
-                extras.setdefault(feature, {})[extra] = saved
-        for feature, tensors in extras.items():
-            feature.load_extra_state_tensors(tensors)
+            key = f"{prefix}feature.{f.name}"
+            saved = take(key)
+            if saved is not None:
+                self._load_value(f, saved, key, error_msgs)
+            extras = {}
+            for name, now in getattr(f, "extra_state_tensors", dict)().items():
+                t = take(f"{key}.{name}")
+                if t is not None and t.shape != now.shape:
+                    error_msgs.append(
+                        f"size mismatch for {key}.{name}: the checkpoint has shape "
+                        f"{tuple(t.shape)}, the current one {tuple(now.shape)}."
+                    )
+                elif t is not None:
+                    extras[name] = t
+            if extras:
+                f.load_extra_state_tensors(extras)
+            if saved is None:
+                continue
+            # The signs and the rule state of a file belong to its own options. A
+            # network with another rule, or none, takes only the weights.
+            positive = take(f"{key}.positive", missing=False)
+            if getattr(f, "positive", None) is not None:
+                # Files from before 0.4.0 have no signs: they follow from the weights.
+                if positive is None:
+                    positive = getattr(f, "enforce_polarity", True)
+                f.fix_signs(self.topology, positive)
+            start = f"{key}.rule."
+            state = {k[len(start) :]: k for k in state_dict if k.startswith(start)}
+            state = {name: take(k) for name, k in state.items()}
+            rule = getattr(f, "learning_rule", None)
+            if getattr(rule, "state", ()):
+                # What a rule had not saved starts afresh.
+                same = set(state) <= set(rule.state)
+                rule.load_state_tensors(state if same else {})
+        for name in self.topology.state:
+            t = take(f"{prefix}topology.{name}")
+            if t is not None:
+                setattr(self.topology, name, t.detach().clone().to(self.device))
         self._fold_cache = None
         super()._load_from_state_dict(
             state_dict,
@@ -635,6 +1005,114 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         )
         unexpected_keys[:] = [k for k in unexpected_keys if k not in loaded]
 
+    @staticmethod
+    def _load_value(feature, saved, key, error_msgs) -> None:
+        value = feature.value
+        if value.is_sparse and not saved.is_sparse and saved.shape == value.shape[1:]:
+            # Up to 0.3.5 ``sparse=True`` without a value was ignored. Such a feature
+            # stores every weight.
+            if value._nnz() == value.numel():
+                saved = torch.sparse_coo_tensor(
+                    value._indices(),
+                    saved.flatten().to(value.device),
+                    value.shape,
+                    check_invariants=False,
+                    is_coalesced=True,
+                )
+        if (
+            saved.is_sparse
+            and value.is_sparse
+            and saved.dim() == value.dim() == 3
+            and saved.shape[1:] == value.shape[1:]
+            and saved.size(0) != value.size(0)
+        ):
+            # Another number of copies: up to 0.3.5 a sparse value was saved once per
+            # sample. Copies that are equal, up to the rounding of their normalization,
+            # become the shared one. Others are kept.
+            copies = saved.to_dense()
+            if torch.allclose(copies, copies[:1].expand_as(copies)):
+                copies = copies[:1]
+            _write_data(value, copies.to(value.device, value.dtype).to_sparse())
+        elif saved.shape != value.shape or saved.is_sparse != value.is_sparse:
+            error_msgs.append(
+                f"size mismatch for {key}: copying a "
+                f"{'sparse' if saved.is_sparse else 'dense'} tensor of shape "
+                f"{tuple(saved.shape)} from checkpoint, the current one is "
+                f"{'sparse' if value.is_sparse else 'dense'} with shape "
+                f"{tuple(value.shape)}."
+            )
+        else:
+            with torch.no_grad():
+                value.copy_(saved)
+
+    def _rename_old_keys(self, state_dict, prefix, error_msgs) -> None:
+        # language=rst
+        """
+        Give the entries of a ``state_dict`` that was saved from one of the older
+        connection classes their present names.
+        """
+        for name in self.topology.state:
+            if prefix + name in state_dict:
+                state_dict[f"{prefix}topology.{name}"] = state_dict.pop(prefix + name)
+        weight = self._weight
+        if weight is None or prefix + "w" not in state_dict:
+            return
+        key = f"{prefix}feature.{weight.name}"
+        w = state_dict.pop(prefix + "w")
+        # A sparse feature has its number of copies in front.
+        state_dict[key] = w.unsqueeze(0).coalesce() if w.is_sparse else w
+        bounds = list(weight.range)
+        for i, name in enumerate(("wmin", "wmax")):
+            if prefix + name in state_dict:
+                r = state_dict.pop(prefix + name)
+                bounds[i] = r.item() if r.numel() == 1 else r.to(weight.value.device)
+        weight.range = bounds
+        if prefix + "Dales_rule" in state_dict:
+            state_dict[f"{key}.positive"] = state_dict.pop(prefix + "Dales_rule")
+        b = state_dict.pop(prefix + "b", None)
+        if b is not None:
+            bias = self._target_bias
+            if bias is not None:
+                state_dict[f"{prefix}feature.{bias.name}"] = b
+            elif b.any():
+                error_msgs.append(
+                    f"{prefix}b: the checkpoint has a bias per target neuron, this "
+                    "connection has none; build it with b=... or a Bias feature"
+                )
+
+    def __setstate__(self, state) -> None:
+        super().__setstate__(state)
+        self.__dict__["_fold_cache"] = None
+        for f in self.pipeline:
+            if getattr(f, "connection", f) is None:
+                f.connection = self
+        if "topology" in self.__dict__:
+            return
+        # Pickled by 0.3.5: no shape, no window of spikes, and features that knew neither
+        # their connection nor, once built, their range.
+        shape = Dense(self.__dict__.pop("sparse_compute", False))
+        shape.bind(self.source, self.target)
+        shape.connected = True
+        self.topology = shape
+        self.register_buffer("s_w", None)
+        for f in self.pipeline:
+            rule = getattr(f, "learning_rule", None)
+            if rule is None:  # a sub-feature
+                continue
+            f._shape = shape
+            if "range" not in f.__dict__:
+                held = getattr(rule, "feature", None)
+                # A ``NoOp`` held no limits, and is tied to ``f`` again by now.
+                none = held is None or held is f
+                f.range = [-np.inf, np.inf] if none else list(held.range)
+            rule.feature = None if f.parent_feature is not None else f
+            if rule.feature is not None:
+                rule._adopt_old_state()
+            if getattr(rule, "enforce_polarity", False):
+                f.fix_signs(shape)
+
+    ### A step ###
+
     def _apply(self, fn, recurse=True):
         self._fold_cache = None
         return super()._apply(fn, recurse)
@@ -644,104 +1122,130 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         """
         Direct incoming spikes through the connection's feature pipeline.
 
-        Each feature's ``compute`` returns its ``[source.n, target.n]`` value; how
-        it folds is set by the feature's ``op`` (``"mul"`` default, ``"add"``,
-        ``"sub"``). Folding the recurrence (start ``A = 1``, ``B = 0``):
+        Each feature's ``compute`` returns a value in the form of the weights
+        (``topology.param_shape``); how it folds is set by the feature's ``op``
+        (``"mul"`` default, ``"add"``, ``"sub"``). Folding the recurrence (start
+        ``A = 1``, ``B = 0``):
 
         * ``mul`` factor ``a``: ``A <- a * A`` and ``B <- a * B``
         * ``add`` term  ``b``: ``B <- B + b``
         * ``sub`` term  ``b``: ``B <- B - b``
 
-        ``B`` stays ``None`` (unallocated) unless an additive feature is present,
-        so a purely multiplicative pipeline is exactly the single ``s @ A`` matmul.
+        ``B`` stays ``None`` (unallocated) unless an additive feature is present, so a
+        purely multiplicative pipeline is exactly the shape's product of ``s`` and ``A``.
 
         :param s: Incoming spikes, shape ``[batch, *source.shape]``.
         :return: Post-synaptic input, shape ``[batch, *target.shape]``.
         """
-        s = s.view(s.size(0), self.source.n)
-
-        deferred = None
-        if self._fold_cache is not None:
-            a_eff, b_sum = self._fold_cache
-        else:
-            # running product of multiplicative factors, [source.n, target.n]
-            a_eff = None
-            # running additive offset, [source.n, target.n]; None while still zero
-            b_eff = None
-            for f in self.pipeline:
-                factor = f.compute(s)
-                # Compute-time side effects (e.g. per-time-step weight
-                # normalization) run after the fold has consumed this value.
-                d = getattr(f, "defer", None)
-                if d is not None:
-                    deferred = [d] if deferred is None else deferred + [d]
-                if factor is None:
-                    # Side-effect-only pipeline entries (sub-features) fold as identity.
-                    continue
-                if isinstance(factor, torch.Tensor) and factor.is_sparse:
-                    # Sparse feature values have shape [copies, src, tgt]. One copy,
-                    # shared by the batch, densifies to the fold's [src, tgt] shape;
-                    # one per sample stays [batch, src, tgt] and is applied per
-                    # sample below.
-                    factor = factor.to_dense()
-                    if factor.size(0) == 1:
-                        factor = factor.view(self.source.n, self.target.n)
-                op = getattr(f, "op", "mul")
-                if op == "mul":
-                    a_eff = factor if a_eff is None else a_eff * factor
-                    if b_eff is not None:
-                        b_eff = b_eff * factor
-                else:  # additive contribution: "add" -> +factor, "sub" -> -factor
-                    term = factor if op == "add" else -factor
-                    b_eff = term if b_eff is None else b_eff + term
-
-            if a_eff is None:
-                # Degenerate pipeline with no multiplicative feature: every source
-                # neuron contributes with unit weight.
-                a_eff = torch.ones(self.source.n, self.target.n, device=s.device)
-            if not torch.is_floating_point(a_eff):
-                a_eff = a_eff.float()
-
-            # Additive terms apply to every synapse regardless of spikes, so
-            # their contribution is the source-sum, a constant [target.n] row.
-            b_sum = b_eff.sum(dim=-2) if b_eff is not None else None
-
-            if all(getattr(f, "is_static", True) for f in self.pipeline):
-                self._fold_cache = (a_eff, b_sum)
-
-        # The gather pays for its ``nonzero()`` only where that sync is expensive
-        # relative to the matmul: on CUDA it needs a large weight matrix to win;
-        # on CPU there is no device sync, so it helps even at small sizes.
-        use_gather = self.sparse_compute and (
-            not a_eff.is_cuda or self.source.n * self.target.n >= 4_000_000
-        )
-        if a_eff.dim() == 3:  # one weight copy per sample (sparse, batch > 1)
-            out = torch.bmm(s.unsqueeze(1).to(a_eff.dtype), a_eff).squeeze(1)
-        elif use_gather:
-            # Read only the rows of A for source neurons that spiked this step
-            # (numerically identical; faster only when few are active).
-            active = s.any(dim=0).nonzero(as_tuple=False).squeeze(1)
-            if active.numel() == 0:
-                out = torch.zeros(
-                    s.size(0), a_eff.size(-1), device=a_eff.device, dtype=a_eff.dtype
-                )
-            else:
-                out = s[:, active].to(a_eff.dtype) @ a_eff.index_select(0, active)
-        else:
-            out = s.to(a_eff.dtype) @ a_eff
-
-        if b_sum is not None:
-            out = out + b_sum
-
-        if deferred is not None:
-            for fn in deferred:
-                fn()
-
+        fold = self._fold_cache
+        if fold is None or not fold.fresh(self.pipeline):
+            fold = self._fold(s.flatten(1))
+        out = self._output(s, fold)
+        for fn in fold.deferred:
+            fn()
         if self.traces:
             self.activity = out
-        if out.size() != torch.Size([s.size(0), *self.target.shape]):
+        if out.dim() - 1 != len(self.target.shape):
             return out.view(s.size(0), *self.target.shape)
         return out
+
+    def _output(self, s: torch.Tensor, fold: _Fold) -> torch.Tensor:
+        # ``[batch, target.n]``
+        if fold.averaged:
+            out = mean_per_sample(s) * fold.a
+        else:
+            out = self.topology.apply(s, fold.a, fold.bias)
+        out = out if fold.offset is None else out + fold.offset
+        if len(out) != len(s):
+            raise ValueError(
+                f"a feature has values for {len(out)} samples, the batch has {len(s)}"
+            )
+        return out
+
+    def _fold(self, s: torch.Tensor) -> _Fold:
+        # language=rst
+        """
+        Combine the features into one set of effective weights, and keep it for the
+        next steps if every feature is constant.
+
+        :param s: Incoming spikes, ``[batch, source.n]``.
+        """
+        topology, shape = self.topology, self.topology.param_shape
+        a = b = bias = None  # A and B of compute(), and an offset given per target
+        deferred, made_from, constant = (), [], True
+        averaged = may_learn = False
+        for f in self.pipeline:
+            factor = f.compute(s)
+            # Side effects of a step (weight normalization at every time step) run
+            # after the output is computed.
+            d = getattr(f, "defer", None)
+            if d is not None:
+                deferred += (d,)
+            # What a method that was replaced on the object does is not known.
+            own = vars(f).keys() & {"compute", "update"}
+            if getattr(f, "is_static", True) and not own:
+                value = getattr(f, "value", None)
+                count = change_count(value) if isinstance(value, torch.Tensor) else None
+                if value is not None:
+                    made_from.append((f, value, count))
+                may_learn = may_learn or count is None
+                may_learn = may_learn or getattr(f, "_may_learn", lambda: True)()
+            else:
+                constant = False
+            op = getattr(f, "op", "mul")
+            averaged = averaged or op == "mean"
+            if factor is None:  # sub-features only have side effects
+                continue
+            if isinstance(factor, torch.Tensor) and factor.is_sparse:
+                # ``[copies, source, target]``: one copy, shared by the batch, becomes
+                # a matrix; one per sample is applied per sample.
+                one = factor.size(0) == 1
+                if one and len(self.pipeline) == 1 and factor.numel() > LARGEST_DENSE:
+                    factor = _matrix(factor)
+                else:
+                    factor = factor.to_dense()
+                    factor = factor.view(shape) if one else factor
+            if op == "mul":
+                a = factor if a is None else a * factor
+                if b is not None:
+                    b = b * factor
+            else:
+                term = factor if op == "add" else -factor
+                if getattr(f, "per_target", False):
+                    bias = term if bias is None else bias + term
+                else:
+                    b = term if b is None else b + term
+        # A feature may give a number; without any factor every weight is 1.
+        a = 1.0 if a is None else a
+        a = a if isinstance(a, torch.Tensor) else torch.tensor(float(a)).to(s.device)
+        a = spread(a, shape)
+        if not a.is_floating_point():
+            a = a.float()
+        if b is not None and not isinstance(b, torch.Tensor):
+            b = torch.tensor(float(b)).to(s.device)
+        offset = None if b is None else topology.offset(b)
+        if averaged:
+            if bias is not None:
+                silence = torch.zeros(1, *self.source.shape, device=a.device)
+                nothing = torch.zeros(shape, device=a.device, dtype=a.dtype)
+                shown = topology.apply(silence, nothing, bias)
+                offset, bias = shown if offset is None else offset + shown, None
+            a = topology.offset(a)
+        if len(made_from) == 1 and a is made_from[0][1]:
+            # One weight and nothing else: ``a`` is its own tensor, which shows a change
+            # in place by itself.
+            made_from = [(*made_from[0][:2], None)]
+            if len(self.pipeline) == 1:
+                may_learn = not self.pipeline[0].value_only
+        # A gradient passes back through a graph once, so a new one after each step.
+        for x in (a, bias, offset):
+            may_learn = may_learn or (x is not None and x.grad_fn is not None)
+        fold = _Fold()
+        fold.pipeline = self.pipeline[:]  # a list or a tuple, as it was given
+        fold.a, fold.bias, fold.offset, fold.averaged = a, bias, offset, averaged
+        fold.deferred, fold.made_from, fold.may_learn = deferred, made_from, may_learn
+        self.__dict__["_fold_cache"] = fold if constant else None
+        return fold
 
     def compute_window(self, s: torch.Tensor) -> torch.Tensor:
         # language=rst
@@ -750,40 +1254,72 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         outputs of :meth:`compute`, newest last, shape
         ``[batch, window, *target.shape]``. The pipeline runs once per step, on that
         step's spikes, so features with state advance once per step. Each past
-        output keeps the weights of its own step (``Connection.compute_window``
-        applies the current weights to past spikes instead; with static weights the
-        two agree).
+        output keeps the weights of its own step. A connection made by an ``MCC_``
+        function applies the current weights to past spikes instead, as
+        ``Connection.compute_window`` does; with static weights the two agree.
 
         :param s: Incoming spikes, shape ``[batch, *source.shape]``.
         """
-        out = self.compute(s)
-        if self.out_w is None or self.out_w.size(0) != s.size(0):
-            self.out_w = torch.zeros(
+        name = "s_w" if self._old_habits else "out_w"
+        new = s if self._old_habits else self.compute(s)
+        past = getattr(self, name)
+        if past is None or past.size(0) != s.size(0):
+            past = torch.zeros(
                 s.size(0),
                 self.target.res_window_size,
-                *self.target.shape,
-                device=out.device,
-                dtype=out.dtype,
+                *new.shape[1:],
+                device=new.device,
+                dtype=new.dtype,
             )
-        self.out_w = torch.cat((self.out_w[:, 1:], out[:, None]), 1)
-        return self.out_w
+        past = torch.cat((past[:, 1:], new[:, None]), 1)
+        setattr(self, name, past)
+        if not self._old_habits:
+            return past
 
-    def update(self, **kwargs) -> None:
+        fold = self._fold_cache
+        if fold is None or not fold.fresh(self.pipeline):
+            fold = self._fold(s.flatten(1))
+        if fold.offset is None and fold.a.dim() == len(self.topology.param_shape):
+            out = self._output(past.flatten(0, 1), fold).view(*past.shape[:2], -1)
+        else:  # weights or offsets that may differ per sample
+            out = torch.stack([self._output(p, fold) for p in past.unbind(1)], 1)
+        for fn in fold.deferred:
+            fn()
+        if self.traces:
+            self.activity = out[:, -1]
+        return out.view(*past.shape[:2], *self.target.shape)
+
+    def update(self, mask: Optional[torch.Tensor] = None, **kwargs) -> None:
         # language=rst
         """
         Compute connection's update rule.
+
+        :param mask: Bool tensor in the form of the weights: where it is :code:`True`,
+            the weight becomes 0, also without learning.
+
+        Keyword arguments:
+
+        :param bool learning: Whether to allow connection updates.
         """
-        learning = kwargs.get("learning", False)
-        if learning and not self.manual_update:
+        if kwargs.get("learning", self._old_habits) and not self.manual_update:
             # Pipeline learning. A feature driven by an ``Updating`` sub-feature
             # learns when that entry runs, so it is not updated a second time here.
-            self._fold_cache = None
             driven = [
                 f.parent for f in self.pipeline if getattr(f, "drives_update", False)
             ]
             for f in self.pipeline:
                 if not any(f is d for d in driven):
                     f.update(**kwargs)
+            if self._fold_cache is not None and self._fold_cache.may_learn:
+                # ``Module.__setattr__`` takes ten times as long, at every step.
+                self.__dict__["_fold_cache"] = None
+        if mask is not None:
+            weight = self._weight
+            if weight is None:
+                raise ValueError("a mask needs a connection with a Weight feature")
+            weight.mask_(mask)
+            # A tensor made in inference mode does not count its changes.
+            self.__dict__["_fold_cache"] = None
 
     def normalize(self) -> None:
         # language=rst
@@ -793,6 +1329,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         # Normalize pipeline features
         self._fold_cache = None
         for f in self.pipeline:
+            vars(f).pop("_bounds", None)  # a limit may be changed through ``.data``
             f.normalize()
 
     def reset_state_variables(self) -> None:
@@ -803,9 +1340,12 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         super().reset_state_variables()
 
         self._fold_cache = None
-        self.out_w = None
+        self.out_w = self.s_w = None
         for f in self.pipeline:
             f.reset_state_variables()
+        for name in self.topology.state:
+            if getattr(self.topology, name) is not None:
+                getattr(self.topology, name).zero_()
 
 
 class Conv1dConnection(AbstractConnection):

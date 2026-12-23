@@ -132,6 +132,10 @@ class NetworkMonitor(AbstractMonitor):
     Record state variables of all layers and connections.
     """
 
+    # Whether ``state_vars`` was left out. (True for monitors pickled before 0.4.0, when
+    # a ``MulticompartmentConnection`` had no ``w``.)
+    _default_vars = True
+
     def __init__(
         self,
         network: "Network",
@@ -148,11 +152,14 @@ class NetworkMonitor(AbstractMonitor):
         :param layers: Layers to record state variables from.
         :param connections: Connections to record state variables from.
         :param state_vars: List of strings indicating names of state variables to
-            record.
+            record. By default ``("v", "s", "w")``, without the weights of a
+            ``MulticompartmentConnection`` that was not made by an ``MCC_`` function:
+            name ``"w"`` to record these too.
         :param time: If not ``None``, pre-allocate memory for state variable recording.
         """
         super().__init__()
 
+        self._default_vars = state_vars is None
         self.network = network
         self.layers = layers if layers is not None else list(self.network.layers.keys())
         self.connections = (
@@ -177,7 +184,7 @@ class NetworkMonitor(AbstractMonitor):
                         self.recording[l][v] = torch.Tensor()
 
                 for c in self.connections:
-                    if hasattr(self.network.connections[c], v):
+                    if self._records(self.network.connections[c], v):
                         self.recording[c][v] = torch.Tensor()
 
         # If simulation time is specified, pre-allocate recordings in memory for speed.
@@ -190,10 +197,25 @@ class NetworkMonitor(AbstractMonitor):
                         )
 
                 for c in self.connections:
-                    if hasattr(self.network.connections[c], v):
+                    if self._records(self.network.connections[c], v):
                         self.recording[c][v] = torch.zeros(
                             self.time, *getattr(self.network.connections[c], v).size()
                         )
+
+    def _of_connection(self, c, v: str) -> torch.Tensor:
+        # Recorded dense: torch cannot add a sparse step to the recording.
+        data = getattr(self.network.connections[c], v)
+        return (data.to_dense() if data.is_sparse else data).unsqueeze(0)
+
+    def _records(self, connection, v: str) -> bool:
+        # The weights at every step cost memory and time: those of the older classes, and
+        # of the ``MCC_`` functions that replace them, are recorded as ever; those of
+        # other multicompartment connections only when asked for.
+        if v == "w" and self._default_vars:
+            if not getattr(connection, "_old_habits", True):
+                return False
+        # ``b`` is None for good, ``activity`` only until the first step.
+        return hasattr(connection, v) and not (v == "b" and connection.b is None)
 
     def get(
         self,
@@ -233,8 +255,8 @@ class NetworkMonitor(AbstractMonitor):
                         )
 
                 for c in self.connections:
-                    if hasattr(self.network.connections[c], v):
-                        data = getattr(self.network.connections[c], v).unsqueeze(0)
+                    if v in self.recording[c]:
+                        data = self._of_connection(c, v)
                         self.recording[c][v] = torch.cat(
                             (self.recording[c][v], data), 0
                         )
@@ -249,8 +271,8 @@ class NetworkMonitor(AbstractMonitor):
                         )
 
                 for c in self.connections:
-                    if hasattr(self.network.connections[c], v):
-                        data = getattr(self.network.connections[c], v).unsqueeze(0)
+                    if v in self.recording[c]:
+                        data = self._of_connection(c, v)
                         self.recording[c][v] = torch.cat(
                             (self.recording[c][v][1:].type(data.type()), data), 0
                         )
@@ -312,7 +334,7 @@ class NetworkMonitor(AbstractMonitor):
                         self.recording[l][v] = torch.Tensor()
 
                 for c in self.connections:
-                    if hasattr(self.network.connections[c], v):
+                    if self._records(self.network.connections[c], v):
                         self.recording[c][v] = torch.Tensor()
 
         # If simulation time is specified, pre-allocate recordings in memory for speed.
@@ -325,7 +347,7 @@ class NetworkMonitor(AbstractMonitor):
                         )
 
                 for c in self.connections:
-                    if hasattr(self.network.connections[c], v):
+                    if self._records(self.network.connections[c], v):
                         self.recording[c][v] = torch.zeros(
                             self.time, *getattr(self.network.connections[c], v).size()
                         )

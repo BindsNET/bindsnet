@@ -24,6 +24,7 @@ import bindsnet.learning.reward as reward
 import bindsnet.models as models
 import bindsnet.network.monitors as monitors
 import bindsnet.network.nodes as nodes
+import bindsnet.network.shapes as shapes
 import bindsnet.network.topology as topology
 import bindsnet.network.topology_features as tf
 from bindsnet.network import Network
@@ -53,6 +54,12 @@ CONNECTION_CLASSES = {
 RULE_CLASSES = _public_classes(learning, learning.LearningRule)
 MCC_RULE_CLASSES = _public_classes(mcc_learning, mcc_learning.MCC_LearningRule)
 MODEL_CLASSES = _public_classes(models, Network)
+SHAPE_CLASSES = _public_classes(shapes, shapes.Topology)
+MCC_FUNCTIONS = {
+    name: f
+    for name, f in inspect.getmembers(topology, inspect.isfunction)
+    if name.startswith("MCC_")
+}
 
 
 def _spikes(shape, batch=BATCH, seed=0):
@@ -293,7 +300,7 @@ def test_rule_on_connection(rule_name, conn_name):
 def test_mcc_rule_on_multicompartment_connection(rule_name):
     """Each MCC rule runs on a MulticompartmentConnection Weight and moves it.
 
-    Caught: both ``addmm_`` updates removed from ``MCC_learning.Hebbian._connection_update``.
+    Caught: both ``self.add`` lines removed from ``MCC_learning.Hebbian.update``.
     """
     rule = MCC_RULE_CLASSES[rule_name]
     batch = BATCH
@@ -310,6 +317,60 @@ def test_mcc_rule_on_multicompartment_connection(rule_name):
         assert torch.equal(w1, w0)
     else:
         assert not torch.equal(w1, w0), "weights did not change"
+
+
+# --------------------------------------------------------------------------- #
+# Shapes of a MulticompartmentConnection, through the MCC_ functions          #
+# --------------------------------------------------------------------------- #
+
+# function -> (its shape class, source shape, target shape, keyword arguments).
+MCC_SPECS = {
+    "MCC_Connection": ("Dense", (20,), (10,), {}),
+    "MCC_SparseConnection": ("Dense", (20,), (10,), {}),
+    "MCC_MeanFieldConnection": ("Mean", (20,), (10,), {}),
+}
+
+
+def test_every_shape_and_mcc_function_has_a_spec():
+    """A new shape class or ``MCC_`` function must get an entry in MCC_SPECS.
+
+    Caught: deleting the ``"MCC_MeanFieldConnection"`` entry from MCC_SPECS.
+    """
+    assert set(MCC_FUNCTIONS) == set(MCC_SPECS)
+    assert set(SHAPE_CLASSES) == {spec[0] for spec in MCC_SPECS.values()}
+
+
+@pytest.mark.parametrize("name", sorted(MCC_SPECS))
+@pytest.mark.parametrize("rule_name", sorted(MCC_RULE_CLASSES))
+def test_mcc_rule_on_every_shape(rule_name, name):
+    """Each multicompartment rule runs on each shape and moves its weights, or the shape
+    refuses it when the connection is built.
+
+    Caught: ``learns = False`` removed from ``Mean``; the ``w.add_`` of the sparse branch
+    removed from ``Dense.add_corr_``.
+    """
+    shape_name, src_shape, tgt_shape, kwargs = MCC_SPECS[name]
+    torch.manual_seed(0)
+    net = Network(dt=1.0, batch_size=BATCH)
+    src = nodes.Input(shape=src_shape, traces=True)
+    tgt = nodes.LIFNodes(shape=tgt_shape, traces=True, thresh=-60.0)
+    net.add_layer(src, name="in")
+    net.add_layer(tgt, name="out")
+    rule = MCC_RULE_CLASSES[rule_name]
+    kwargs = {"nu": (1e-2, 1e-2), "wmin": 0.0, "wmax": 1.0, **kwargs}
+    if rule_name != "NoOp" and not SHAPE_CLASSES[shape_name].learns:
+        with pytest.raises(ValueError, match="no learning rule works"):
+            MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
+        return
+    conn = MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
+    assert type(conn.topology) is SHAPE_CLASSES[shape_name]
+    net.add_connection(conn, source="in", target="out")
+    w0 = _weights(conn).clone()
+    net.run(inputs={"in": _spikes(src_shape)}, time=STEPS, reward=1.0)
+    _check_layers(net)
+    w1 = _weights(conn)
+    assert w1.shape == w0.shape and torch.isfinite(w1).all()
+    assert torch.equal(w1, w0) == (rule_name == "NoOp")
 
 
 # --------------------------------------------------------------------------- #

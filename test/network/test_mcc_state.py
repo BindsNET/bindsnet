@@ -368,11 +368,14 @@ def test_load_sparse_probability_saved_with_one_copy_per_sample():
 
 
 def test_load_still_rejects_other_sparse_shapes():
-    """Only the number of copies may differ.
+    """Only the number of copies may differ, and a dense matrix loads only if every
+    weight is stored.
 
-    Caught: adopting any saved shape.
+    Caught: adopting any saved shape; loading any dense matrix.
     """
-    net, _ = _sparse_net(torch.rand(6, 4), 2)
+    start = torch.rand(6, 4)
+    start[2, 1] = 0
+    net, _ = _sparse_net(start, 2)
     state = net.state_dict()
     for wrong in (torch.rand(2, 6, 5).to_sparse(), torch.rand(6, 4)):
         state["in_to_out.feature.w"] = wrong

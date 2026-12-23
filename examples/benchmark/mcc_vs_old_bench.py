@@ -59,7 +59,9 @@ def workloads(devices, batches):
                         impls.append("mcc_one_copy")
                     for impl in impls:
                         out.append(dict(shape=shape, rule=rule, impl=impl, batch=b))
-            for impl in ("old", "mcc_meanfield_feature", "mcc_meanfield_weight"):
+            # "mcc" is the twin of the old class; the other two are the ``MeanField``
+            # feature, which sums the weights of a target, and a plain weight of w / n.
+            for impl in ("old", "mcc", "mcc_meanfield_feature", "mcc_meanfield_weight"):
                 out.append(dict(shape="meanfield", rule="none", impl=impl, batch=b))
             for shape, rule in (
                 ("conv1d", "PostPre"),
@@ -142,6 +144,8 @@ def build(w):
             }[w["shape"]]
             wv = w0[0] if w["shape"] == "meanfield" else w0
             conn = cls(src, tgt, w=wv, **bounds, **learn)
+        elif (w["shape"], w["impl"]) == ("meanfield", "mcc"):
+            conn = T.MCC_MeanFieldConnection(src, tgt, w=w0[0], **bounds)
         else:
             kw = dict(range=[0.0, 1.0])
             if new_rule is not None:

@@ -76,15 +76,19 @@ For example, the :code:`Connection` and :code:`LocalConnection` objects rely on 
 of a private method, :code:`_connection_update`, whereas the :code:`Conv2dConnection` object
 uses the :code:`_conv2d_connection_update` version.
 
-If using a MulticompartmentConneciton, you can add a learning rule to a specific feature. Note that only
-:code:`NoOp`, :code:`PostPre`, :code:`MSTDP`, :code:`MSTDPET` are supported, and located at 
-bindsnet.learning.MCC_learning. Below is an example of how to apply a PostPre learning rule to a weight function.
+If using a MulticompartmentConnection, you can add a learning rule to a specific feature. The rules
+:code:`NoOp`, :code:`PostPre`, :code:`Hebbian`, :code:`DiehlAndCook`, :code:`MSTDP` and :code:`MSTDPET` are in
+bindsnet.learning.MCC_learning. To write your own, subclass :code:`MCC_LearningRule` in that module; the end of
+:code:`bindsnet/learning/README.md` shows how. Below is an example of how to apply a PostPre learning rule to a weight function.
 Note that the bias does not have a learning rule, so it will remain static.
 
 .. code-block:: python
 
+    import torch
+
     from bindsnet.network.nodes import Input, LIFNodes
     from bindsnet.network.topology import MulticompartmentConnection
+    from bindsnet.network.topology_features import Bias, Weight
     from bindsnet.learning.MCC_learning import PostPre
 
     # Create two populations of neurons, one to act as the "source"
@@ -101,6 +105,6 @@ Note that the bias does not have a learning rule, so it will remain static.
 
     # Connect the two layers.
     connection = MulticompartmentConnection(
-        source=source_layer, target=target_layer,
-        pipeline=[weights, bias])
+        source=source_layer, target=target_layer, device="cpu",
+        pipeline=[weights, bias]
     )

@@ -51,13 +51,24 @@ step against a from-scratch transcription of the paper.
   exception is a CPU run with `MKL_CBWR=COMPATIBLE`, a setting for equal results on all
   x86 processors: there it was up to 5 times larger at batch 64. Do not expect equal
   spikes from the two in a long run; compare averages over seeds.
-- **Reward-rule traces are cleared by a reset but not saved.** Since 0.3.5,
+- **`enforce_polarity` gives each source neuron one sign.** It keeps every source neuron
+  excitatory or inhibitory (Dale's principle). The sign is that of the sum of the
+  neuron's starting weights; a sum of 0 counts as excitatory. Starting weights of the
+  other sign become 0, and no weight crosses 0 while learning. On a convolution the sign
+  is per input channel. With random weights of both signs, each neuron therefore loses
+  the weights on its smaller side. A bool tensor in place of `True` (`True` for
+  excitatory) sets the signs by hand. (Multicompartment features only.)
+- **Learning on a sparse weight changes only stored weights.** On a
+  `MulticompartmentConnection`, a synapse that is missing at the start stays missing.
+  The old `SparseConnection` fills in missing synapses while it learns.
+- **Reward-rule traces are cleared by a reset; the old rules do not save them.** Since 0.3.5,
   `reset_state_variables()` clears the state `MSTDP` (`p_plus`, `p_minus`,
   `eligibility`), `MSTDPET` (the same plus `eligibility_trace`) and `Rmax`
   (`eligibility_trace`) carry across time steps, so a trial after a reset equals a
-  fresh network (`test/regression/test_invariants.py`). These tensors are still not
-  in `state_dict()`: a network reloaded in the middle of a trial restarts them from
-  zero. The CSRM spike windows (`Connection.s_w`, `MulticompartmentConnection.out_w`)
+  fresh network (`test/regression/test_invariants.py`). On the old connections these
+  tensors are not in `state_dict()`: a network reloaded in the middle of a trial restarts
+  them from zero. The rules of a `MulticompartmentConnection` save them, so such a
+  network continues exactly (`test/network/test_shape_dense.py`). The CSRM spike windows (`Connection.s_w`, `MulticompartmentConnection.out_w`)
   and `MulticompartmentConnection` feature values (for example `DiehlAndCook2015`'s
   weights) are saved since 0.3.5.
 
@@ -93,3 +104,35 @@ unchanged.
 
 For any multicompartment `Weight` feature, extra keyword arguments (`x_tar`, `mu`,
 `tc_plus`, ...) are forwarded to its learning rule.
+
+## A rule of your own on a `MulticompartmentConnection`
+
+Write the rule once and it works on every connection shape. Subclass `MCC_LearningRule`
+and define `update`:
+
+```python
+from bindsnet.learning.MCC_learning import MCC_LearningRule
+from bindsnet.network.topology_features import Weight
+
+class SignedPostPre(MCC_LearningRule):
+    """dw = nu_post x_pre s_post - nu_pre s_pre x_post, off while the reward is 0."""
+
+    def update(self, reward=1.0, **kwargs):
+        c = self.connection
+        if reward:
+            self.add(c.pre("s"), c.post("x"), self.nu[0], -1.0)
+            self.add(c.pre("x"), c.post("s"), self.nu[1], 1.0)
+        super().update(**kwargs)  # the decay and the limits
+
+weight = Weight("w", w, range=[0, 1], learning_rule=SignedPostPre, nu=(1e-4, 1e-2))
+```
+
+- `c.pre(name)` and `c.post(name)` give a variable of the source or target layer (`"s"`
+  for spikes, `"x"` for the trace) in the form the shape needs.
+- `self.add(pre, post, rate, sign)` adds `sign * rate * pre * post` at every weight,
+  reduced over the batch.
+- Name what your rule carries from step to step in the class attribute `state`: tensors
+  and numbers. They are then set to 0 by a reset, moved with the network and saved in
+  `state_dict()`. Give a number its start as a class attribute (`strength = 0.0`).
+- `network.run(..., reward=0.5)` reaches `update` as a keyword argument, as does any
+  other keyword.
