@@ -60,11 +60,16 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   sample after runs with more: there a sparse weight, `average_update` and a `reduction`
   of your own learned wrong weights without a message. Affects networks that train on a
   GPU in batches and then go on learning with single samples. The old numbers cannot be
-  restored with an option. The older classes still have this fault with `MSTDP` and
-  `MSTDPET`: `Conv1dConnection`, `Conv2dConnection` and `Conv3dConnection` always,
-  `Connection`, `SparseConnection` and `LocalConnection` with a `reduction` of your own.
-  The weights then take numbers from unrelated GPU memory. To avoid it, call
-  `network.reset_state_variables()` before the run with single samples.
+  restored with an option.
+- `MSTDP` and `MSTDPET` on the older connection classes now stop with an error that names
+  the remedy when the batch size changes between two learning runs without
+  `network.reset_state_variables()`. Before, this raised an error of torch, except on a
+  GPU for a run with one sample after runs with more: there the weights took numbers from
+  unrelated GPU memory, without a message. Affects `Connection`, `SparseConnection` and
+  `LocalConnection` with a `reduction` of your own, and `Conv1dConnection`,
+  `Conv2dConnection` and `Conv3dConnection` if the program had learned with single samples
+  before. Results of such runs are wrong and should be made again, with a reset before the
+  batch size changes.
 - What you change by hand on a multicompartment feature or its learning rule, after the
   connection was built, now reaches the learning. Before, three such changes were ignored
   without a message:

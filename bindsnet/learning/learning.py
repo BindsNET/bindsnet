@@ -104,6 +104,22 @@ def _cached_decay(rule, name: str) -> torch.Tensor:
     return cache[key]
 
 
+def _refuse_other_batch_size(rule) -> None:
+    # language=rst
+    """
+    Raise if the traces are left from a run with another number of samples. On a GPU
+    torch does not always notice: ``torch.bmm`` and a convolution step that cuDNN has
+    planned before then read memory that does not belong to the traces (torch 2.14.1).
+    """
+    traces, batch_size = rule.__dict__.get("p_plus"), rule.source.batch_size
+    if traces is not None and traces.size(0) != batch_size:
+        raise RuntimeError(
+            f"{type(rule).__name__} holds the traces of a run with {traces.size(0)} "
+            f"samples per batch, and this run has {batch_size}: call "
+            "network.reset_state_variables() before learning with another batch size"
+        )
+
+
 def _reward_rates(rule, kwargs: dict, device: torch.device):
     # language=rst
     """
@@ -111,7 +127,11 @@ def _reward_rates(rule, kwargs: dict, device: torch.device):
     rules. The defaults (``1.0`` / ``-1.0``) are allocated once on ``device`` and
     reused, so a run that does not pass ``a_plus``/``a_minus`` no longer copies a
     fresh scalar to the device on every timestep.
+
+    Every update of ``MSTDP`` and ``MSTDPET`` asks for them before it changes a weight,
+    so the traces are checked here.
     """
+    _refuse_other_batch_size(rule)
     cache = rule.__dict__.setdefault("_rate_cache", {})
     if cache.get("device") != device:
         cache["device"] = device
