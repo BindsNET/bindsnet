@@ -204,6 +204,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   that is a number: weights change in the last digits. In a long run a spike can then
   move, and from there the run differs from one made with an older version. A learning
   step is up to 4.4% slower. The old numbers cannot be restored with an option.
+- The multicompartment `MSTDP` and `MSTDPET` stop with an error when `reward` holds
+  numbers for another number of samples than the batch. Before, several rewards for one
+  sample were added up without a message by `MSTDPET`, and by both rules put through a
+  `reduction` of your own. Affects code that gives a run with one sample a reward
+  `[n, 1, 1]` or `[n, *weights]` with n above 1. To get the old numbers, reduce the
+  rewards to one before the run, for example `reward.sum(0, keepdim=True)`.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
@@ -251,8 +257,7 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   Without `b` there is no bias: `conn.b` is `None`, where the old classes hold zeros. A
   file with a bias other than 0 needs a network with `b`. Refused with an error, as for
   dense connections: `WeightDependentPostPre`, `Rmax`, and `nu` with one rate per weight.
-  With `MSTDPET`, a change between one reward and a reward per sample needs a new
-  connection.
+  With `MSTDPET`, a change between one reward and a reward per sample needs a reset.
   Input without a batch dimension, `[time, channels, *size]`, works for one channel, with
   every rule. With more channels it is refused: `Network.run` takes the channels for the
   batch, and the old classes then give each of these samples the whole input.

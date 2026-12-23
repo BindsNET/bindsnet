@@ -607,13 +607,19 @@ class DiehlAndCook(MCC_LearningRule):
 ### Reward rules ###
 
 
-def _fit_reward(reward, shape, stored):
+def _fit_reward(reward, shape, stored, samples):
     # A reward per sample arrives as ``[batch, 1, 1]`` and gets one 1 for each dimension
     # that a correlation has after the batch. Any other tensor broadcasts to
     # ``[batch, *param_shape]``, so ``[target.n]`` is a reward per target neuron.
     if not isinstance(reward, torch.Tensor) or reward.dim() == 0:
         return reward
-    if reward.dim() >= 3 and reward.numel() == len(reward):
+    one_each = reward.dim() >= 3 and reward.numel() == len(reward)
+    if one_each or reward.dim() > len(shape.param_shape):
+        if len(reward) not in (1, samples):
+            raise ValueError(
+                f"rewards for {len(reward)} samples, the batch has {samples}"
+            )
+    if one_each:
         n_dims = 1 if stored is not None else len(shape.param_shape)
         return reward if reward.dim() == n_dims + 1 else reward.view(-1, *[1] * n_dims)
     if stored is not None and reward.numel() > 1:
@@ -761,7 +767,7 @@ class MSTDP(MCC_LearningRule):
         if self.zero_lag:
             self._remember(s_pre, s_post, kwargs)
 
-        reward = _fit_reward(kwargs["reward"], c.topology, f.stored)
+        reward = _fit_reward(kwargs["reward"], c.topology, f.stored, len(s_pre))
         if self.average_update:
             if self._prev_target_s is None:
                 form = c.topology.param_shape if f.stored is None else f.entries.shape
@@ -880,7 +886,7 @@ class MSTDPET(MCC_LearningRule):
         s_pre, s_post = c.pre("s"), c.post("s")
         _update_decays(self)
         form = shape.param_shape if f.stored is None else f.entries.shape
-        reward = _fit_reward(kwargs["reward"], shape, f.stored)
+        reward = _fit_reward(kwargs["reward"], shape, f.stored, len(s_pre))
         several = isinstance(reward, torch.Tensor) and reward.numel() > 1
         # One trace per sample, unless the shape may sum the batch first and nothing
         # treats the samples differently.
@@ -899,11 +905,15 @@ class MSTDPET(MCC_LearningRule):
             )
             self.eligibility = s_pre.new_zeros(n, *form)
             self.eligibility_trace = s_pre.new_zeros(n, *form)
-        elif len(self.eligibility_trace) != n:
-            raise ValueError(
-                "MSTDPET cannot change between one reward and a reward per sample in "
-                "the middle of a run on this connection shape: reset first"
-            )
+        elif len(trace) != n:
+            if trace.any() or self.eligibility.any():
+                raise ValueError(
+                    "MSTDPET cannot change between one reward and a reward per sample in "
+                    "the middle of a run on this connection shape: reset first"
+                )
+            # Nothing is remembered yet, or it was reset.
+            self.eligibility = s_pre.new_zeros(n, *form)
+            self.eligibility_trace = s_pre.new_zeros(n, *form)
         if self.zero_lag:
             self._remember(s_pre, s_post, kwargs, per_sample)
 

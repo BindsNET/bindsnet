@@ -241,6 +241,27 @@ def test_reward_per_neuron_or_weight(shape, rule, stored, averaged, batch):
     assert (conn.w.to_dense() - w0).abs().max() > 2e-4
 
 
+@pytest.mark.parametrize("batch, rewards", [(1, 3), (3, 2), (2, 4)])
+@pytest.mark.parametrize("reduction", [None, torch.mean])
+@pytest.mark.parametrize("averaged", [False, True])
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("size", [(1, 1), (1, N_OUT), (N_IN, N_OUT)])
+@pytest.mark.parametrize("rule", REWARD_RULES)
+def test_rewards_for_another_number_of_samples_are_refused(
+    rule, size, sparse, averaged, reduction, batch, rewards
+):
+    """Caught: no check, which adds up three rewards for one sample; a check only of
+    rewards with one number per sample.
+    """
+    options = {"reduction": reduction, "average_update": int(averaged)}
+    options.update(learning_rule=RULES[rule], nu=NU, sparse=sparse)
+    weight = tf.Weight("w", WEIGHTS.clone(), **options)
+    conn = _connection(weight, batch=batch)
+    with pytest.raises(ValueError, match=f"rewards for {rewards} samples"):
+        for activity in _activity(3, batch):
+            _learn(conn, activity, reward=torch.ones(rewards, *size))
+
+
 @pytest.mark.parametrize("averaged", [False, True])
 def test_reward_in_double_precision(averaged):
     """``torch.from_numpy(np.array([0.3]))``: the products are made in double precision

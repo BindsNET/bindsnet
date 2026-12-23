@@ -624,6 +624,39 @@ def test_mstdpet_keeps_the_form_of_its_reward(shared_first, name):
     with pytest.raises(ValueError, match="reset first"):
         _learn(conn, last, reward=second)
     assert torch.equal(conn.w, before)
+    conn.reset_state_variables()
+    reference = RuleReference(c.synapses, before, "MSTDPET", (0.1, 0.1))
+    for step in c.activity(4, 3, seed=1):
+        _learn(conn, step, reward=second)
+        full = torch.as_tensor(second).expand(3, *c.param)
+        _close(conn.w, reference.step(*step, reward=full))
+    _moved(conn.w, before)
+
+
+@EACH_DIM
+@pytest.mark.parametrize("batch, rewards", [(1, 3), (3, 2), (2, 4)])
+@pytest.mark.parametrize("reduction", [None, torch.mean])
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rule", REWARD_RULES)
+def test_rewards_for_another_number_of_samples_are_refused(
+    rule, full, reduction, batch, rewards, name
+):
+    """Caught: no check, which adds up three rewards for one sample; a check only of
+    rewards with one number per sample.
+    """
+    c = case(name)
+    weight = tf.Weight(
+        "w",
+        _uniform(*c.param),
+        learning_rule=RULES[rule],
+        nu=(1, 1),
+        reduction=reduction,
+    )
+    conn = c.connection(weight, batch=batch)
+    reward = torch.ones(rewards, *(c.param if full else (1, 1)))
+    with pytest.raises(ValueError, match=f"rewards for {rewards} samples"):
+        for step in c.activity(3, batch):
+            _learn(conn, step, reward=reward)
 
 
 @EACH_DIM
