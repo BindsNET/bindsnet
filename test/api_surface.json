@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "Fourth review of the dense core: helper unchanged()",
+  "reason": "Conv reads input without a batch dimension: it has a layout of its own",
   "date": "2026-12-23",
-  "commit": "3d5748d",
+  "commit": "52c8eaa",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -61,6 +61,16 @@
    "date": "2026-12-23",
    "commit": "3d5748d",
    "reason": "Fourth review of the dense core: helper unchanged()"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "43043ec",
+   "reason": "Stage 4: shapes.Conv and MCC_Conv1d/2d/3dConnection"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "52c8eaa",
+   "reason": "Conv reads input without a batch dimension: it has a layout of its own"
   }
  ],
  "surface": {
@@ -369,6 +379,19 @@
   "bindsnet.network.shapes.base.reduce_batch": "(reduction, x)",
   "bindsnet.network.shapes.base.spread": "(x, shape)",
   "bindsnet.network.shapes.base.unchanged": "(x, kept, count)",
+  "bindsnet.network.shapes.conv.Conv": "(kernel_size, stride=1, padding=0, dilation=1)",
+  "bindsnet.network.shapes.conv.Conv.abs_sum": "(self, w)",
+  "bindsnet.network.shapes.conv.Conv.add_rewarded_": "(self, w, past, rate, reward, reduction, stored=None)",
+  "bindsnet.network.shapes.conv.Conv.apply": "(self, s, a, bias=None)",
+  "bindsnet.network.shapes.conv.Conv.bind": "(self, source, target)",
+  "bindsnet.network.shapes.conv.Conv.corr": "(self, pre, post, stored=None)",
+  "bindsnet.network.shapes.conv.Conv.eligibility": "(self, p_plus, s_post, s_pre, p_minus, per_sample, stored=None, out=None)",
+  "bindsnet.network.shapes.conv.Conv.layout": "(self, x)",
+  "bindsnet.network.shapes.conv.Conv.rewarded_sum": "(self, past, reward, reduction, stored=None)",
+  "bindsnet.network.shapes.conv.Conv.source_positive": "(self, w)",
+  "bindsnet.network.shapes.conv.MCC_Conv1dConnection": "(source, target, kernel_size, stride=1, padding=0, dilation=1, nu=None, reduction=None, weight_decay=0.0, w_dtype=torch.float32, **kwargs)",
+  "bindsnet.network.shapes.conv.MCC_Conv2dConnection": "(source, target, kernel_size, stride=1, padding=0, dilation=1, nu=None, reduction=None, weight_decay=0.0, w_dtype=torch.float32, **kwargs)",
+  "bindsnet.network.shapes.conv.MCC_Conv3dConnection": "(source, target, kernel_size, stride=1, padding=0, dilation=1, nu=None, reduction=None, weight_decay=0.0, w_dtype=torch.float32, **kwargs)",
   "bindsnet.network.shapes.dense.Dense": "(sparse_compute=False)",
   "bindsnet.network.shapes.dense.Dense.abs_sum": "(self, w)",
   "bindsnet.network.shapes.dense.Dense.add_corr_": "(self, w, pre, post, rate, sign, reduction, stored=None)",

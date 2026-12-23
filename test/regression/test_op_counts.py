@@ -4,7 +4,8 @@ Operation-count tests: a slower hot path shows up as more tensor operations.
 Each workload is one call on a small, seeded, fixed-shape object: one
 ``update()`` of every learning rule (``bindsnet.learning`` on a dense
 ``Connection`` and ``bindsnet.learning.MCC_learning`` on a
-``MulticompartmentConnection``) at batch 1 and 4, one ``Network.run`` step of
+``MulticompartmentConnection``) at batch 1 and 4, one ``compute()`` and ``update()`` of
+multicompartment convolutions in 1D to 3D at batch 1 and 4, one ``Network.run`` step of
 ``DiehlAndCook2015`` (784 inputs, 100 neurons) at batch 1 and 16, and one
 ``LIFNodes.forward`` at batch 1 and 4. A ``TorchDispatchMode`` counts every ATen
 kernel the call dispatches, per operation name. The counts do not depend on the
@@ -36,6 +37,7 @@ import bindsnet.learning.learning as learning
 import bindsnet.learning.MCC_learning as mcc_learning
 from bindsnet.network import Network
 from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
+from bindsnet.network.shapes import Conv
 from bindsnet.network.topology import Connection, MulticompartmentConnection
 from bindsnet.network.topology_features import Weight
 
@@ -122,6 +124,30 @@ def _rule_workload(rule, batch, mcc):
     return lambda: conn.update(mask=None, learning=True, reward=1.0)
 
 
+def _conv_workload(dims, rule, batch):
+    """One step of a convolution that pads and has two input channels."""
+    gen = torch.Generator().manual_seed(1)
+    src = Input(shape=(2, *(6,) * dims), traces=True)
+    tgt = LIFNodes(shape=(3, *(6,) * dims), traces=True, thresh=-60.0)
+    w = torch.rand(3, 2, *(3,) * dims, generator=gen)
+    weight = Weight("w", w, range=(0.0, 1.0), learning_rule=rule, nu=(1e-2, 1e-2))
+    conn = MulticompartmentConnection(
+        src, tgt, device="cpu", pipeline=[weight], topology=Conv(3, padding=1)
+    )
+    net = Network(dt=1.0, batch_size=batch)
+    net.add_layer(src, name="in")
+    net.add_layer(tgt, name="out")
+    net.add_connection(conn, source="in", target="out")
+    x = torch.rand(WARMUP, batch, *src.shape, generator=gen) < 0.5
+    net.run(inputs={"in": x}, time=WARMUP, reward=1.0)
+
+    def step():
+        conn.compute(src.s)
+        conn.update(mask=None, learning=True, reward=1.0)
+
+    return step
+
+
 def _dc2015_workload(batch):
     from bindsnet.models import DiehlAndCook2015
 
@@ -188,6 +214,12 @@ def workloads():
     for name, cls in sorted(MCC_RULES.items()):
         for b in RULE_BATCHES:
             out[f"mcc.{name}.b{b}"] = lambda c=cls, b=b: _rule_workload(c, b, True)
+    for dims in (1, 2, 3):
+        for name in ("PostPre", "MSTDP", "MSTDPET"):
+            for b in RULE_BATCHES:
+                out[f"conv{dims}d.{name}.b{b}"] = (
+                    lambda d=dims, c=MCC_RULES[name], b=b: (_conv_workload(d, c, b))
+                )
     for b in DC_BATCHES:
         out[f"run.DiehlAndCook2015_784x100.b{b}"] = lambda b=b: _dc2015_workload(b)
     for b in LIF_BATCHES:

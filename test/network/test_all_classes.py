@@ -328,6 +328,9 @@ MCC_SPECS = {
     "MCC_Connection": ("Dense", (20,), (10,), {}),
     "MCC_SparseConnection": ("Dense", (20,), (10,), {}),
     "MCC_MeanFieldConnection": ("Mean", (20,), (10,), {}),
+    "MCC_Conv1dConnection": ("Conv", (2, 12), (3, 10), {"kernel_size": 3}),
+    "MCC_Conv2dConnection": ("Conv", (2, 8, 8), (3, 6, 6), {"kernel_size": 3}),
+    "MCC_Conv3dConnection": ("Conv", (1, 6, 6, 6), (2, 4, 4, 4), {"kernel_size": 3}),
 }
 
 

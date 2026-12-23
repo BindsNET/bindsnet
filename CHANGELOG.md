@@ -225,6 +225,37 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   one list (give `[source, 1]`), `norm` with one number per source neuron or per weight,
   `norm` as a tensor on a mean field, `b` with one row per sample, `wmin` above `wmax`,
   and weights that are not a number (NaN).
+- `MCC_Conv1dConnection`, `MCC_Conv2dConnection` and `MCC_Conv3dConnection` (in
+  `bindsnet.network.topology`): functions that take the arguments of `Conv1dConnection`,
+  `Conv2dConnection` and `Conv3dConnection` and return a `MulticompartmentConnection` with
+  the shape `Conv` (in `bindsnet.network.shapes`). On the CPU with one sample the results
+  equal those of the old classes bit for bit; with more samples or on a GPU, up to
+  rounding. A network saved with an old class as a `state_dict` loads. New for
+  convolutions: the rule `DiehlAndCook`, a reward per sample, `reduction` with the reward
+  rules, and every feature that is not sparse, except the two adaptation features.
+  Results differ from the old classes where those are wrong:
+  - `PostPre` and `Hebbian` learn the right weights with more than one input channel in 1D
+    and 3D, with a kernel or a padding that differs between the dimensions in 3D, and with
+    a dilation above 1 in 2D.
+  - `MSTDP` and `MSTDPET` use `reduction`, which the old classes ignore here. The default
+    is still the sum over the batch.
+  - A dilation above 1 works in 1D and 3D, where the old classes refuse it. In 2D the size
+    of the target layer has to count the dilation; the old class refuses the right size
+    and accepts a wrong one.
+  - `Dales_rule` keeps the sign of each input channel. In the old classes it sets every
+    weight to 0.
+  - `norm` divides by the sum of the absolute weights of a kernel, as `Connection` does.
+    The old classes divide by the plain sum: with negative weights the factor can be very
+    large or change every sign.
+
+  Without `b` there is no bias: `conn.b` is `None`, where the old classes hold zeros. A
+  file with a bias other than 0 needs a network with `b`. Refused with an error, as for
+  dense connections: `WeightDependentPostPre`, `Rmax`, and `nu` with one rate per weight.
+  With `MSTDPET`, a change between one reward and a reward per sample needs a new
+  connection.
+  Input without a batch dimension, `[time, channels, *size]`, works for one channel, with
+  every rule. With more channels it is refused: `Network.run` takes the channels for the
+  batch, and the old classes then give each of these samples the whole input.
 - `conn.w` of a sparse weight is a tensor to read: a write into it would be lost, so it
   raises an error. `conn.w = x` and `conn.w *= 2` work. To build another connection from
   it, give `conn.w.clone()`. `conn.wmin` and `conn.wmax` are a number or a tensor, as the
@@ -259,6 +290,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   rules with a plain double-precision loop, and test saving, loading and the interface for
   features and rules of your own. `test/network/pickled_0_3_5.pt.xz` holds networks that
   0.3.5 saved whole; they must go on exactly as they did there.
+- `test/network/test_conv_equivalence.py` and `test_shape_conv.py`: compare the
+  multicompartment convolutions with the old classes, and with a plain double-precision
+  loop.
 - `examples/benchmark/mcc_vs_old_bench.py`: time and memory of the old connection
   classes against their multicompartment versions, and of one version of the code
   against another.

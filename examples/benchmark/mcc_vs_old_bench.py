@@ -1,6 +1,6 @@
 """
 Old connection classes against their multicompartment twins, on the same seeded
-networks, and the old-only shapes (convolution, local, max-pool) as a baseline.
+networks, and the old-only shapes (local, max-pool) as a baseline.
 
 Each side of a comparison is a code root (a checkout or worktree). The driver
 starts one long-lived worker process per side with ``PYTHONPATH`` set to that root;
@@ -63,11 +63,11 @@ def workloads(devices, batches):
             # feature, which sums the weights of a target, and a plain weight of w / n.
             for impl in ("old", "mcc", "mcc_meanfield_feature", "mcc_meanfield_weight"):
                 out.append(dict(shape="meanfield", rule="none", impl=impl, batch=b))
+            for shape in ("conv1d", "conv2d", "conv3d"):
+                for rule in ("none", "PostPre", "MSTDP", "MSTDPET"):
+                    for impl in ("old", "mcc"):
+                        out.append(dict(shape=shape, rule=rule, impl=impl, batch=b))
             for shape, rule in (
-                ("conv1d", "PostPre"),
-                ("conv2d", "PostPre"),
-                ("conv2d", "MSTDP"),
-                ("conv3d", "PostPre"),
                 ("local", "PostPre"),
                 ("local1d", "PostPre"),
                 ("local2d", "PostPre"),
@@ -126,8 +126,8 @@ def build(w):
     net.add_layer(LIFNodes(shape=list(tgt_shape), traces=True), "out")
     src, tgt = net.layers["in"], net.layers["out"]
     rule = w["rule"]
-    old_rule = {"none": None, "PostPre": L.PostPre, "MSTDP": L.MSTDP}[rule]
-    new_rule = {"none": None, "PostPre": M.PostPre, "MSTDP": M.MSTDP}[rule]
+    old_rule = None if rule == "none" else getattr(L, rule)
+    new_rule = None if rule == "none" else getattr(M, rule)
     nu = (1e-4, 1e-2) if rule == "PostPre" else (1e-3, 1e-3)
     learn = {} if rule == "none" else {"update_rule": old_rule, "nu": nu}
     bounds = dict(wmin=0.0, wmax=1.0)
@@ -165,11 +165,11 @@ def build(w):
                 src, tgt, device=w["device"], pipeline=pipeline
             )
     elif w["shape"].startswith("conv"):
-        cls = {
-            "conv1d": T.Conv1dConnection,
-            "conv2d": T.Conv2dConnection,
-            "conv3d": T.Conv3dConnection,
-        }[w["shape"]]
+        old = w["impl"] == "old"
+        # The same arguments for both; only the rule comes from the other module.
+        cls = getattr(T, f"{'' if old else 'MCC_'}Conv{w['shape'][4:]}Connection")
+        if rule != "none":
+            learn["update_rule"] = old_rule if old else new_rule
         k = 3 if w["shape"] == "conv3d" else 5
         conn = cls(src, tgt, kernel_size=k, n_filters=tgt_shape[0], **bounds, **learn)
     elif w["shape"] == "local":
@@ -202,7 +202,7 @@ def build(w):
         conn = cls(src, tgt, kernel_size=2, stride=2)
     net.add_connection(conn, "in", "out")
     net.to(w["device"])
-    run_kw = {"reward": 1.0} if rule == "MSTDP" else {}
+    run_kw = {"reward": 1.0} if rule in ("MSTDP", "MSTDPET") else {}
     return net, run_kw
 
 

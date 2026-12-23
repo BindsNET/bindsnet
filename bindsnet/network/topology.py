@@ -13,6 +13,9 @@ from bindsnet.network.nodes import Nodes
 from bindsnet.network.shapes import (
     Dense,
     MCC_Connection,
+    MCC_Conv1dConnection,
+    MCC_Conv2dConnection,
+    MCC_Conv3dConnection,
     MCC_MeanFieldConnection,
     MCC_SparseConnection,
     Topology,
