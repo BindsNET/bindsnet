@@ -5,11 +5,12 @@ Each workload is one call on a small, seeded, fixed-shape object: one
 ``update()`` of every learning rule (``bindsnet.learning`` on a dense
 ``Connection`` and ``bindsnet.learning.MCC_learning`` on a
 ``MulticompartmentConnection``) at batch 1 and 4, one ``compute()`` and ``update()`` of
-multicompartment convolutions and max-pool connections in 1D to 3D at batch 1 and 4,
-one ``Network.run`` step of ``DiehlAndCook2015`` (784 inputs, 100 neurons) at batch 1
-and 16, and one ``LIFNodes.forward`` at batch 1 and 4. A ``TorchDispatchMode`` counts
-every ATen kernel the call dispatches, per operation name. The counts do not depend on
-the CPU, the thread count or the clock, so they are exact on any machine.
+multicompartment convolutions, local connections and max-pool connections in 1D to 3D
+at batch 1 and 4, one ``Network.run`` step of ``DiehlAndCook2015`` (784 inputs, 100
+neurons) at batch 1 and 16, and one ``LIFNodes.forward`` at batch 1 and 4. A
+``TorchDispatchMode`` counts every ATen kernel the call dispatches, per operation name.
+The counts do not depend on the CPU, the thread count or the clock, so they are exact on
+any machine.
 
 The stored counts are in ``op_counts.json``. A test fails when a workload's
 total count grows. A drop passes and is reported as a warning with the numbers
@@ -23,6 +24,7 @@ differently), so the tests skip when torch's major.minor differs from the file.
 
 import importlib
 import inspect
+import itertools
 import json
 import os
 import warnings
@@ -37,7 +39,7 @@ import bindsnet.learning.learning as learning
 import bindsnet.learning.MCC_learning as mcc_learning
 from bindsnet.network import Network
 from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
-from bindsnet.network.shapes import Conv, MaxPool
+from bindsnet.network.shapes import Conv, Local, MaxPool
 from bindsnet.network.topology import Connection, MulticompartmentConnection
 from bindsnet.network.topology_features import Weight
 
@@ -124,15 +126,21 @@ def _rule_workload(rule, batch, mcc):
     return lambda: conn.update(mask=None, learning=True, reward=1.0)
 
 
-def _conv_workload(dims, rule, batch):
-    """One step of a convolution that pads and has two input channels."""
+def _shape_workload(shape, dims, rule, batch):
+    """One step of a convolution that pads, or of a local connection, with two input
+    channels."""
     gen = torch.Generator().manual_seed(1)
     src = Input(shape=(2, *(6,) * dims), traces=True)
-    tgt = LIFNodes(shape=(3, *(6,) * dims), traces=True, thresh=-60.0)
-    w = torch.rand(3, 2, *(3,) * dims, generator=gen)
+    if shape == "conv":
+        topology, out = Conv(3, padding=1), 6
+        w = torch.rand(3, 2, *(3,) * dims, generator=gen)
+    else:
+        topology, out = Local(2, 2, 3), 3
+        w = torch.rand(2, 3 * 3**dims, 2**dims, generator=gen)
+    tgt = LIFNodes(shape=(3, *(out,) * dims), traces=True, thresh=-60.0)
     weight = Weight("w", w, range=(0.0, 1.0), learning_rule=rule, nu=(1e-2, 1e-2))
     conn = MulticompartmentConnection(
-        src, tgt, device="cpu", pipeline=[weight], topology=Conv(3, padding=1)
+        src, tgt, device="cpu", pipeline=[weight], topology=topology
     )
     net = Network(dt=1.0, batch_size=batch)
     net.add_layer(src, name="in")
@@ -236,11 +244,13 @@ def workloads():
     for name, cls in sorted(MCC_RULES.items()):
         for b in RULE_BATCHES:
             out[f"mcc.{name}.b{b}"] = lambda c=cls, b=b: _rule_workload(c, b, True)
-    for dims in (1, 2, 3):
+    for shape, dims in itertools.product(("conv", "local"), (1, 2, 3)):
         for name in ("PostPre", "MSTDP", "MSTDPET"):
             for b in RULE_BATCHES:
-                out[f"conv{dims}d.{name}.b{b}"] = (
-                    lambda d=dims, c=MCC_RULES[name], b=b: (_conv_workload(d, c, b))
+                out[f"{shape}{dims}d.{name}.b{b}"] = (
+                    lambda s=shape, d=dims, c=MCC_RULES[name], b=b: _shape_workload(
+                        s, d, c, b
+                    )
                 )
         for name, decay in (("none", None), ("decay", 0.1)):
             for b in RULE_BATCHES:

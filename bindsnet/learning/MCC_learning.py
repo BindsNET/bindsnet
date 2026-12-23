@@ -287,6 +287,8 @@ class MCC_LearningRule(ABC):
         low, high = self.feature.bounds
         if low is not None or high is not None:
             w.clamp_(low, high)
+            # The bounds hold a mask too: see ``Weight.compute``.
+            self.feature._held = w, change_count(w)
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -670,7 +672,7 @@ class MSTDP(MCC_LearningRule):
     Same formula as ``learning.MSTDP``, in other steps, so the weights of the two differ
     in the last digits. In a long run a spike can then move, and the two runs part. In
     test runs on random input this did not happen before step 3,036 with one sample, 212
-    with 16 and 109 with 64. ``learning.MSTDP`` parts from a double-precision run in the
+    with 16 and 64 with 64. ``learning.MSTDP`` parts from a double-precision run in the
     same way.
     """
 

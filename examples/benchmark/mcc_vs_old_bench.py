@@ -1,6 +1,6 @@
 """
 Old connection classes against their multicompartment twins, on the same seeded
-networks, and the old-only shapes (local) as a baseline.
+networks.
 
 Each side of a comparison is a code root (a checkout or worktree). The driver
 starts one long-lived worker process per side with ``PYTHONPATH`` set to that root;
@@ -63,18 +63,13 @@ def workloads(devices, batches):
             # feature, which sums the weights of a target, and a plain weight of w / n.
             for impl in ("old", "mcc", "mcc_meanfield_feature", "mcc_meanfield_weight"):
                 out.append(dict(shape="meanfield", rule="none", impl=impl, batch=b))
-            for shape in ("conv1d", "conv2d", "conv3d"):
+            for shape in (
+                *("conv1d", "conv2d", "conv3d"),
+                *("local", "local1d", "local2d", "local3d"),
+            ):
                 for rule in ("none", "PostPre", "MSTDP", "MSTDPET"):
                     for impl in ("old", "mcc"):
                         out.append(dict(shape=shape, rule=rule, impl=impl, batch=b))
-            for shape, rule in (
-                ("local", "PostPre"),
-                ("local1d", "PostPre"),
-                ("local2d", "PostPre"),
-                ("local2d", "MSTDP"),
-                ("local3d", "PostPre"),
-            ):
-                out.append(dict(shape=shape, rule=rule, impl="old", batch=b))
             for shape in ("maxpool1d", "maxpool2d", "maxpool3d"):
                 for rule in ("none", "decay"):  # no rule: a decay of the counts
                     for impl in ("old", "mcc"):
@@ -166,34 +161,26 @@ def build(w):
             conn = T.MulticompartmentConnection(
                 src, tgt, device=w["device"], pipeline=pipeline
             )
-    elif w["shape"].startswith("conv"):
-        old = w["impl"] == "old"
+    elif w["shape"].startswith(("conv", "local")):
         # The same arguments for both; only the rule comes from the other module.
-        cls = getattr(T, f"{'' if old else 'MCC_'}Conv{w['shape'][4:]}Connection")
+        old = w["impl"] == "old"
+        name, k, stride = {
+            "conv1d": ("Conv1dConnection", 5, 1),
+            "conv2d": ("Conv2dConnection", 5, 1),
+            "conv3d": ("Conv3dConnection", 3, 1),
+            "local": ("LocalConnection", 8, 4),
+            "local1d": ("LocalConnection1D", 5, 5),
+            "local2d": ("LocalConnection2D", 8, 4),
+            "local3d": ("LocalConnection3D", 4, 4),
+        }[w["shape"]]
         if rule != "none":
             learn["update_rule"] = old_rule if old else new_rule
-        k = 3 if w["shape"] == "conv3d" else 5
-        conn = cls(src, tgt, kernel_size=k, n_filters=tgt_shape[0], **bounds, **learn)
-    elif w["shape"] == "local":
-        conn = T.LocalConnection(
-            src,
-            tgt,
-            kernel_size=8,
-            stride=4,
-            n_filters=16,
-            input_shape=(28, 28),
-            **bounds,
-            **learn,
-        )
-    elif w["shape"].startswith("local"):
-        cls = {
-            "local1d": T.LocalConnection1D,
-            "local2d": T.LocalConnection2D,
-            "local3d": T.LocalConnection3D,
-        }[w["shape"]]
-        k, s = {"local1d": (5, 5), "local2d": (8, 4), "local3d": (4, 4)}[w["shape"]]
+        if w["shape"] == "local":
+            learn["input_shape"] = (28, 28)
+        cls = getattr(T, name if old else f"MCC_{name}")
+        n = tgt_shape[0] if len(tgt_shape) > 1 else 16
         conn = cls(
-            src, tgt, kernel_size=k, stride=s, n_filters=tgt_shape[0], **bounds, **learn
+            src, tgt, kernel_size=k, stride=stride, n_filters=n, **bounds, **learn
         )
     else:
         dims = w["shape"][7:]

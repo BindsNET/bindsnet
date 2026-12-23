@@ -182,10 +182,11 @@ How the weights lie between the two layers is set by the connection's :code:`top
 
 If you know the older connection classes, these functions take their arguments and return a MulticompartmentConnection:
 :code:`MCC_Connection`, :code:`MCC_SparseConnection`, :code:`MCC_MeanFieldConnection`, for convolutions
-:code:`MCC_Conv1dConnection`, :code:`MCC_Conv2dConnection` and :code:`MCC_Conv3dConnection`, and for max pooling
-:code:`MCC_MaxPool1dConnection`, :code:`MCC_MaxPool2dConnection` and :code:`MCC_MaxPool3dConnection`. The connection has
-the attributes :code:`w`, :code:`b`, :code:`wmin`, :code:`wmax` and :code:`norm`, as before, except for max pooling, which
-has no weights:
+:code:`MCC_Conv1dConnection`, :code:`MCC_Conv2dConnection` and :code:`MCC_Conv3dConnection`, for local connections
+:code:`MCC_LocalConnection`, :code:`MCC_LocalConnection1D`, :code:`MCC_LocalConnection2D` and
+:code:`MCC_LocalConnection3D`, and for max pooling :code:`MCC_MaxPool1dConnection`, :code:`MCC_MaxPool2dConnection` and
+:code:`MCC_MaxPool3dConnection`. The connection has the attributes :code:`w`, :code:`b`, :code:`wmin`, :code:`wmax` and
+:code:`norm`, as before, except for max pooling, which has no weights:
 
 .. code-block:: python
 

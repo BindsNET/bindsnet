@@ -12,6 +12,13 @@ from bindsnet.network.shapes.dense import (
     MCC_SparseConnection,
     Mean,
 )
+from bindsnet.network.shapes.local import (
+    Local,
+    MCC_LocalConnection,
+    MCC_LocalConnection1D,
+    MCC_LocalConnection2D,
+    MCC_LocalConnection3D,
+)
 from bindsnet.network.shapes.pool import (
     MaxPool,
     MCC_MaxPool1dConnection,
@@ -24,6 +31,7 @@ __all__ = [
     "Dense",
     "Mean",
     "Conv",
+    "Local",
     "MaxPool",
     "MCC_Connection",
     "MCC_SparseConnection",
@@ -31,6 +39,10 @@ __all__ = [
     "MCC_Conv1dConnection",
     "MCC_Conv2dConnection",
     "MCC_Conv3dConnection",
+    "MCC_LocalConnection",
+    "MCC_LocalConnection1D",
+    "MCC_LocalConnection2D",
+    "MCC_LocalConnection3D",
     "MCC_MaxPool1dConnection",
     "MCC_MaxPool2dConnection",
     "MCC_MaxPool3dConnection",

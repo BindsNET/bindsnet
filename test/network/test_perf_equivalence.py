@@ -24,8 +24,11 @@ Covered:
   call instead of two, so that they are rounded once.
 * A connection shape returns its output in the form of the target layer; before, it was
   flattened and the connection gave it that form.
+* A local connection in 3D reads its kernels' inputs with one index instead of three
+  ``unfold``.
 """
 
+import itertools
 import os
 import subprocess
 import sys
@@ -65,7 +68,7 @@ from bindsnet.network.nodes import (
     LIFNodes,
     SRM0Nodes,
 )
-from bindsnet.network.shapes import Conv, Dense, Mean
+from bindsnet.network.shapes import Conv, Dense, Local, Mean
 from bindsnet.network.topology import (
     Connection,
     Conv1dConnection,
@@ -1065,6 +1068,55 @@ def test_convolution_output_equals_the_flat_formula(batch):
     )
     assert torch.equal(conn.compute(s), flat.view(batch, 3, 4, 4))
     assert torch.equal(conn.activity, flat)
+
+
+class TestLocalWindows:
+    """What the kernels of ``Local`` read in 3D, against the inputs of every kernel picked
+    one location at a time."""
+
+    SIZE, KERNEL, STRIDE = (2, 7, 6, 5), (2, 3, 4), (3, 2, 1)
+    FILTERS = 3
+
+    def _picked(self, x):
+        """``[batch, channels, locations, kernel]``"""
+        x = x.view(-1, *self.SIZE)
+        sizes = zip(self.SIZE[1:], self.KERNEL, self.STRIDE)
+        starts = (range(0, n - k + 1, step) for n, k, step in sizes)
+        windows = (
+            x[(..., *(slice(a, a + k) for a, k in zip(at, self.KERNEL)))].flatten(-3)
+            for at in itertools.product(*starts)
+        )
+        return torch.stack(list(windows), 2)
+
+    def _shape(self):
+        source = Input(shape=self.SIZE)
+        locations = self._picked(torch.arange(source.n)).shape[2]
+        shape = Local(self.KERNEL, self.STRIDE, self.FILTERS)
+        shape.bind(source, LIFNodes(n=self.FILTERS * locations))
+        return shape
+
+    @pytest.mark.parametrize("batch", [1, 4])
+    def test_same_bits(self, batch):
+        """Caught: the last two sizes of the kernel exchanged in the index."""
+        shape, g = self._shape(), torch.Generator().manual_seed(0)
+        pre = torch.rand(batch, shape.source.n, generator=g)
+        post = torch.rand(batch, shape.target.n, generator=g)
+        want = self._picked(pre).repeat(1, 1, self.FILTERS, 1) * post[:, None, :, None]
+        assert torch.equal(shape.corr(pre, post), want)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_index_follows_the_device(self):
+        """The same shape on the GPU, on the CPU and on the GPU again.
+
+        Caught: the index kept on the first device.
+        """
+        shape, g = self._shape(), torch.Generator().manual_seed(0)
+        pre = torch.rand(2, shape.source.n, generator=g)
+        post = torch.ones(2, shape.target.n)
+        for device in ("cuda", "cpu", "cuda"):
+            got = shape.corr(pre.to(device), post.to(device))
+            want = self._picked(pre).repeat(1, 1, self.FILTERS, 1)
+            assert got.device.type == device and torch.equal(got.cpu(), want)
 
 
 class TestMccMstdpBatched:

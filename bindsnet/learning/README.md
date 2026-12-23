@@ -44,7 +44,7 @@ step against a from-scratch transcription of the paper.
   weights between 0 and 1, the largest error of either rule is about 5e-6 after 10,000
   steps. In a long run a spike can then move, and from there the two runs part. In test
   runs of up to 100,000 steps on random input this did not happen before step 3,036
-  with one sample, 212 with 16 and 109 with 64. `MSTDP` parts from a double-precision
+  with one sample, 212 with 16 and 64 with 64. `MSTDP` parts from a double-precision
   run in the same way, so neither rule is the exact one. In those runs the rounding
   error of `MCC_learning.MSTDP` was at most 1.15 times that of `MSTDP` (medians over 20
   seeds); `test/network/test_perf_equivalence.py` keeps it below 1.2 times. The

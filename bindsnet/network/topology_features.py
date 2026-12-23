@@ -69,6 +69,7 @@ class AbstractFeature(ABC):
     positive = None
     _bounds = None
     _used = None  # see normalize
+    _held = None  # see Weight.compute
     # The shape of its connection. A feature keeps it, so one that is copied, saved or
     # kept without the connection can still be normalized.
     _shape = Dense()
@@ -238,7 +239,7 @@ class AbstractFeature(ABC):
     def __getstate__(self) -> dict:
         # A change count means nothing in a copy, and the copied connection ties its
         # features to itself.
-        skip = ("_used", "_bounds", "_connection")
+        skip = ("_used", "_bounds", "_held", "_connection")
         return {k: v for k, v in self.__dict__.items() if k not in skip}
 
     def __setstate__(self, state: dict) -> None:
@@ -874,6 +875,7 @@ class Weight(AbstractFeature):
         decay: float = 0.0,
         sparse: Optional[bool] = False,
         batch_size: int = 1,
+        mask: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> None:
         # language=rst
@@ -904,6 +906,8 @@ class Weight(AbstractFeature):
         :param decay: Fraction of :code:`value` lost at each learning step, with or without a learning rule
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
+        :param mask: Bool tensor in the form of the weights: where it is :code:`True`, the
+            weight is held at 0, whatever ``range`` is.
 
         Any further keyword arguments (e.g. ``x_tar``, ``mu``, ``tc_plus``) are
         forwarded to the learning rule when it is instantiated.
@@ -927,15 +931,109 @@ class Weight(AbstractFeature):
             batch_size=batch_size,
             **kwargs,
         )
+        if mask is None:
+            return
+        if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
+            raise TypeError(f"feature {name!r}: mask takes a bool tensor")
+        if sparse:
+            raise ValueError(
+                f"feature {name!r}: a sparse value has no mask; what it does not store "
+                "is 0 and stays 0"
+            )
+        self.mask = mask.clone()
+        if isinstance(self.value, (float, int)):
+            self.value = torch.full(mask.shape, self.value, dtype=value_dtype)
+        if self.value is not None:
+            self.mask = self.mask.to(self.value.device)
+            self.value = self._masked(self.value)
 
     is_static = True
     value_only = True
 
+    # True where a weight is held at 0; None if none is.
+    mask = None
+
     def compute(self, s) -> Union[torch.Tensor, float, int]:
+        if not self._mask_holds():
+            self.apply_mask()
         return self.value
 
+    def _mask_holds(self) -> bool:
+        # A learning step ends with the masked weights at 0. Any other write into the
+        # weights, such as ``conn.w.fill_(1)``, may have changed them.
+        return self.mask is None or bool(
+            self._held and unchanged(self.value, *self._held)
+        )
+
     def initialize_value(self) -> torch.Tensor:
-        return self._draw()
+        draw = self._draw()
+        return draw if self.mask is None else self._masked(draw)
+
+    def _masked(self, value: torch.Tensor) -> torch.Tensor:
+        form = tuple(self.mask.shape)
+        if tuple(value.shape[-len(form) :]) != form:
+            raise ValueError(
+                f"feature {self.name!r} has a mask of shape {form} for weights of shape "
+                f"{tuple(value.shape)}"
+            )
+        return value.masked_fill(self.mask, 0)
+
+    def prime_feature(self, connection, device, **kwargs) -> None:
+        if self.mask is not None and not self.is_primed:
+            form, want = tuple(self.mask.shape), connection.topology.param_shape
+            if want is not None and form != tuple(want):
+                raise ValueError(
+                    f"feature {self.name!r} has a mask of shape {form}; this connection "
+                    f"needs {tuple(want)}"
+                )
+        super().prime_feature(connection, device, **kwargs)
+        if self.mask is not None:
+            self.mask = self.mask.to(device)
+
+    def _make_bounds(self) -> tuple:
+        # The one clamp that ends a learning step also holds the masked weights at 0.
+        low, high = super()._make_bounds()
+        if self.mask is None:
+            return low, high
+        value = self.value
+        return tuple(
+            torch.as_tensor(end if r is None else r, dtype=value.dtype)
+            .to(value.device)
+            .masked_fill(self.mask, 0)
+            for r, end in ((low, -np.inf), (high, np.inf))
+        )
+
+    def apply_mask(self) -> None:
+        # language=rst
+        """
+        Set the weights that ``mask`` holds at 0 to 0 again, after a write to ``value``.
+        """
+        if self.mask is not None:
+            self.mask_(self.mask)
+            self._held = self.value, change_count(self.value)
+
+    def load_mask(self, mask: Optional[torch.Tensor]) -> None:
+        # language=rst
+        """
+        Take the mask of a ``state_dict`` in place of the present one, and apply it to the
+        weights. None, for a file without one, keeps the present mask.
+        """
+        if mask is not None:
+            if self.stored is not None:
+                raise ValueError("a sparse weight takes no mask")
+            form = tuple(self.value.shape)
+            if tuple(mask.shape) != form[len(form) - mask.dim() :]:
+                raise ValueError(
+                    f"the mask in the file has shape {tuple(mask.shape)}, the weights "
+                    f"have {form}"
+                )
+            if self.mask is not None and (self.mask & ~mask.to(self.mask.device)).any():
+                warnings.warn(
+                    f"feature {self.name!r}: the mask in the file lets weights act that "
+                    "this connection held at 0. The file's mask is used."
+                )
+            self.mask, self._bounds = mask.clone().to(self.value.device), None
+        self.apply_mask()
 
     @property
     def defer(self) -> Optional[callable]:

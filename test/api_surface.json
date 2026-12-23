@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "poisson and PoissonEncoder draw a Poisson process by default: true_poisson=True",
+  "reason": "MCC_LocalConnection, 1D, 2D and 3D, the shape Local, and Weight(mask=) with apply_mask and load_mask",
   "date": "2026-12-23",
-  "commit": "e95737b",
+  "commit": "5740826",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -91,6 +91,11 @@
    "date": "2026-12-23",
    "commit": "e95737b",
    "reason": "poisson and PoissonEncoder draw a Poisson process by default: true_poisson=True"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "5740826",
+   "reason": "MCC_LocalConnection, 1D, 2D and 3D, the shape Local, and Weight(mask=) with apply_mask and load_mask"
   }
  ],
  "surface": {
@@ -436,6 +441,19 @@
   "bindsnet.network.shapes.dense.Mean.corr": "(self, pre, post, stored=None)",
   "bindsnet.network.shapes.dense.Mean.offset": "(self, b)",
   "bindsnet.network.shapes.dense.Mean.source_positive": "(self, w)",
+  "bindsnet.network.shapes.local.Local": "(kernel_size, stride, n_filters)",
+  "bindsnet.network.shapes.local.Local.abs_sum": "(self, w)",
+  "bindsnet.network.shapes.local.Local.apply": "(self, s, a, bias=None)",
+  "bindsnet.network.shapes.local.Local.bind": "(self, source, target)",
+  "bindsnet.network.shapes.local.Local.corr": "(self, pre, post, stored=None)",
+  "bindsnet.network.shapes.local.Local.layout": "(self, x)",
+  "bindsnet.network.shapes.local.Local.offset": "(self, b)",
+  "bindsnet.network.shapes.local.Local.rewarded": "(self, rate, reward, e)",
+  "bindsnet.network.shapes.local.Local.source_positive": "(self, w)",
+  "bindsnet.network.shapes.local.MCC_LocalConnection": "(source, target, kernel_size, stride, n_filters, nu=None, reduction=None, weight_decay=0.0, w_dtype=torch.float32, input_shape=None, **kwargs)",
+  "bindsnet.network.shapes.local.MCC_LocalConnection1D": "(source, target, kernel_size, stride, n_filters, nu=None, reduction=None, weight_decay=0.0, w_dtype=torch.float32, **kwargs)",
+  "bindsnet.network.shapes.local.MCC_LocalConnection2D": "(source, target, kernel_size, stride, n_filters, nu=None, reduction=None, weight_decay=0.0, w_dtype=torch.float32, **kwargs)",
+  "bindsnet.network.shapes.local.MCC_LocalConnection3D": "(source, target, kernel_size, stride, n_filters, nu=None, reduction=None, weight_decay=0.0, w_dtype=torch.float32, **kwargs)",
   "bindsnet.network.shapes.pool.MCC_MaxPool1dConnection": "(source, target, kernel_size, stride=1, padding=0, dilation=1, *, decay=None, device=None, traces=False)",
   "bindsnet.network.shapes.pool.MCC_MaxPool2dConnection": "(source, target, kernel_size, stride=1, padding=0, dilation=1, *, decay=None, device=None, traces=False)",
   "bindsnet.network.shapes.pool.MCC_MaxPool3dConnection": "(source, target, kernel_size, stride=1, padding=0, dilation=1, *, decay=None, device=None, traces=False)",
@@ -574,10 +592,13 @@
   "bindsnet.network.topology_features.Probability.initialize_value": "(self)",
   "bindsnet.network.topology_features.Probability.sparse_bernoulli": "(self)",
   "bindsnet.network.topology_features.Updating": "(name, parent_feature)",
-  "bindsnet.network.topology_features.Weight": "(name, value=None, value_dtype=torch.float32, range=None, norm=None, norm_frequency='sample', learning_rule=None, nu=None, reduction=None, enforce_polarity=False, decay=0.0, sparse=False, batch_size=1, **kwargs)",
+  "bindsnet.network.topology_features.Weight": "(name, value=None, value_dtype=torch.float32, range=None, norm=None, norm_frequency='sample', learning_rule=None, nu=None, reduction=None, enforce_polarity=False, decay=0.0, sparse=False, batch_size=1, mask=None, **kwargs)",
+  "bindsnet.network.topology_features.Weight.apply_mask": "(self)",
   "bindsnet.network.topology_features.Weight.compute": "(self, s)",
   "bindsnet.network.topology_features.Weight.initialize_value": "(self)",
+  "bindsnet.network.topology_features.Weight.load_mask": "(self, mask)",
   "bindsnet.network.topology_features.Weight.normalize": "(self, time_step_norm=False)",
+  "bindsnet.network.topology_features.Weight.prime_feature": "(self, connection, device, **kwargs)",
   "bindsnet.network.topology_features.read_polarity": "(how)",
   "bindsnet.pipeline.action.select_first_spike": "(pipeline, **kwargs)",
   "bindsnet.pipeline.action.select_highest": "(pipeline, **kwargs)",

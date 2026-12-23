@@ -331,6 +331,10 @@ MCC_SPECS = {
     "MCC_Conv1dConnection": ("Conv", (2, 12), (3, 10), {"kernel_size": 3}),
     "MCC_Conv2dConnection": ("Conv", (2, 8, 8), (3, 6, 6), {"kernel_size": 3}),
     "MCC_Conv3dConnection": ("Conv", (1, 6, 6, 6), (2, 4, 4, 4), {"kernel_size": 3}),
+    "MCC_LocalConnection": ("Dense", *CONNECTION_SPECS["LocalConnection"]),
+    "MCC_LocalConnection1D": ("Local", *CONNECTION_SPECS["LocalConnection1D"]),
+    "MCC_LocalConnection2D": ("Local", *CONNECTION_SPECS["LocalConnection2D"]),
+    "MCC_LocalConnection3D": ("Local", *CONNECTION_SPECS["LocalConnection3D"]),
     "MCC_MaxPool1dConnection": (
         "MaxPool",
         (2, 8),

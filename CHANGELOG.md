@@ -277,6 +277,49 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   Input without a batch dimension, `[time, channels, *size]`, works for one channel, with
   every rule. With more channels it is refused: `Network.run` takes the channels for the
   batch, and the old classes then give each of these samples the whole input.
+- `MCC_LocalConnection1D`, `MCC_LocalConnection2D` and `MCC_LocalConnection3D` (in
+  `bindsnet.network.topology`): functions that take the arguments of `LocalConnection1D`,
+  `LocalConnection2D` and `LocalConnection3D` and return a `MulticompartmentConnection`
+  with the shape `Local` (in `bindsnet.network.shapes`). `MCC_LocalConnection` does the
+  same for `LocalConnection`: a dense connection whose weights outside the receptive
+  fields are held at 0 by a mask. On the CPU with one sample the results equal those of
+  the old classes bit for bit, except `MSTDP` with `MCC_LocalConnection`, which is equal
+  up to rounding, as for `MCC_Connection`; with more samples or on a GPU all are equal up
+  to rounding. A network saved with an old class as a `state_dict` loads. New for local
+  connections: the rule `DiehlAndCook` in 1D to 3D, a reward per sample of shape
+  `[batch, 1, 1]` in 1D to 3D, `zero_lag`, target layers of `CSRMNodes`, and every feature
+  that is not sparse, except the two adaptation features. Results differ from the old
+  classes where those are wrong:
+  - `PostPre`, `Hebbian`, `MSTDP` and `MSTDPET` learn the right weights with more than one
+    input channel in 1D to 3D.
+  - `MSTDPET` learns the right weights with a kernel that differs between the dimensions
+    in 2D and 3D, and uses `reduction`, which the old classes ignore in 1D to 3D.
+  - `b` adds to the input of each target neuron in 1D to 3D. The old classes ignore it.
+  - `MCC_LocalConnection` reads the right inputs when height and width differ. The old
+    class reads wrong ones or raises an error. A file of such a network loads and goes on
+    with the inputs it was trained on, with a warning.
+  - With a `wmin` other than 0, `MCC_LocalConnection` still has no weights outside the
+    receptive fields, and a weight given as 0 stays 0. In the old class every weight
+    becomes at least `wmin`.
+  - A `w` with weights outside the receptive fields: `MCC_LocalConnection` sets these to 0
+    and gives a warning. The old class uses them.
+  - `Network.run(masks=...)` adds to the mask of `MCC_LocalConnection`. In the old class it
+    replaces it, so that weights outside the receptive fields grow.
+  - `Dales_rule` keeps the sign of each source neuron. In the old classes in 1D to 3D it
+    sets every weight to 0.
+  - `norm` divides by the sum of the absolute weights, as `Connection` does. The old
+    classes divide by the plain sum: with negative weights the factor can be very large or
+    change every sign.
+
+  `MCC_LocalConnection` takes the height and width of the source layer when
+  `input_shape` is not given; the old class always takes a square. The number of source
+  neurons that a kernel reads multiplies `norm` there, as before. The limits on rules,
+  rates per weight, bias and input without a batch dimension are those of the
+  convolutions.
+- `Weight` takes a `mask=`, a bool tensor in the form of the weights: where it is `True`
+  the weight is held at 0, also while learning and after a write into `conn.w`, from the
+  next step on (after a write through `.data`, from the next run on). It is saved in the
+  `state_dict`. Not for a sparse weight, which already leaves out what is not stored.
 - `MCC_MaxPool1dConnection`, `MCC_MaxPool2dConnection` and `MCC_MaxPool3dConnection` (in
   `bindsnet.network.topology`): functions that take the arguments of `MaxPool1dConnection`,
   `MaxPool2dConnection` and `MaxPoo3dConnection` and return a `MulticompartmentConnection`
@@ -340,7 +383,7 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   0.3.5 saved whole; they must go on exactly as they did there.
 - `test/network/test_conv_equivalence.py` and `test_shape_conv.py`: compare the
   multicompartment convolutions with the old classes, and with a plain double-precision
-  loop.
+  loop. `test_local_equivalence.py` and `test_shape_local.py` do so for local connections.
 - `test/network/test_shape_pool.py`: compares the multicompartment max pooling with the
   old classes, and with a plain double-precision loop.
 - `examples/benchmark/mcc_vs_old_bench.py`: time and memory of the old connection

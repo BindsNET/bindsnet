@@ -16,6 +16,10 @@ from bindsnet.network.shapes import (
     MCC_Conv1dConnection,
     MCC_Conv2dConnection,
     MCC_Conv3dConnection,
+    MCC_LocalConnection,
+    MCC_LocalConnection1D,
+    MCC_LocalConnection2D,
+    MCC_LocalConnection3D,
     MCC_MaxPool1dConnection,
     MCC_MaxPool2dConnection,
     MCC_MaxPool3dConnection,
@@ -376,7 +380,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 feature.range = [
                     fn(r) if isinstance(r, torch.Tensor) else r for r in bounds
                 ]
-                feature._bounds = None
+                feature._bounds = feature._held = None
             rule = getattr(feature, "learning_rule", None)
             if rule is not None:
                 _move_tensors(rule, fn, skip=("nu",), keep_type=True)
@@ -634,6 +638,7 @@ class _Fold:
         "made_from",  # (feature, value, change count or None) of the constant features
         "pipeline",  # the features themselves, to see an edit of the list by hand
         "may_learn",  # whether a learning step may change it
+        "masked",  # the one feature, if it has a mask to look after, else None
     )
 
     def fresh(self, pipeline: list) -> bool:
@@ -649,7 +654,7 @@ class _Fold:
                 return False
             if version is not None and change_count(value) != version:
                 return False
-        return True
+        return self.masked is None or self.masked._mask_holds()
 
 
 class MulticompartmentConnection(AbstractMulticompartmentConnection):
@@ -776,6 +781,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         weight = self._get_weight()
         value, moved = weight.value, False
         if new is value:  # ``conn.w -= x`` has already written in place
+            weight.apply_mask()
             return
         if value.is_sparse:
             new = new if new.is_sparse else new.to_sparse()
@@ -788,6 +794,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             )
         with torch.no_grad():
             value.copy_(new)
+        weight.apply_mask()
         self._fold_cache = None
         if moved:
             weight.learning_rule.reset_state_variables()
@@ -925,6 +932,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             saved.update({f"{key}.{k}": v for k, v in extra.items()})
             if getattr(f, "positive", None) is not None:
                 saved[f"{key}.positive"] = f.positive
+            if hasattr(f, "load_mask") and f.mask is not None:
+                saved[f"{key}.mask"] = f.mask
             rule = getattr(f, "learning_rule", None)
             if getattr(rule, "state", ()):
                 state = rule.state_tensors()
@@ -977,6 +986,12 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                     extras[name] = t
             if extras:
                 f.load_extra_state_tensors(extras)
+            if hasattr(f, "load_mask"):  # a ``Weight``
+                mask = take(f"{key}.mask", missing=f.mask is not None)
+                try:
+                    f.load_mask(mask)
+                except ValueError as error:
+                    error_msgs.append(f"{key}.mask: {error}")
             if saved is None:
                 continue
             # The signs and the rule state of a file belong to its own options. A
@@ -1085,6 +1100,9 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         weight.range = bounds
         if prefix + "Dales_rule" in state_dict:
             state_dict[f"{key}.positive"] = state_dict.pop(prefix + "Dales_rule")
+        if prefix + "mask" in state_dict:  # of ``LocalConnection``
+            state_dict[f"{key}.mask"] = state_dict.pop(prefix + "mask")
+            state_dict.pop(prefix + "locations", None)  # the mask holds the same places
         b = state_dict.pop(prefix + "b", None)
         if b is not None:
             bias = self._target_bias
@@ -1188,6 +1206,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         a = b = bias = None  # A and B of compute(), and an offset given per target
         deferred, made_from, constant = (), [], True
         averaged = may_learn = False
+        masked = None
         for f in self.pipeline:
             factor = f.compute(s)
             # Side effects of a step (weight normalization at every time step) run
@@ -1250,7 +1269,10 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         if len(made_from) == 1 and a is made_from[0][1]:
             # One weight and nothing else: ``a`` is its own tensor, which shows a change
             # in place by itself.
+            one = made_from[0][0]
             made_from = [(*made_from[0][:2], None)]
+            if hasattr(one, "_mask_holds") and one.mask is not None:
+                masked = one
             if len(self.pipeline) == 1:
                 may_learn = not self.pipeline[0].value_only
         # A gradient passes back through a graph once, so a new one after each step.
@@ -1260,6 +1282,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         fold.pipeline = self.pipeline[:]  # a list or a tuple, as it was given
         fold.a, fold.bias, fold.offset, fold.averaged = a, bias, offset, averaged
         fold.deferred, fold.made_from, fold.may_learn = deferred, made_from, may_learn
+        fold.masked = masked
         self.__dict__["_fold_cache"] = fold if constant else None
         return fold
 
@@ -1345,7 +1368,9 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         # Normalize pipeline features
         self._fold_cache = None
         for f in self.pipeline:
-            vars(f).pop("_bounds", None)  # a limit may be changed through ``.data``
+            # A limit or a weight may be changed through ``.data``, which is not counted.
+            vars(f).pop("_bounds", None)
+            vars(f).pop("_held", None)
             f.normalize()
 
     def reset_state_variables(self) -> None:

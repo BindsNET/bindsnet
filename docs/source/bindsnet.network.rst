@@ -46,6 +46,11 @@ bindsnet.network.shapes package
    :undoc-members:
    :show-inheritance:
 
+.. automodule:: bindsnet.network.shapes.local
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 .. automodule:: bindsnet.network.shapes.pool
    :members:
    :undoc-members:
