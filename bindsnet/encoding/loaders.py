@@ -51,9 +51,9 @@ def poisson_loader(
 
     Keyword arguments:
 
-    :param bool approx: Use alternate faster, less accurate computation.
-    :param bool true_poisson: Draw a Poisson process instead of the more regular trains
-        of the default (see ``bindsnet.encoding.poisson``).
+    :param bool approx: Use a rough approximation instead.
+    :param bool true_poisson: ``False`` for the more regular trains of the versions
+        before 0.4.0 (see ``bindsnet.encoding.poisson``).
     :param device: Device of the spikes, ``"cpu"`` if left out.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or ``torch.uint8``
         (see ``bindsnet.encoding.poisson``).

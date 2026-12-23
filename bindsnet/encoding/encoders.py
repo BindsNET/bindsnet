@@ -100,19 +100,19 @@ class PoissonEncoder(Encoder):
         time: int,
         dt: float = 1.0,
         approx: bool = False,
-        true_poisson: bool = False,
+        true_poisson: bool = True,
         **kwargs,
     ):
         # language=rst
         """
         Creates a callable PoissonEncoder which encodes as defined in
-        ``bindsnet.encoding.poisson``. By default the trains are more regular than a
-        Poisson process; see there.
+        ``bindsnet.encoding.poisson``.
 
         :param time: Length of the spike train per input variable.
         :param dt: Simulation time step.
-        :param approx: Bool: use alternate faster, less accurate computation.
-        :param true_poisson: Draw a Poisson process instead.
+        :param approx: Bool: use a rough approximation instead.
+        :param true_poisson: ``False`` for the more regular trains of the versions
+            before 0.4.0.
 
         Keyword arguments:
 

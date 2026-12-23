@@ -161,19 +161,25 @@ def poisson(
     device="cpu",
     approx=False,
     spike_dtype: Optional[torch.dtype] = None,
-    true_poisson: bool = False,
+    true_poisson: bool = True,
     **kwargs,
 ) -> torch.Tensor:
     # language=rst
     """
-    Generates random spike trains based on input intensity. Inputs must be non-negative,
-    and give the firing rate in Hz.
+    Generates Poisson spike trains based on input intensity. Inputs must be
+    non-negative, and give the firing rate in Hz.
 
-    By default a train is **not** a Poisson process: it is more regular. The gaps
-    between spikes, counted in time steps, are drawn from a Poisson distribution with
-    mean ``m = 1000 / (rate * dt)``. Their coefficient of variation (standard deviation
-    divided by mean) is ``1 / sqrt(m)``: 0.07 at 5 Hz and 0.32 at 100 Hz with ``dt=1``,
-    where a Poisson process has 1. Two more effects follow:
+    Each step is a draw of its own, with probability ``rate * dt / 1000`` of a spike: a
+    Poisson process in steps of ``dt``, with at most one spike per step. The rate is
+    exact from the first step on. The coefficient of variation of the gaps between
+    spikes (standard deviation divided by mean) is ``sqrt(1 - rate * dt / 1000)``, which
+    is near 1, the value of a Poisson process, when spikes are rare.
+
+    ``true_poisson=False`` gives the trains of the versions before 0.4.0, which are
+    **not** a Poisson process but more regular. Their gaps, counted in time steps, are
+    drawn from a Poisson distribution with mean ``m = 1000 / (rate * dt)``, so their
+    coefficient of variation is ``1 / sqrt(m)``: 0.07 at 5 Hz and 0.32 at 100 Hz with
+    ``dt=1``. Two more effects follow:
 
     - The first gap is counted from the start, so the first steps are nearly silent and
       a train has up to half a spike less than ``rate`` times its length: 4.5 instead of
@@ -181,23 +187,18 @@ def poisson(
     - A gap of 0 becomes 1, which lowers high rates: with ``dt=1``, 400 Hz gives 387 Hz
       and 1000 Hz gives 731 Hz.
 
-    With ``true_poisson=True`` each step is a draw of its own, with probability
-    ``rate * dt / 1000`` of a spike: a Poisson process in steps of ``dt``, with at most
-    one spike per step. The rate is exact from the first step on, and the coefficient of
-    variation of the gaps is ``sqrt(1 - rate * dt / 1000)``, which is near 1 when spikes
-    are rare.
-
     :param datum: Tensor of shape ``[n_1, ..., n_k]``.
     :param time: Length of the spike train per input variable.
     :param dt: Simulation time step.
     :param device: target destination of poisson spikes.
-    :param approx: Bool: use alternate faster, less accurate computation.
+    :param approx: Bool: use a rough approximation instead, whatever ``true_poisson``
+        says.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
         ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
         default becomes ``torch.bool`` in 0.4.0.
-    :param true_poisson: Draw a Poisson process instead of the regular trains of the
-        default. Rates above ``1000 / dt`` Hz (one spike per step) raise an error, and
-        so does ``approx=True``.
+    :param true_poisson: ``True`` for a Poisson process, where a rate above
+        ``1000 / dt`` Hz (one spike per step) raises an error; ``False`` for the more
+        regular trains of the versions before 0.4.0.
     :return: Tensor of shape ``[time, n_1, ..., n_k]`` of spikes.
     """
     spike_dtype = _spike_dtype(spike_dtype, "poisson")
@@ -208,18 +209,6 @@ def poisson(
     datum = datum.flatten().to(device)
     time = int(time / dt)
 
-    if true_poisson:
-        if approx:
-            raise ValueError("approx and true_poisson cannot both be True")
-        spike_prob = datum * (dt / 1000)
-        if (spike_prob > 1).any():
-            raise ValueError(
-                f"true_poisson gives at most one spike per step, so rates must not be "
-                f"above 1000 / dt = {1000 / dt:g} Hz; the highest is {datum.max():g} Hz"
-            )
-        spikes = torch.bernoulli(spike_prob.expand(time, size))
-        return spikes.view(time, *shape).to(spike_dtype)
-
     if approx:
         # random normal power awful approximation
         x = torch.randn((time, size), device=device).abs()
@@ -227,6 +216,17 @@ def poisson(
         y = torch.tensor(x < 0.6, dtype=torch.bool, device=device)
 
         return y.view(time, *shape).to(spike_dtype)
+    elif true_poisson:
+        spike_prob = datum * (dt / 1000)
+        if (spike_prob > 1).any():
+            raise ValueError(
+                f"A Poisson train has at most one spike per step, so rates must not be "
+                f"above 1000 / dt = {1000 / dt:g} Hz; the highest is {datum.max():g} "
+                f"Hz. Lower the rates or dt, or pass true_poisson=False for the trains "
+                f"of the versions before 0.4.0, which stay below the rate asked for."
+            )
+        spikes = torch.bernoulli(spike_prob.expand(time, size))
+        return spikes.view(time, *shape).to(spike_dtype)
     else:
         # Compute firing rates in seconds as function of data intensity,
         # accounting for simulation time step.

@@ -287,7 +287,8 @@ def _encoders(dt):
         rates = 64.0 * torch.rand(b, 64, generator=g)  # Hz
         probs = torch.rand(b, 32, generator=g)
         return {
-            "in_p": poisson(datum=rates, time=T * dt, dt=dt),
+            # The goldens were made when these regular trains were the default.
+            "in_p": poisson(datum=rates, time=T * dt, dt=dt, true_poisson=False),
             "in_b": bernoulli(datum=probs, time=T * dt, dt=dt, max_prob=0.3),
         }
 

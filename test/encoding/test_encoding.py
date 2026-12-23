@@ -183,7 +183,7 @@ class TestPoissonStatistics:
 
     Sample size: one train of ``STEPS`` = 2,000,000 steps per rate. That gives about
     ``STEPS * rate * dt / 1000`` gaps: 5,000 in the smallest case (5 Hz, ``dt`` 0.5) and
-    800,000 in the largest (400 Hz, ``dt`` 1; 775,000 for the default).
+    800,000 in the largest (400 Hz, ``dt`` 1; 775,000 for the regular trains).
 
     Limits: ``Z`` = 5 standard errors, computed from that sample size. A correct encoder
     with another seed or torch version fails one comparison with a chance of about 6e-7,
@@ -244,12 +244,12 @@ class TestPoissonStatistics:
 
     @pytest.mark.parametrize("true_poisson", [False, True])
     def test_chance_of_a_spike_at_each_step(self, true_poisson):
-        # The first gap is counted from the start. By default the first steps are
-        # therefore nearly silent; in a Poisson process every step has the same chance.
+        # In a Poisson process every step has the same chance. The regular trains count
+        # their first gap from the start, so their first steps are nearly silent.
         # Sample size: 100,000 inputs at each of 40 steps; limit: ``Z`` binomial standard
         # errors of the share of inputs that spike.
         # Wrong changes that fail: the train starts one step late; one draw shared by all
-        # inputs; by default, too few gaps to fill the train.
+        # inputs; for the regular trains, too few gaps to fill the train.
         n, steps, hz = 100_000, 40, 200.0
         torch.manual_seed(0)
         spikes = poisson(
@@ -269,21 +269,45 @@ class TestPoissonStatistics:
             limit = self.Z * math.sqrt(c * (1 - c) / n)
             assert abs(spikes[i].double().mean().item() - c) < limit, f"step {i}"
 
-    def test_true_poisson_refuses_what_it_cannot_do(self):
-        # Wrong change that fails: either check removed. A rate above one spike per
-        # step cannot be reached, and ``approx`` is another way to make the train.
+    def test_a_rate_above_one_spike_per_step_is_refused(self):
+        # Wrong change that fails: the check removed.
         rates = torch.tensor([10.0, 1001.0])
-        with pytest.raises(ValueError, match="1000 / dt"):
-            poisson(rates, time=10, true_poisson=True, spike_dtype=torch.bool)
-        poisson(rates, time=10, dt=0.5, true_poisson=True, spike_dtype=torch.bool)
-        with pytest.raises(ValueError, match="approx"):
-            poisson(
-                rates[:1],
-                time=10,
-                approx=True,
-                true_poisson=True,
-                spike_dtype=torch.bool,
-            )
+        with pytest.raises(ValueError, match="1000 / dt.*true_poisson=False"):
+            poisson(rates, time=10, spike_dtype=torch.bool)
+        poisson(rates, time=10, dt=0.5, spike_dtype=torch.bool)
+        poisson(rates, time=10, true_poisson=False, spike_dtype=torch.bool)
+
+    def test_poisson_process_is_the_default(self):
+        # Wrong change that fails: ``true_poisson=False`` as the default of ``poisson`` or
+        # of ``PoissonEncoder``.
+        rates = torch.full((1, 50), 100.0)
+        kwargs = dict(time=200, spike_dtype=torch.bool)
+        calls = [
+            lambda **kw: poisson(rates[0], **kwargs, **kw),
+            lambda **kw: PoissonEncoder(**kwargs, **kw)(rates[0]),
+            lambda **kw: next(poisson_loader(rates, **kwargs, **kw)),
+        ]
+        for call in calls:
+            out = []
+            for kw in ({}, dict(true_poisson=True), dict(true_poisson=False)):
+                torch.manual_seed(0)
+                out.append(call(**kw))
+            assert torch.equal(out[0], out[1])
+            assert not torch.equal(out[0], out[2])
+
+    def test_approx_is_used_when_asked_for(self):
+        # Wrong change that fails: ``true_poisson``, on by default, checked before
+        # ``approx``.
+        rates = torch.full((50,), 100.0)
+        kwargs = dict(time=200, approx=True, spike_dtype=torch.bool)
+        torch.manual_seed(0)
+        expected = torch.randn(200, 50).abs() ** ((rates * 0.11 + 5) / 50) < 0.6
+        for encode in (
+            lambda: poisson(rates, **kwargs),
+            lambda: PoissonEncoder(**kwargs)(rates),
+        ):
+            torch.manual_seed(0)
+            assert torch.equal(encode(), expected)
 
     def test_true_poisson_through_encoder_and_loader(self):
         # Wrong change that fails: the loader or the encoder drops the argument.

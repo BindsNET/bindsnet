@@ -27,8 +27,8 @@ the library provides.
 - **Preprocessing → spikes:** `transforms.ToTensor()` then scaling by `--intensity`
   (default 128 in `eth_mnist.py`), then rate coding via
   `bindsnet.encoding.PoissonEncoder(time, dt)` — pixel intensities become the rates (Hz)
-  of random spike trains over `time` ms at step `dt`. By default these are more regular
-  than a Poisson process (see `bindsnet.encoding.poisson`).
+  of Poisson spike trains over `time` ms at step `dt`. Before 0.4.0 the trains were more
+  regular than a Poisson process (`true_poisson=False` in `bindsnet.encoding.poisson`).
 
 ### Atari — Breakout (and Space Invaders)
 - **Loader:** `bindsnet.environment.GymEnvironment("BreakoutDeterministic-v4")`

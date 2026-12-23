@@ -79,7 +79,11 @@ def build(name, T):
         net = DiehlAndCook2015(
             n_inpt=784, n_neurons=400, batch_size=b, inpt_shape=(1, 28, 28)
         )
-        return net, {"X": poisson(torch.rand(b, 1, 28, 28) * 128, time=T)}, {}
+        return (
+            net,
+            {"X": poisson(torch.rand(b, 1, 28, 28) * 128, time=T, true_poisson=False)},
+            {},
+        )
     if name.startswith("conn_postpre"):
         b = int(name.split("_b")[1])
         net = Network(dt=1.0, batch_size=b)
@@ -95,7 +99,11 @@ def build(name, T):
             norm=78.4,
         )
         net.add_connection(conn, "in", "out")
-        return net, {"in": poisson(torch.rand(b, 784) * 128, time=T)}, {}
+        return (
+            net,
+            {"in": poisson(torch.rand(b, 784) * 128, time=T, true_poisson=False)},
+            {},
+        )
     if name == "local2d_postpre":
         net = Network(dt=1.0)
         net.add_layer(Input(shape=[1, 28, 28], traces=True), "in")
@@ -112,7 +120,11 @@ def build(name, T):
             wmax=1,
         )
         net.add_connection(conn, "in", "out")
-        return net, {"in": poisson(torch.rand(1, 1, 28, 28) * 128, time=T)}, {}
+        return (
+            net,
+            {"in": poisson(torch.rand(1, 1, 28, 28) * 128, time=T, true_poisson=False)},
+            {},
+        )
     if name == "conn_mstdp":
         net = Network(dt=1.0)
         net.add_layer(Input(n=784), "in")
@@ -126,7 +138,11 @@ def build(name, T):
             wmax=1,
         )
         net.add_connection(conn, "in", "out")
-        return net, {"in": poisson(torch.rand(1, 784) * 128, time=T)}, {"reward": 1.0}
+        return (
+            net,
+            {"in": poisson(torch.rand(1, 784) * 128, time=T, true_poisson=False)},
+            {"reward": 1.0},
+        )
     raise ValueError(f"unknown workload {name}")
 
 

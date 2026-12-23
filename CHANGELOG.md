@@ -7,6 +7,16 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 ## [Unreleased]
 
 ### Results changes (read this before upgrading)
+- `poisson`, `PoissonEncoder` and `poisson_loader` now draw a Poisson process: every step
+  has the probability `rate * dt / 1000` of a spike, whatever came before. Before, the
+  trains were more regular, although the documentation called them Poisson: the standard
+  deviation of the gaps between spikes was 7% of their mean at 5 Hz and 32% at 100 Hz,
+  where a Poisson process has about 100%. They also started nearly silent, so a 20 Hz
+  input over 250 ms gave 4.5 spikes instead of 5, and fell short of high rates (387 Hz
+  for 400 Hz with `dt=1`). Affects every network with this encoder, the MNIST examples
+  too. To get the old numbers, pass `true_poisson=False`. A rate above `1000 / dt` Hz,
+  more than one spike per step, now raises an error. The new trains are made about 10
+  times faster on a CPU.
 - Learning on a sparse multicompartment weight changes only the weights that are stored.
   Before, the first updates filled in the missing ones: a matrix that was 10% full was
   90% full after 50 steps of `PostPre`. Now a missing synapse stays missing, and a stored
@@ -338,12 +348,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   against another.
 - `spike_dtype` argument for the spike encoders: `torch.bool` or `torch.uint8` (see
   Deprecated).
-- `true_poisson` argument for `poisson`, `PoissonEncoder` and `poisson_loader`: every step
-  is a draw of its own, with probability `rate * dt / 1000` of a spike, which gives a
-  Poisson process in steps of `dt`. The default stays as it was. It is more regular than a
-  Poisson process, starts nearly silent, and falls short of high rates; the docstring of
-  `poisson` now says so, with numbers. Rates above `1000 / dt` Hz are refused with an
-  error.
+- `true_poisson` argument for `poisson`, `PoissonEncoder` and `poisson_loader`: `False`
+  gives the trains of the versions before 0.4.0 (see Results changes).
 - Contributor rules for AI-assisted work (`CONTRIBUTING.md`, "AI-assisted
   contributions"): AI tools are welcome, a human must have read and run every change,
   and autonomous agents may not submit. The pull request template has an "AI

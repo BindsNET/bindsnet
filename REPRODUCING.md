@@ -16,6 +16,14 @@ the data it needs (declared in [DATA.md](DATA.md)).
 > reproduced with the release it was produced on; please name that release in the
 > publication, ideally by its version DOI (see "Citing the software" in the README).
 
+> **Input spikes since 0.4.0.** The numbers below were measured with the input trains of
+> the versions before 0.4.0, which were more regular than a Poisson process. The scripts
+> now draw a Poisson process, so the same commands give other numbers. For the old trains,
+> add `true_poisson=False` to each `PoissonEncoder(...)` or `poisson(...)` in the script.
+> For the batched ETH MNIST row, seeds 0 to 4 on an A100 GPU gave the same mean test
+> accuracy with both: all-activity 0.816 and 0.816, proportion-weighting 0.827 (old) and
+> 0.826 (new). The other rows have not been measured again.
+
 ## Model → code → command map
 
 Run the MNIST commands from `examples/mnist/` (the scripts read and download MNIST at
