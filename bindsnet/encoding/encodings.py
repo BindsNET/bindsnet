@@ -82,7 +82,7 @@ def single(
     datum = torch.tensor(datum, device=device)
     quantile = torch.quantile(datum, 1 - sparsity)
     s = torch.zeros([time, *shape], device=device)
-    s[0] = torch.where(datum > quantile, torch.ones(shape), torch.zeros(shape))
+    s[0] = datum > quantile
     return s.to(spike_dtype)
 
 
@@ -281,7 +281,7 @@ def rank_order(
 
     # Create spike times in order of decreasing intensity.
     datum = datum / datum.max()
-    times = torch.zeros(size)
+    times = torch.zeros(size, device=device)
     times[datum != 0] = 1 / datum[datum != 0]
     times *= time / times.max()  # Extended through simulation time.
     times = torch.ceil(times).long()
@@ -291,6 +291,6 @@ def rank_order(
     spikes = torch.zeros(time, size, device=device, dtype=spike_dtype)
     fire = (times > 0) & (times < time)
     idx = fire.nonzero(as_tuple=False).squeeze(1)
-    spikes[(times[fire] - 1).to(device), idx.to(device)] = 1
+    spikes[times[fire] - 1, idx] = 1
 
     return spikes.reshape(time, *shape)

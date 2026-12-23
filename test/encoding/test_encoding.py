@@ -298,3 +298,52 @@ class TestPoissonStatistics:
         torch.manual_seed(0)
         loaded = next(poisson_loader(rates.unsqueeze(0), **kwargs))
         assert torch.equal(loaded, expected)
+
+
+class TestDeviceAndLoaderOptions:
+    """
+    Every encoder works with ``device="cuda"``, and a loader passes all its options on.
+    """
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    @pytest.mark.parametrize("input_device", ["cpu", "cuda"])
+    @pytest.mark.parametrize("encode", [single, rank_order])
+    def test_spikes_on_the_gpu_equal_those_on_the_cpu(self, encode, input_device):
+        # Wrong change that fails: ``torch.ones(shape)`` in ``single`` or
+        # ``torch.zeros(size)`` in ``rank_order`` without ``device``.
+        torch.manual_seed(0)
+        datum = torch.rand(6, 7) * 9
+        datum[0, 0] = 0
+        expected = encode(datum, time=50, spike_dtype=torch.bool)
+        assert expected.any()
+        spikes = encode(
+            datum.to(input_device), time=50, device="cuda", spike_dtype=torch.bool
+        )
+        assert spikes.device.type == "cuda"
+        assert torch.equal(spikes.cpu(), expected)
+
+    @pytest.mark.parametrize("device", ["cpu", "cuda"])
+    @pytest.mark.parametrize(
+        "loader, encode, options",
+        [
+            (bernoulli_loader, bernoulli, dict(max_prob=0.5)),
+            (poisson_loader, poisson, dict(approx=True)),
+            (poisson_loader, poisson, dict(true_poisson=True)),
+            (rank_order_loader, rank_order, dict()),
+        ],
+    )
+    def test_loader_passes_its_options_on(self, loader, encode, options, device):
+        # Wrong change that fails: a loader that leaves out ``device`` (on a machine
+        # with a GPU) or one of ``options``.
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("needs a GPU")
+        data = torch.rand(2, 6, 7) * 100
+        options = dict(time=50, device=device, spike_dtype=torch.bool, **options)
+        torch.manual_seed(0)
+        expected = [encode(datum, **options) for datum in data]
+        torch.manual_seed(0)
+        loaded = list(loader(data, **options))
+        assert len(loaded) == len(expected)
+        for spikes, e in zip(loaded, expected):
+            assert spikes.device.type == device
+            assert torch.equal(spikes, e)

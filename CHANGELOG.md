@@ -210,6 +210,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `reduction` of your own. Affects code that gives a run with one sample a reward
   `[n, 1, 1]` or `[n, *weights]` with n above 1. To get the old numbers, reduce the
   rewards to one before the run, for example `reward.sum(0, keepdim=True)`.
+- `bernoulli_loader`, `poisson_loader` and `rank_order_loader` pass every option on to
+  the encoder. Before, all three ignored `device` and returned spikes on the CPU, and
+  `poisson_loader` ignored `approx`, both without a message. Affects code that gives a
+  loader one of these: the spikes now lie on that device, where the random numbers are
+  others, or come from the approximate computation. To get the old numbers, leave the
+  option out.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
@@ -368,6 +374,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     every step writes again: `clone()` it to keep it.
 
 ### Fixed
+- `single` and `rank_order`, with their encoders, work with `device="cuda"`. Before, they
+  stopped with "Expected all tensors to be on the same device". The spikes equal those
+  on the CPU.
 - `bernoulli` and `rank_order`, with their encoders and loaders, no longer change the
   tensor they are given. Before, both divided it in place by its maximum (`bernoulli` only
   if that was above 1) when it was already on the device of the encoder, so a loader
