@@ -20,13 +20,20 @@ Covered:
 * ``rank_order`` encoding is vectorised.
 * Convolutional and local connections normalize every kernel in one operation
   instead of a Python loop over kernels.
+* Multicompartment ``MSTDP`` adds a batch's update to the weights in one ``addmm_``
+  call instead of two, so that they are rounded once.
 """
 
+import os
+import subprocess
+import sys
 import warnings
+from pathlib import Path
 
 import pytest
 import torch
 
+import bindsnet
 from bindsnet.encoding import rank_order
 from bindsnet.learning import (
     MSTDP,
@@ -969,3 +976,113 @@ def test_input_passes_real_values_unchanged():
     inp.forward(x)
     assert inp.s.dtype == torch.float32
     assert torch.equal(inp.s, x)
+
+
+class TestMccMstdpBatched:
+    """Above batch size 1, MCC_learning.MSTDP adds both halves of its update to the
+    weights in one ``addmm_`` call (0.4.0). Both tests drive the rule with fixed random
+    spikes, so rounding cannot change what fires."""
+
+    N_IN, N_OUT, NU = 40, 12, 1e-3
+
+    def _learn(self, cls, w0, pre, post, rewards):
+        """Final weights of the old (``Connection``) or the multicompartment rule."""
+        net = Network(dt=1.0, batch_size=pre.size(1))
+        net.add_layer(Input(n=self.N_IN), "in")
+        net.add_layer(LIFNodes(n=self.N_OUT), "out")
+        source, target = net.layers["in"], net.layers["out"]
+        nu = (self.NU, self.NU)
+        if cls is Connection:
+            conn = Connection(source, target, w=w0.clone(), nu=nu, update_rule=MSTDP)
+        else:
+            feature = Weight(
+                "w",
+                w0.clone(),
+                range=[-100.0, 100.0],
+                nu=nu,
+                learning_rule=MCC_learning.MSTDP,
+            )
+            conn = MulticompartmentConnection(
+                source, target, device="cpu", pipeline=[feature]
+            )
+        net.add_connection(conn, "in", "out")
+        for t in range(len(pre)):
+            source.s, target.s = pre[t], post[t]
+            conn.update(learning=True, reward=rewards[t])
+        w = conn.w if cls is Connection else conn.pipeline[0].value
+        assert w.dtype == torch.float32
+        return w.detach().clone()
+
+    def _exact(self, w0, pre, post, rewards):
+        """Florian 2007, eqs. 3.9-3.12, from scratch in double precision, summed over
+        the batch: the reward of a step multiplies the eligibility of the step before.
+        """
+        decay = torch.exp(torch.tensor(-1.0 / 20.0, dtype=torch.float64))
+        batch = pre.size(1)
+        w = w0.double()
+        p_plus = torch.zeros(batch, self.N_IN, dtype=torch.float64)
+        p_minus = torch.zeros(batch, self.N_OUT, dtype=torch.float64)
+        eligibility = torch.zeros(self.N_IN, self.N_OUT, dtype=torch.float64)
+        for t in range(len(pre)):
+            s_pre, s_post = pre[t].double(), post[t].double()
+            w = w + self.NU * rewards[t] * eligibility
+            p_plus = p_plus * decay + s_pre
+            p_minus = p_minus * decay - s_post
+            eligibility = torch.einsum("bi,bj->ij", p_plus, s_post)
+            eligibility = eligibility + torch.einsum("bi,bj->ij", s_pre, p_minus)
+        return w
+
+    def _data(self, steps, batch):
+        g = torch.Generator().manual_seed(11)
+        w0 = torch.rand(self.N_IN, self.N_OUT, generator=g)
+        pre = torch.rand(steps, batch, self.N_IN, generator=g) < 0.3
+        post = torch.rand(steps, batch, self.N_OUT, generator=g) < 0.13
+        rewards = (2.0 * torch.rand(steps, generator=g) - 1.0).tolist()
+        return w0, pre, post, rewards
+
+    @pytest.mark.parametrize("batch", [1, 2, 5])
+    def test_matches_formula(self, batch):
+        """Both the one-sample path (two calls) and the batch path (one call).
+
+        Caught: the two factors of the second half stacked in the other order.
+        """
+        w0, *data = self._data(60, batch)
+        exact = self._exact(w0, *data)
+        assert (exact - w0).abs().max() > 1e-3
+        w = self._learn(MulticompartmentConnection, w0, *data)
+        assert torch.allclose(w.double(), exact, rtol=0.0, atol=2e-6)
+
+    def rounding_ratio(self):
+        """Error of the multicompartment rule against double precision, divided by the
+        old rule's (root mean square over the weights)."""
+        w0, *data = self._data(1000, 64)
+        exact = self._exact(w0, *data)
+        old, new = (
+            (self._learn(cls, w0, *data).double() - exact).pow(2).mean().sqrt().item()
+            for cls in (Connection, MulticompartmentConnection)
+        )
+        assert old > 0
+        return new / old
+
+    @pytest.mark.skipif(not torch.backends.mkl.is_available(), reason="needs MKL")
+    def test_rounds_like_the_old_rule(self):
+        """The rounding error is at most 1.2 times the old rule's (the limit set for the
+        100,000-step runs of December 2026; there: 1.54 with two calls, 1.03 with one).
+
+        Run in its own process, on the code path MKL picks by itself. On the path that
+        ``conftest.py`` pins for the goldens (``MKL_CBWR=COMPATIBLE``) one call can round
+        as badly as two: ratio 2.6 to 4.4 here, by number of threads.
+
+        Caught: the update added in two calls (ratio 1.46 here, against 1.04).
+        """
+        env = {k: v for k, v in os.environ.items() if k != "MKL_CBWR"}
+        roots = (Path(bindsnet.__file__).parents[1], Path(__file__).parent)
+        env["PYTHONPATH"] = os.pathsep.join(map(str, roots))
+        name = type(self).__name__
+        code = f"from {Path(__file__).stem} import {name} as T; print(T().rounding_ratio())"
+        run = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True
+        )
+        assert run.returncode == 0, run.stderr
+        ratio = float(run.stdout)
+        assert ratio <= 1.2, f"rounding error {ratio:.2f} times the old rule's"

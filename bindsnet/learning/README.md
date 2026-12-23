@@ -39,6 +39,18 @@ step against a from-scratch transcription of the paper.
   weight by the same amount at any simulation step. (`MSTDPET` does carry the
   paper's `dt` factor, eq. 2.7.)
 
+- **The two `MSTDP` rules differ in the last digits.** `MCC_learning.MSTDP` computes
+  the formula of `MSTDP` in other steps, so its weights are rounded differently. For
+  weights between 0 and 1, the largest error of either rule is about 5e-6 after 10,000
+  steps. In a long run a spike can then move, and from there the two runs part. In test
+  runs of up to 100,000 steps on random input this did not happen before step 3,036
+  with one sample, 212 with 16 and 109 with 64. `MSTDP` parts from a double-precision
+  run in the same way, so neither rule is the exact one. In those runs the rounding
+  error of `MCC_learning.MSTDP` was at most 1.15 times that of `MSTDP` (medians over 20
+  seeds); `test/network/test_perf_equivalence.py` keeps it below 1.2 times. The
+  exception is a CPU run with `MKL_CBWR=COMPATIBLE`, a setting for equal results on all
+  x86 processors: there it was up to 5 times larger at batch 64. Do not expect equal
+  spikes from the two in a long run; compare averages over seeds.
 - **Reward-rule traces are cleared by a reset but not saved.** Since 0.3.5,
   `reset_state_variables()` clears the state `MSTDP` (`p_plus`, `p_minus`,
   `eligibility`), `MSTDPET` (the same plus `eligibility_trace`) and `Rmax`

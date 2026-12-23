@@ -602,6 +602,12 @@ class MSTDP(MCC_LearningRule):
     """
     Reward-modulated STDP. Adapted from `(Florian 2007)
     <https://florian.io/papers/2007_Florian_Modulated_STDP.pdf>`_.
+
+    Same formula as ``learning.MSTDP``, in other steps, so the weights of the two differ
+    in the last digits. In a long run a spike can then move, and the two runs part. In
+    test runs on random input this did not happen before step 3,036 with one sample, 212
+    with 16 and 109 with 64. ``learning.MSTDP`` parts from a double-precision run in the
+    same way.
     """
 
     def __init__(
@@ -772,12 +778,26 @@ class MSTDP(MCC_LearningRule):
                 else:
                     alpha = float(self.nu[0]) * reward
                     if alpha != 0.0:
-                        self.feature_value.addmm_(
-                            self.p_plus.t(), self._prev_target_s, alpha=alpha
-                        )
-                        self.feature_value.addmm_(
-                            self._prev_source_s.t(), self.p_minus, alpha=alpha
-                        )
+                        if batch_size == 1:
+                            self.feature_value.addmm_(
+                                self.p_plus.t(), self._prev_target_s, alpha=alpha
+                            )
+                            self.feature_value.addmm_(
+                                self._prev_source_s.t(), self.p_minus, alpha=alpha
+                            )
+                        else:
+                            # Both products in one call, so the weights are rounded
+                            # once per step. Two calls round twice: over a batch of 64
+                            # the error grew to 1.5 times that of ``learning.MSTDP``.
+                            # With one sample it stays within 1.15 times, and two
+                            # calls are faster. (Measured on CUDA and on MKL's normal
+                            # paths. With MKL_CBWR=COMPATIBLE one call can round as
+                            # badly as two.)
+                            self.feature_value.addmm_(
+                                torch.cat((self.p_plus, self._prev_source_s)).t(),
+                                torch.cat((self._prev_target_s, self.p_minus)),
+                                alpha=alpha,
+                            )
         else:
             # Dense-eligibility path: averaging buffers, custom reductions, or
             # sparse weights.

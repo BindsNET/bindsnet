@@ -77,6 +77,15 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `[batch, source, target]` value, as before. A sparse `Probability` still draws
   separately for each sample, `batch_size` times. A feature class of your own that draws
   at random from a sparse value must now do the same.
+- The multicompartment `MSTDP` rule with more than one sample per batch adds its update
+  to the weights in one step instead of two, so the weights are rounded once. The
+  formula is the same. Before, its rounding error was up to 1.5 times that of the old
+  `MSTDP` rule (batch 64); now it is about the same, except on a CPU with
+  `MKL_CBWR=COMPATIBLE`, where it can still be larger. Affects networks that use this
+  rule on a dense weight, without `average_update`, with a batch above 1 and a reward
+  that is a number: weights change in the last digits. In a long run a spike can then
+  move, and from there the run differs from one made with an older version. A learning
+  step is up to 4.4% slower. The old numbers cannot be restored with an option.
 
 ### Added
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
