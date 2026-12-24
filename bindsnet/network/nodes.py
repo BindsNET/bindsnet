@@ -12,6 +12,9 @@ class Nodes(torch.nn.Module):
     Abstract base class for groups of neurons.
     """
 
+    # The layer's name in its network, set by ``Network.add_layer``.
+    name: Optional[str] = None
+
     # Per-step spike clamps set by ``Network.run`` (``clamp`` / ``unclamp``
     # keyword arguments). They are applied in ``forward`` *before* the spike
     # traces are updated, so a forced or suppressed spike is reflected in the

@@ -438,6 +438,14 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `examples/benchmark/mcc_vs_old_bench.py`: time and memory of the old connection
   classes against their multicompartment versions, and of one version of the code
   against another.
+- Layers know their names, so a network can be built without repeating them (#407, #408).
+  `Network.add_layer`, `add_connection` and `add_monitor` return what they add, and
+  `layer.name` holds the name. `add_connection(connection)` looks the two names up;
+  `source` and `target` also take the layers themselves. A layer added without a name is
+  called `<class name>_<k>`, for example `LIFNodes_1`, and a monitor `monitor_<k>`. The
+  long style works as before and builds the same network. Networks saved whole by older
+  versions get the names of their layers when they are loaded. A layer class of your own
+  that uses an attribute `name` for something else finds the layer's name there.
 - `spike_dtype` argument for the spike encoders: `torch.bool` or `torch.uint8` (see
   Deprecated).
 - `true_poisson` argument for `poisson`, `PoissonEncoder` and `poisson_loader`: `False`
@@ -459,6 +467,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   arithmetic differs: with `torch.bool`, `1 - spikes` raises an error and
   `spikes + spikes` is a logical OR instead of a count. Pass `spike_dtype=torch.bool`
   to switch now, or `spike_dtype=torch.uint8` to keep the old type.
+- `Network.add_connection` with a `source` or `target` name that is not the name of the
+  layer the connection was built with, or with a second connection for the same two
+  layers. Both now raise a `FutureWarning` and will be errors from 0.5.0. Before, a wrong
+  `target` sent the spikes to another layer, or nowhere, and a second connection replaced
+  the first, without a message. What happens is still the same. Affects code that adds a
+  connection before its layers too: add the layers first.
 
 ### Changed
 - The examples pass `spike_dtype=torch.bool` to the spike encoders (the

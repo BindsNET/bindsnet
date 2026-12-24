@@ -69,15 +69,18 @@ print("Running on Device = ", device)
 
 # Create simple Torch NN
 network = Network(dt=dt)
-inpt = Input(784, shape=(1, 28, 28))
-network.add_layer(inpt, name="I")
-output = LIFNodes(n_neurons, thresh=-52 + np.random.randn(n_neurons).astype(float))
-network.add_layer(output, name="O")
-C1 = Connection(source=inpt, target=output, w=0.5 * torch.randn(inpt.n, output.n))
-C2 = Connection(source=output, target=output, w=0.5 * torch.randn(output.n, output.n))
-
-network.add_connection(C1, source="I", target="O")
-network.add_connection(C2, source="O", target="O")
+inpt = network.add_layer(Input(784, shape=(1, 28, 28)), name="I")
+output = network.add_layer(
+    LIFNodes(n_neurons, thresh=-52 + np.random.randn(n_neurons).astype(float)),
+    name="O",
+)
+# A connection knows its two layers, so their names need not be repeated.
+C1 = network.add_connection(
+    Connection(source=inpt, target=output, w=0.5 * torch.randn(inpt.n, output.n))
+)
+C2 = network.add_connection(
+    Connection(source=output, target=output, w=0.5 * torch.randn(output.n, output.n))
+)
 
 # Monitors for visualizing activity
 spikes = {}

@@ -77,6 +77,17 @@ To add a layer to the network, use the :code:`add_layer` function, and give it a
 Such layers are kept in the dictionary attribute :code:`network.layers`, and can be accessed by the user; e.g., by
 :code:`network.layers['LIF population']`.
 
+The function returns the layer, and the layer keeps its name in :code:`layer.name`, so both steps fit in one line. If you
+leave the name out, the layer gets one from its class and a number, such as :code:`LIFNodes_1`:
+
+.. code-block:: python
+
+    layer = network.add_layer(LIFNodes(n=100, shape=(10, 10)))
+    print(layer.name)  # LIFNodes_1
+
+The number depends on the order in which the layers are added. Give a name yourself to layers you feed input to, and in
+networks you save.
+
 Other layer types include :py:class:`bindsnet.network.nodes.Input` (for user-specified input spikes),
 :py:class:`bindsnet.network.nodes.McCullochPitts` (the McCulloch-Pitts neuron model),
 :py:class:`bindsnet.network.nodes.AdaptiveLIFNodes` (LIF neurons with adaptive thresholds), and
@@ -133,9 +144,22 @@ added to the network as well:
         connection=connection, source="A", target="B"
     )
 
+A connection knows its two layers, so their names can be left out. This builds the same network:
+
+.. code-block:: python
+
+    source_layer = network.add_layer(Input(n=100), name="A")
+    target_layer = network.add_layer(LIFNodes(n=1000), name="B")
+    connection = network.add_connection(Connection(source_layer, target_layer))
+
+Add the layers first: a connection to a layer that is not in the network raises an error. You can also pass the layers
+themselves as :code:`source` and :code:`target`.
+
 Connections are kept in the dictionary attribute :code:`network.connections`, and can be accessed by the user; e.g., by
-:code:`network.connections['A', 'B']`. The layers must be added to the network with matching names (respectively,
-:code:`A` and :code:`B`) in order for the connection to work properly. There are no restrictions on the directionality
+:code:`network.connections['A', 'B']`. If you write the names out, they must be those of the layers the connection was
+built with (respectively, :code:`A` and :code:`B`): spikes arrive at the layer that has the name given as
+:code:`target`. A wrong name gives a warning, and so does a second connection for the same two layers, which replaces the
+first one. Both will be errors from BindsNET 0.5.0. There are no restrictions on the directionality
 of connections; layer "A" may connect to layer "B", and "B" back to "A", or "A" may connect directly back to itself.
 
 Custom connection objects can be implemented by sub-classing :py:class:`bindsnet.network.topology.AbstractConnection`, an
@@ -282,7 +306,11 @@ To add a monitor to the network (thereby enabling monitoring), use the :code:`ad
     network.add_monitor(monitor=monitor, name="B")
 
 The name given to the monitor is not important. It is simply used by the user to select from the monitor objects
-controlled by a :code:`Network` instance.
+controlled by a :code:`Network` instance. It can be left out, and the function returns the monitor:
+
+.. code-block:: python
+
+    monitor = network.add_monitor(Monitor(target_layer, state_vars=("s", "v"), time=500))  # named monitor_1
 
 One can get the contents of a monitor by calling :code:`network.monitors[<name>].get(<state_var>)`, where
 :code:`<state_var>` is a member of the iterable passed in for the :code:`state_vars` argument. This returns a tensor of

@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "delivered_trace, which Rmax reads to follow the timing of eq. 8",
-  "date": "2026-12-23",
-  "commit": "f4b11d0",
+  "reason": "names may be left out of add_layer, add_connection and add_monitor (#407, #408)",
+  "date": "2026-12-24",
+  "commit": "80de3ec",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -121,6 +121,11 @@
    "date": "2026-12-23",
    "commit": "f4b11d0",
    "reason": "delivered_trace, which Rmax reads to follow the timing of eq. 8"
+  },
+  {
+   "date": "2026-12-24",
+   "commit": "80de3ec",
+   "reason": "names may be left out of add_layer, add_connection and add_monitor (#407, #408)"
   }
  ],
  "surface": {
@@ -342,9 +347,9 @@
   "bindsnet.network.monitors.NetworkMonitor.reset_state_variables": "(self)",
   "bindsnet.network.monitors.NetworkMonitor.save": "(self, path, fmt='npz')",
   "bindsnet.network.network.Network": "(dt=1.0, batch_size=1, learning=True, reward_fn=None)",
-  "bindsnet.network.network.Network.add_connection": "(self, connection, source, target)",
-  "bindsnet.network.network.Network.add_layer": "(self, layer, name)",
-  "bindsnet.network.network.Network.add_monitor": "(self, monitor, name)",
+  "bindsnet.network.network.Network.add_connection": "(self, connection, source=None, target=None)",
+  "bindsnet.network.network.Network.add_layer": "(self, layer, name=None)",
+  "bindsnet.network.network.Network.add_monitor": "(self, monitor, name=None)",
   "bindsnet.network.network.Network.clone": "(self)",
   "bindsnet.network.network.Network.reset_state_variables": "(self)",
   "bindsnet.network.network.Network.run": "(self, inputs, time, one_step=False, **kwargs)",

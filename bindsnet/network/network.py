@@ -148,49 +148,166 @@ class Network(torch.nn.Module):
         else:
             self.reward_fn = None
 
-    def add_layer(self, layer: Nodes, name: str) -> None:
+    def add_layer(self, layer: Nodes, name: Optional[str] = None) -> Nodes:
         # language=rst
         """
         Adds a layer of nodes to the network.
 
         :param layer: A subclass of the ``Nodes`` object.
-        :param name: Logical name of layer.
+        :param name: Logical name of layer, kept in ``layer.name``. If left out, the
+            layer is called ``<class name>_<k>``, for example ``LIFNodes_1``.
+        :return: The layer.
         """
+        if name is None:
+            name = self._automatic_name(layer, self.layers, type(layer).__name__)
+
         self.layers[name] = layer
         self.add_module(name, layer)
+        layer.name = name
 
         layer.train(self.learning)
         layer.compute_decays(self.dt)
         layer.set_batch_size(self.batch_size)
 
+        return layer
+
     def add_connection(
-        self, connection: AbstractConnection, source: str, target: str
-    ) -> None:
+        self,
+        connection: AbstractConnection,
+        source: Optional[Union[str, Nodes]] = None,
+        target: Optional[Union[str, Nodes]] = None,
+    ) -> AbstractConnection:
         # language=rst
         """
         Adds a connection between layers of nodes to the network.
 
+        ``source`` and ``target`` can be left out: the connection knows its two layers,
+        and their names are looked up. Add the layers first.
+
         :param connection: An instance of class ``Connection``.
-        :param source: Logical name of the connection's source layer.
-        :param target: Logical name of the connection's target layer.
+        :param source: The connection's source layer, or its logical name.
+        :param target: The connection's target layer, or its logical name.
+        :return: The connection.
         """
+        source = self._layer_name(connection, "source", source)
+        target = self._layer_name(connection, "target", target)
+
+        if self.connections.get((source, target), connection) is not connection:
+            warnings.warn(
+                f"The network already has a connection {(source, target)}. The new one "
+                "replaces it, and the first one no longer acts. From BindsNET 0.5.0 "
+                "this will be an error. To replace it on purpose, first do "
+                f"`del network.connections[{(source, target)}]`.",
+                FutureWarning,
+                stacklevel=2,
+            )
+
         self.connections[(source, target)] = connection
         self.add_module(source + "_to_" + target, connection)
 
         connection.dt = self.dt
         connection.train(self.learning)
 
-    def add_monitor(self, monitor: AbstractMonitor, name: str) -> None:
+        return connection
+
+    def add_monitor(
+        self, monitor: AbstractMonitor, name: Optional[str] = None
+    ) -> AbstractMonitor:
         # language=rst
         """
         Adds a monitor on a network object to the network.
 
         :param monitor: An instance of class ``Monitor``.
-        :param name: Logical name of monitor object.
+        :param name: Logical name of monitor object. If left out, the monitor is called
+            ``monitor_<k>``, for example ``monitor_1``.
+        :return: The monitor.
         """
+        if name is None:
+            name = self._automatic_name(monitor, self.monitors, "monitor")
+
         self.monitors[name] = monitor
         monitor.network = self
         monitor.dt = self.dt
+
+        return monitor
+
+    @staticmethod
+    def _automatic_name(item, group: dict, prefix: str) -> str:
+        # language=rst
+        """
+        The name for an item that is added without one: the first free
+        ``<prefix>_<k>``. An item that ``group`` already holds keeps its name, because
+        under a second name it would act twice in every time step.
+        """
+        for name, other in group.items():
+            if other is item:
+                return name
+        k = 1
+        while f"{prefix}_{k}" in group:
+            k += 1
+        return f"{prefix}_{k}"
+
+    def _layer_name(
+        self, connection: AbstractConnection, role: str, given: Union[str, Nodes, None]
+    ) -> str:
+        # language=rst
+        """
+        The name of one of the two layers of a connection that is being added.
+
+        :param role: ``"source"`` or ``"target"``.
+        :param given: What the caller passed for it. A name is returned as it is, with a
+            warning if it does not belong to the layer.
+        """
+        layer = getattr(connection, role)
+        names = [name for name, other in self.layers.items() if other is layer]
+
+        if isinstance(given, str):
+            if given not in names:
+                if given in self.layers:
+                    built = f"the layer {names[0]!r}" if names else "another layer"
+                    problem = f"the connection was built with {built} as its {role}"
+                    effect = f"The spikes will arrive at {given!r}"
+                else:
+                    problem = "the network has no layer of that name"
+                    effect = "The spikes arrive nowhere as long as there is none"
+                if role == "source":
+                    effect = "The spikes come from the layer it was built with"
+                warnings.warn(
+                    f"add_connection got {role}={given!r}, but {problem}. {effect}. From "
+                    "BindsNET 0.5.0 this will be an error. Add both layers first, then "
+                    "leave out source and target to have the names looked up.",
+                    FutureWarning,
+                    stacklevel=3,
+                )
+            return given
+
+        if given is not None and given is not layer:
+            raise ValueError(
+                f"The {role} given to add_connection is not the {role} layer that the "
+                "connection was built with."
+            )
+        if not names:
+            raise ValueError(
+                f"The {role} layer of this connection is not in the network. Add it "
+                "first, with add_layer."
+            )
+        if len(names) > 1:
+            raise ValueError(
+                f"The {role} layer of this connection is in the network under more than "
+                f"one name: {', '.join(map(repr, names))}. Say which one is meant."
+            )
+        return names[0]
+
+    def __setstate__(self, state: dict) -> None:
+        # language=rst
+        """
+        Restores a pickled or copied network. The layers of one that BindsNET 0.3.5 or
+        older saved do not have their names yet.
+        """
+        super().__setstate__(state)
+        for name, layer in self.layers.items():
+            if layer.name is None:
+                layer.name = name
 
     def save(self, file_name: str) -> None:
         # language=rst
