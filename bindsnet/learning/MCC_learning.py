@@ -353,7 +353,7 @@ class MCC_LearningRule(ABC):
         buffer = getattr(self, "average_buffer" + slot)
         i = getattr(self, "average_buffer_index" + slot)
         size = (self.average_update, *change.shape)
-        if buffer is None or buffer.shape != size:
+        if not self._same_entries(slot) or buffer is None or buffer.shape != size:
             # The first step; or a file from a network with another ``average_update``,
             # or with other stored weights.
             with torch.inference_mode(False):  # it may outlive that mode
@@ -368,6 +368,41 @@ class MCC_LearningRule(ABC):
             if rate is not None:
                 change = rate * change
             self.feature.entries.add_(change, alpha=sign)
+
+    _kept_for = None  # see _same_entries
+
+    def _same_entries(self, slot: str = "") -> bool:
+        # Whether what the rule keeps, one number per stored weight, still fits the
+        # weights. It does not if ``feature.value`` was given a sparse matrix with other
+        # stored weights since the last call.
+        value = self.feature.value
+        if self._kept_for is None:
+            self._kept_for = {}
+        (kept,) = self._kept_for.get(slot, (value,))
+        self._kept_for[slot] = (value,)
+        if kept is value or not (kept.is_sparse and value.is_sparse):
+            return True
+        old, new = kept._indices(), value._indices()
+        return torch.equal(old.to(new.device), new)
+
+    # Which ends of the range have to be finite: 0 for the lower, 1 for the upper.
+    _finite_ends: Tuple[int, ...] = ()
+    _checked_ends = None
+
+    def _check_ends(self) -> None:
+        # Looks again only when an end was changed.
+        ends = [self.feature.range[i] for i in self._finite_ends]
+        kept = self._checked_ends
+        if kept is not None and all(unchanged(r, *was) for r, was in zip(ends, kept)):
+            return
+        for r in ends:
+            if r is None or not torch.isfinite(torch.as_tensor(r)).all():
+                which = " and ".join(("lower", "upper")[i] for i in self._finite_ends)
+                raise ValueError(
+                    f"{type(self).__name__} needs a finite {which} bound for every "
+                    "weight (range = [w_min, w_max])."
+                )
+        self._checked_ends = [(r, change_count(r)) for r in ends]
 
     ### Called by the feature ###
 
@@ -490,7 +525,7 @@ class MCC_LearningRule(ABC):
         state = dict(state)
         if getattr(state.get("update"), "__name__", None) == "_connection_update":
             del state["update"]
-        for name in ("_decay_key", "_nu_used"):
+        for name in ("_decay_key", "_nu_used", "_checked_ends", "_kept_for"):
             state.pop(name, None)  # a change count means nothing in a copy
         if "nu" in state:  # of 0.3.5
             state["_nu"] = state.pop("nu")
@@ -656,6 +691,8 @@ class WeightDependentPostPre(MCC_LearningRule):
     ``bindsnet.learning.WeightDependentPostPre``.
     """
 
+    _finite_ends = (0, 1)
+
     def __init__(
         self, connection: AbstractMulticompartmentConnection, *args, **kwargs
     ) -> None:
@@ -673,13 +710,7 @@ class WeightDependentPostPre(MCC_LearningRule):
         assert (
             self.source.traces and self.target.traces
         ), "Both pre- and post-synaptic nodes must record spike traces."
-        assert all(
-            end is not None and torch.isfinite(torch.as_tensor(end)).all()
-            for end in (self.min, self.max)
-        ), (
-            "WeightDependentPostPre needs a finite lower and upper bound for every "
-            "weight (range = [w_min, w_max])."
-        )
+        self._check_ends()
 
     def update(self, **kwargs) -> None:
         # language=rst
@@ -687,6 +718,7 @@ class WeightDependentPostPre(MCC_LearningRule):
         ``w += -nu[0] * s_pre x_post * (w - w_min) + nu[1] * x_pre s_post * (w_max - w)``.
         Both terms use the weights from before the step.
         """
+        self._check_ends()
         c, f = self.connection, self.feature
         w, stored = f.entries, f.stored
         low, high = self.min, self.max
@@ -772,6 +804,7 @@ class DiehlAndCook(MCC_LearningRule):
     """
 
     _default_range = (0.0, 1.0)
+    _finite_ends = (1,)
 
     def __init__(
         self,
@@ -796,9 +829,7 @@ class DiehlAndCook(MCC_LearningRule):
         super().__init__(connection, *args, **kwargs)
 
         assert self.source.traces, "Pre-synaptic nodes must record spike traces."
-        assert (
-            self.max is not None and torch.isfinite(torch.as_tensor(self.max)).all()
-        ), "DiehlAndCook needs a finite upper weight bound (range[1] = w_max)."
+        self._check_ends()
         self.x_tar = float(x_tar)
         self.mu = float(mu)
 
@@ -807,6 +838,7 @@ class DiehlAndCook(MCC_LearningRule):
         """
         ``w += nu[1] * (x_pre - x_tar) s_post * (w_max - w) ** mu``.
         """
+        self._check_ends()
         rate = self.learning_rate(1)
         if self._on(1, rate):
             c, f = self.connection, self.feature
@@ -1124,10 +1156,11 @@ class MSTDPET(MCC_LearningRule):
         )
         n, trace = len(s_pre) if per_sample else 1, self.eligibility_trace
         if (
-            trace is None
+            not self._same_entries()  # a sparse weight got other stored ones
+            or trace is None
             or self.p_plus is None
             or len(self.p_plus) != len(s_pre)
-            or trace.shape[1:] != form  # a sparse weight got other stored entries
+            or trace.shape[1:] != form
         ):
             self.p_plus, self.p_minus = torch.zeros_like(s_pre), torch.zeros_like(
                 s_post
@@ -1334,7 +1367,7 @@ class Rmax(MCC_LearningRule):
 
         form = shape.param_shape if stored is None else f.entries.shape
         size, trace = (len(x_pre), *form), self.eligibility_trace
-        if trace is None or trace.shape != size:
+        if not self._same_entries() or trace is None or trace.shape != size:
             # The first step, another batch size, or other stored weights.
             with torch.inference_mode(False):  # it may outlive that mode
                 trace = torch.zeros(size, device=x_pre.device)

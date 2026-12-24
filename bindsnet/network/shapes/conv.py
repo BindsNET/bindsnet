@@ -3,6 +3,7 @@ from numbers import Integral
 from operator import index
 from typing import Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 import torch.nn.grad as conv_grad
@@ -25,12 +26,16 @@ CONV_WEIGHT = {
 
 
 def _per_dimension(name: str, value, n: int, least: int) -> Tuple[int, ...]:
-    values = (value,) * n if isinstance(value, Integral) else tuple(value)
-    values = tuple(index(v) for v in values)
+    given = value.tolist() if isinstance(value, (torch.Tensor, np.ndarray)) else value
+    try:
+        one = isinstance(given, Integral)
+        values = tuple(index(v) for v in ((given,) * n if one else given))
+    except TypeError:
+        values = ()
     if len(values) != n or min(values) < least:
         raise ValueError(
             f"{name} takes one whole number of at least {least}, or {n} of them, one "
-            f"per dimension of the layers; not {value}"
+            f"per dimension of the layers; not {value!r}"
         )
     return values
 

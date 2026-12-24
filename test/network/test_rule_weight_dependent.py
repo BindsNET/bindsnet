@@ -461,7 +461,7 @@ def test_every_limit_must_be_finite(limits, sparse):
     )
     if limits is not None:
         weight.range = limits
-    with pytest.raises(AssertionError, match="finite"):
+    with pytest.raises(ValueError, match="finite"):
         T.MulticompartmentConnection(source, target, device="cpu", pipeline=[weight])
 
 

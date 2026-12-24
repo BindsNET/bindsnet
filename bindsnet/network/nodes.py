@@ -138,6 +138,13 @@ class Nodes(torch.nn.Module):
         if self.sum_input:
             self.summed.zero_()  # Summed inputs.
 
+    def __setstate__(self, state) -> None:
+        super().__setstate__(state)
+        # ``dt`` belongs on the CPU, and no move brings it back there: it is not a buffer.
+        # ``torch.load(map_location=...)`` puts it on another device.
+        if isinstance(self.dt, torch.Tensor):
+            self.dt = self.dt.cpu()
+
     def compute_decays(self, dt) -> None:
         # language=rst
         """

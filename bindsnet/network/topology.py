@@ -249,7 +249,6 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 "a shape belongs to one connection: make a new one for each"
             )
         self.topology.bind(source, target)
-        self.topology.connected = True
         self.pipeline = (
             [] if pipeline is None else pipeline
         )  # <- *Ordered* executables for features
@@ -262,6 +261,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
             self.feature_index[feature.name] = feature
             feature.prime_feature(connection=self, device=self.device, **kwargs)
         self._check_pipeline()
+        self.topology.connected = True
 
     def _check_pipeline(self) -> None:
         # language=rst
@@ -322,11 +322,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
         """
         Append a feature to the pipeline
         """
-        self._fold_cache = None
-        self.pipeline.append(feature)
-        feature.prime_feature(connection=self, device=self.device)
-        self.feature_index[feature.name] = feature
-        self._check_pipeline()
+        self.insert_pipeline(feature, len(self.pipeline))
 
     def insert_pipeline(self, feature, index) -> None:
         # language=rst
@@ -335,11 +331,19 @@ class AbstractMulticompartmentConnection(ABC, Module):
 
         :param index: Index for where to insert the feature
         """
+        pipeline, before = self.pipeline[:], dict(vars(feature))
         self._fold_cache = None
         self.pipeline.insert(index, feature)
-        feature.prime_feature(connection=self, device=self.device)
+        try:
+            feature.prime_feature(connection=self, device=self.device)
+            self._check_pipeline()
+        except Exception:
+            # Refused: this connection and the feature are as they were.
+            self.pipeline[:] = pipeline
+            vars(feature).clear()
+            vars(feature).update(before)
+            raise
         self.feature_index[feature.name] = feature
-        self._check_pipeline()
 
     def remove_pipeline(self, feature) -> None:
         # language=rst
@@ -391,12 +395,18 @@ class AbstractMulticompartmentConnection(ABC, Module):
 
 
 def _move_tensors(owner, fn, skip=(), keep_type=False) -> None:
+    def moved(x, keep_type):
+        new = fn(x)
+        return x.to(new.device) if keep_type and new.dtype != x.dtype else new
+
     for attr, val in list(vars(owner).items()):
-        if attr not in skip and isinstance(val, torch.Tensor):
-            new = fn(val)
-            if keep_type and new.dtype != val.dtype:
-                new = val.to(new.device)
-            setattr(owner, attr, new)
+        if attr in skip:
+            continue
+        if isinstance(val, torch.Tensor):
+            setattr(owner, attr, moved(val, keep_type))
+        elif isinstance(val, Module):  # a small network inside a feature
+            for x in (*val.parameters(), *val.buffers()):
+                x.data = moved(x.data, True)
 
 
 def _write_data(tensor: torch.Tensor, data: torch.Tensor) -> None:
