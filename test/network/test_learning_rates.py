@@ -34,6 +34,7 @@ DEVICES = [
 ]
 RULES = {
     "PostPre": M.PostPre,
+    "WeightDependentPostPre": M.WeightDependentPostPre,
     "Hebbian": M.Hebbian,
     "DiehlAndCook": M.DiehlAndCook,
     "MSTDP": M.MSTDP,
@@ -42,13 +43,12 @@ RULES = {
 # Largest rate, pre and post: most weights stay off the limits.
 NU = {
     "PostPre": (0.01, 0.02),
+    "WeightDependentPostPre": (0.02, 0.04),
     "Hebbian": (0.003, 0.004),
     "DiehlAndCook": (0.5, 0.02),
     "MSTDP": (0.05, 0.5),
     "MSTDPET": (0.5, 0.5),
 }
-USES = {rule: (0, 1) for rule in RULES}  # which of the two rates a rule reads
-USES.update(DiehlAndCook=(1,), MSTDP=(0,), MSTDPET=(0,))
 # Shape, source layer, target layer, the reference's synapses.
 SHAPES = {
     "dense": (Dense, (7,), (5,), lambda: dense(7, 5)),
@@ -181,7 +181,7 @@ def test_rates_per_weight_match_the_reference(
     Caught: the two rates exchanged; the first rate for all; the rates of another stored
     weight; ``dt`` left out of ``MSTDPET``; the reward left out for a reward per sample.
     """
-    if option == "averaged" and rule in ("Hebbian", "DiehlAndCook"):
+    if option == "averaged" and rule not in ("PostPre", "MSTDP", "MSTDPET"):
         pytest.skip("this rule does not average")
     form, given = synapses(shape).param_shape, OPTIONS[option]
     nu, w0 = _rates(rule, form), _uniform(*form)

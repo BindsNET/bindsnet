@@ -627,6 +627,81 @@ class PostPre(MCC_LearningRule):
         super().update(**kwargs)
 
 
+class WeightDependentPostPre(MCC_LearningRule):
+    # language=rst
+    """
+    STDP with soft limits: the closer a weight is to the end of its range, the less a
+    spike moves it that way. A post-synaptic spike raises the weight and a pre-synaptic
+    spike lowers it (`Morrison, Diesmann & Gerstner (2008)
+    <https://doi.org/10.1007/s00422-008-0233-1>`_, eqs. 13-14, with the multiplicative
+    rule of Sect. 4.1.1.1):
+
+    .. math::
+
+        F_+(w) = \\nu_\\text{post}\\,(w_\\max - w), \\qquad
+        F_-(w) = \\nu_\\text{pre}\\,(w - w_\\min)
+
+    Here :math:`w_\\min` and :math:`w_\\max` are the two ends of the feature's ``range``.
+    With ``enforce_polarity`` they stay so, on both sides of 0; what holds the sign is the
+    clamp that ends every learning step. The change belongs to a spike and does not depend
+    on the simulation step ``dt``. Same equations as
+    ``bindsnet.learning.WeightDependentPostPre``.
+    """
+
+    def __init__(
+        self, connection: AbstractMulticompartmentConnection, *args, **kwargs
+    ) -> None:
+        # language=rst
+        """
+        Constructor for ``WeightDependentPostPre`` learning rule. See ``MCC_LearningRule``
+        for the arguments of every rule. Both ends of the feature's ``range`` must be
+        finite, for every weight.
+
+        :param connection: A ``MulticompartmentConnection`` between layers that record
+            spike traces.
+        """
+        super().__init__(connection, *args, **kwargs)
+
+        assert (
+            self.source.traces and self.target.traces
+        ), "Both pre- and post-synaptic nodes must record spike traces."
+        assert all(
+            end is not None and torch.isfinite(torch.as_tensor(end)).all()
+            for end in (self.min, self.max)
+        ), (
+            "WeightDependentPostPre needs a finite lower and upper bound for every "
+            "weight (range = [w_min, w_max])."
+        )
+
+    def update(self, **kwargs) -> None:
+        # language=rst
+        """
+        ``w += -nu[0] * s_pre x_post * (w - w_min) + nu[1] * x_pre s_post * (w_max - w)``.
+        Both terms use the weights from before the step.
+        """
+        c, f = self.connection, self.feature
+        w, stored = f.entries, f.stored
+        low, high = self.min, self.max
+        if stored is not None:
+            form = f.value.shape[1:]
+            low, high = (
+                x.expand(form)[stored] if isinstance(x, torch.Tensor) else x
+                for x in (low, high)
+            )
+        rate_pre, rate_post = self.learning_rate(0), self.learning_rate(1)
+        change = 0
+        if self._on(0, rate_pre):
+            pre, post = c.pre("s"), c.post("x")
+            corr = c.topology.corr_sum(pre, post, self.reduction, stored)
+            change -= rate_pre * corr * (w - low)
+        if self._on(1, rate_post):
+            pre, post = c.pre("x"), c.post("s")
+            corr = c.topology.corr_sum(pre, post, self.reduction, stored)
+            change += rate_post * corr * (high - w)
+        w.add_(change)
+        super().update(**kwargs)
+
+
 class Hebbian(MCC_LearningRule):
     # language=rst
     """

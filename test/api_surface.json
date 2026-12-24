@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "scale_nu and learning rates per weight on the multicompartment rules",
+  "reason": "WeightDependentPostPre for MulticompartmentConnection",
   "date": "2026-12-23",
-  "commit": "b2c50c3",
+  "commit": "3de6879",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -101,6 +101,11 @@
    "date": "2026-12-23",
    "commit": "b2c50c3",
    "reason": "scale_nu and learning rates per weight on the multicompartment rules"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "3de6879",
+   "reason": "WeightDependentPostPre for MulticompartmentConnection"
   }
  ],
  "surface": {
@@ -283,6 +288,8 @@
   "bindsnet.learning.MCC_learning.NoOp.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.PostPre": "(connection, *args, average_update=0, continues_update=False, **kwargs)",
   "bindsnet.learning.MCC_learning.PostPre.update": "(self, **kwargs)",
+  "bindsnet.learning.MCC_learning.WeightDependentPostPre": "(connection, *args, **kwargs)",
+  "bindsnet.learning.MCC_learning.WeightDependentPostPre.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.multicompartment_rule": "(rule)",
   "bindsnet.learning.learning.DiehlAndCook": "(connection, nu=None, reduction=None, weight_decay=0.0, **kwargs)",
   "bindsnet.learning.learning.Hebbian": "(connection, nu=None, reduction=None, weight_decay=0.0, **kwargs)",

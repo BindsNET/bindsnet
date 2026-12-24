@@ -3,8 +3,8 @@
   "torch": "2.14.1+cu130",
   "python": "3.11.9",
   "date": "2026-12-23",
-  "commit": "5740826851745b3db3fc191c4f04eb53b64052c1+uncommitted bindsnet code changes",
-  "reason": "Local connections in 1D to 3D: new workloads"
+  "commit": "3de687938655e2e2b37c6861c7c58ffb660ce641+uncommitted bindsnet code changes",
+  "reason": "WeightDependentPostPre for MulticompartmentConnection"
  },
  "excluded": {},
  "totals": {
@@ -56,6 +56,8 @@
   "mcc.NoOp.b4": 0,
   "mcc.PostPre.b1": 12,
   "mcc.PostPre.b4": 12,
+  "mcc.WeightDependentPostPre.b1": 20,
+  "mcc.WeightDependentPostPre.b4": 20,
   "nodes.AdaptiveLIFNodes_forward.b1": 20,
   "nodes.AdaptiveLIFNodes_forward.b4": 20,
   "nodes.BoostedLIFNodes_forward.b1": 11,
@@ -749,6 +751,30 @@
    "aten::mul.Tensor": 2,
    "aten::t": 2,
    "aten::unbind.int": 1
+  },
+  "mcc.WeightDependentPostPre.b1": {
+   "aten::_local_scalar_dense": 2,
+   "aten::_to_copy": 2,
+   "aten::add_.Tensor": 2,
+   "aten::clamp_": 1,
+   "aten::mm": 2,
+   "aten::mul.Tensor": 4,
+   "aten::rsub.Scalar": 2,
+   "aten::select.int": 2,
+   "aten::sub.Tensor": 1,
+   "aten::t": 2
+  },
+  "mcc.WeightDependentPostPre.b4": {
+   "aten::_local_scalar_dense": 2,
+   "aten::_to_copy": 2,
+   "aten::add_.Tensor": 2,
+   "aten::clamp_": 1,
+   "aten::mm": 2,
+   "aten::mul.Tensor": 4,
+   "aten::rsub.Scalar": 2,
+   "aten::select.int": 2,
+   "aten::sub.Tensor": 1,
+   "aten::t": 2
   },
   "nodes.AdaptiveLIFNodes_forward.b1": {
    "aten::_to_copy": 2,
@@ -1479,6 +1505,13 @@
    "date": "2026-12-23",
    "commit": "5740826851745b3db3fc191c4f04eb53b64052c1+uncommitted bindsnet code changes",
    "reason": "Local connections in 1D to 3D: new workloads"
+  },
+  {
+   "torch": "2.14.1+cu130",
+   "python": "3.11.9",
+   "date": "2026-12-23",
+   "commit": "3de687938655e2e2b37c6861c7c58ffb660ce641+uncommitted bindsnet code changes",
+   "reason": "WeightDependentPostPre for MulticompartmentConnection"
   }
  ]
 }

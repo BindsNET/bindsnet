@@ -277,6 +277,7 @@ _MSTDP = dict(tc_plus=20.0, tc_minus=20.0, a_plus=1.0, a_minus=-1.0, zero_lag=Fa
 # The options of each rule and their defaults.
 RULES = {
     "PostPre": {},
+    "WeightDependentPostPre": {},
     "Hebbian": {},
     "DiehlAndCook": dict(x_tar=0.0, mu=1.0),
     "MSTDP": _MSTDP,
@@ -335,6 +336,9 @@ class RuleReference:
         self.options = {**RULES[rule], **options}
         if rule == "DiehlAndCook" and self.options["mu"] != 0:
             assert self.wmax.isfinite().all(), "DiehlAndCook needs a finite wmax"
+        if rule == "WeightDependentPostPre":
+            for limit in (self.wmin, self.wmax):
+                assert limit.isfinite().all(), f"{rule} needs finite limits"
 
         # MSTDP and MSTDPET; all start at zero.
         self.p_plus = 0.0  # P+, [batch, n_source]
@@ -361,6 +365,13 @@ class RuleReference:
 
         if self.rule == "PostPre":
             w = w + reduce(-nu0 * C(s_pre, x_post) + nu1 * C(x_pre, s_post))
+
+        elif self.rule == "WeightDependentPostPre":
+            # Morrison et al. (2008), eqs. 13 and 14, with F+ = nu1 (wmax - w) and
+            # F- = nu0 (w - wmin). Both read the weight from before the step.
+            up = nu1 * (self.wmax - w) * reduce(C(x_pre, s_post))
+            down = nu0 * (w - self.wmin) * reduce(C(s_pre, x_post))
+            w = w + up - down
 
         elif self.rule == "Hebbian":
             change = reduce(nu0 * C(s_pre, x_post) + nu1 * C(x_pre, s_post))
