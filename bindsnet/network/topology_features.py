@@ -113,7 +113,8 @@ class AbstractFeature(ABC):
         :param norm: Value which all values in :code:`value` will sum to. Normalization of values occurs after each
             sample and after the value has been updated by the learning rule (if there is one)
         :param learning_rule: Rule which will modify the :code:`value` after each sample
-        :param nu: Learning rate for the learning rule
+        :param nu: Learning rate for the learning rule: a number, or a pair for pre- and
+            post-synaptic events, of which each may be a tensor with one rate per weight
         :param reduction: Method for reducing parameter updates along the minibatch
             dimension
         :param decay: Fraction of :code:`value` lost at each learning step, with or without a learning rule
@@ -697,7 +698,8 @@ class Probability(AbstractFeature):
         :param norm: Value which all values in :code:`value` will sum to. Normalization of values occurs after each sample
             and after the value has been updated by the learning rule (if there is one)
         :param learning_rule: Rule which will modify the :code:`value` after each sample
-        :param nu: Learning rate for the learning rule
+        :param nu: Learning rate for the learning rule: a number, or a pair for pre- and
+            post-synaptic events, of which each may be a tensor with one rate per weight
         :param reduction: Method for reducing parameter updates along the minibatch
             dimension
         :param decay: Fraction of :code:`value` lost at each learning step, with or without a learning rule
@@ -894,7 +896,8 @@ class Weight(AbstractFeature):
             * 'time step': weights normalized after each time step
 
         :param learning_rule: Rule which will modify the :code:`value` after each sample
-        :param nu: Learning rate for the learning rule
+        :param nu: Learning rate for the learning rule: a number, or a pair for pre- and
+            post-synaptic events, of which each may be a tensor with one rate per weight
         :param reduction: Method for reducing parameter updates along the minibatch
             dimension
         :param enforce_polarity: Keeps every source neuron excitatory or inhibitory

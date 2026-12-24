@@ -50,7 +50,8 @@ def workloads(devices, batches):
     for dev in devices:
         for b in batches:
             for shape in ("dense", "sparse"):
-                for rule in ("none", "PostPre", "MSTDP"):
+                rules = ["none", "PostPre", "MSTDP", "WeightDependentPostPre", "Rmax"]
+                for rule in rules:
                     impls = ["old", "mcc"]
                     if shape == "sparse" and b > 1:
                         # "mcc" stores one copy of the weights per sample
@@ -67,7 +68,11 @@ def workloads(devices, batches):
                 *("conv1d", "conv2d", "conv3d"),
                 *("local", "local1d", "local2d", "local3d"),
             ):
-                for rule in ("none", "PostPre", "MSTDP", "MSTDPET"):
+                rules = ["none", "PostPre", "MSTDP", "MSTDPET"]
+                rules.append("WeightDependentPostPre")
+                if shape == "local":  # the only other old class that takes Rmax
+                    rules.append("Rmax")
+                for rule in rules:
                     for impl in ("old", "mcc"):
                         out.append(dict(shape=shape, rule=rule, impl=impl, batch=b))
             for shape in ("maxpool1d", "maxpool2d", "maxpool3d"):
@@ -113,19 +118,23 @@ def build(w):
     from bindsnet.network import Network
     from bindsnet.network import topology as T
     from bindsnet.network import topology_features as tf
-    from bindsnet.network.nodes import Input, LIFNodes
+    from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
 
     torch.manual_seed(0)
     src_shape, tgt_shape = _source_target_shapes(w["shape"])
     net = Network(dt=1.0, batch_size=w["batch"])
-    net.add_layer(Input(shape=list(src_shape), traces=True), "in")
-    net.add_layer(LIFNodes(shape=list(tgt_shape), traces=True), "out")
+    # Rmax asks for neurons that spike at random, and for traces that add up.
+    nodes = SRM0Nodes if w["rule"] == "Rmax" else LIFNodes
+    traces = dict(traces=True, traces_additive=w["rule"] == "Rmax")
+    net.add_layer(Input(shape=list(src_shape), **traces), "in")
+    net.add_layer(nodes(shape=list(tgt_shape), **traces), "out")
     src, tgt = net.layers["in"], net.layers["out"]
     decay = 0.1 if w["rule"] == "decay" else None
     rule = "none" if w["rule"] == "decay" else w["rule"]
     old_rule = None if rule == "none" else getattr(L, rule)
-    new_rule = None if rule == "none" else getattr(M, rule)
-    nu = (1e-4, 1e-2) if rule == "PostPre" else (1e-3, 1e-3)
+    # Only for the twin: a root from before a rule was added can still time the old class.
+    new_rule = None if rule == "none" or w["impl"] == "old" else getattr(M, rule)
+    nu = (1e-4, 1e-2) if rule.endswith("PostPre") else (1e-3, 1e-3)
     learn = {} if rule == "none" else {"update_rule": old_rule, "nu": nu}
     bounds = dict(wmin=0.0, wmax=1.0)
 
@@ -190,7 +199,7 @@ def build(w):
         conn = getattr(T, name)(src, tgt, kernel_size=2, stride=2, decay=decay)
     net.add_connection(conn, "in", "out")
     net.to(w["device"])
-    run_kw = {"reward": 1.0} if rule in ("MSTDP", "MSTDPET") else {}
+    run_kw = {"reward": 1.0} if rule in ("MSTDP", "MSTDPET", "Rmax") else {}
     return net, run_kw
 
 

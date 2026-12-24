@@ -284,7 +284,7 @@ class Mean(Topology):
 def MCC_Connection(
     source,
     target,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     reduction: Optional[callable] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
@@ -297,7 +297,8 @@ def MCC_Connection(
 
     :param source: A layer of nodes from which the connection originates.
     :param target: A layer of nodes to which the connection connects.
-    :param nu: Learning rate for both pre- and post-synaptic events.
+    :param nu: Learning rate for pre- and post-synaptic events: one number, or a pair of
+        which each is a number or a tensor with one rate per weight.
     :param reduction: Method for reducing parameter updates along the minibatch
         dimension.
     :param weight_decay: Constant multiple to decay weights by on each iteration.
@@ -313,7 +314,7 @@ def MCC_Connection(
 def MCC_SparseConnection(
     source,
     target,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     reduction: Optional[callable] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
@@ -327,7 +328,8 @@ def MCC_SparseConnection(
 
     :param source: A layer of nodes from which the connection originates.
     :param target: A layer of nodes to which the connection connects.
-    :param nu: Learning rate for both pre- and post-synaptic events.
+    :param nu: Learning rate for pre- and post-synaptic events: one number, or a pair of
+        which each is a number or a tensor with one rate per weight.
     :param reduction: Method for reducing parameter updates along the minibatch
         dimension.
     :param weight_decay: Constant multiple to decay weights by on each iteration.
@@ -351,7 +353,7 @@ def MCC_SparseConnection(
 def MCC_MeanFieldConnection(
     source,
     target,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
     **kwargs,

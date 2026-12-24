@@ -241,10 +241,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   every weight to 0, now works.
   `MCC_MeanFieldConnection` adds `b`, which `MeanFieldConnection` accepts and ignores, and
   draws its default weights between `wmin` and `wmax`, where the old class can start
-  outside them. Not there yet, and refused with an error: the rules
-  `WeightDependentPostPre` and `Rmax`, and `nu` as a tensor with one rate per weight. Use
-  the old classes for these. Also refused, because the form is unclear or wrong: signs in
-  one list (give `[source, 1]`), `norm` with one number per source neuron or per weight,
+  outside them. Refused with an error, because the form is unclear or wrong: signs in one
+  list (give `[source, 1]`), `norm` with one number per source neuron or per weight,
   `norm` as a tensor on a mean field, `b` with one row per sample, `wmin` above `wmax`,
   and weights that are not a number (NaN).
 - `MCC_Conv1dConnection`, `MCC_Conv2dConnection` and `MCC_Conv3dConnection` (in
@@ -271,9 +269,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     large or change every sign.
 
   Without `b` there is no bias: `conn.b` is `None`, where the old classes hold zeros. A
-  file with a bias other than 0 needs a network with `b`. Refused with an error, as for
-  dense connections: `WeightDependentPostPre`, `Rmax`, and `nu` with one rate per weight.
-  With `MSTDPET`, a change between one reward and a reward per sample needs a reset.
+  file with a bias other than 0 needs a network with `b`. With `MSTDPET`, a change
+  between one reward and a reward per sample needs a reset.
   Input without a batch dimension, `[time, channels, *size]`, works for one channel, with
   every rule. With more channels it is refused: `Network.run` takes the channels for the
   batch, and the old classes then give each of these samples the whole input.
@@ -313,9 +310,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 
   `MCC_LocalConnection` takes the height and width of the source layer when
   `input_shape` is not given; the old class always takes a square. The number of source
-  neurons that a kernel reads multiplies `norm` there, as before. The limits on rules,
-  rates per weight, bias and input without a batch dimension are those of the
-  convolutions.
+  neurons that a kernel reads multiplies `norm` there, as before. The limits on bias and
+  input without a batch dimension are those of the convolutions.
 - `Weight` takes a `mask=`, a bool tensor in the form of the weights: where it is `True`
   the weight is held at 0, also while learning and after a write into `conn.w`, from the
   next step on (after a write through `.data`, from the next run on). It is saved in the
@@ -373,6 +369,17 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   Such files do not go back to 0.3.5: these keys, and `feature.<name>.positive` for
   `enforce_polarity`, need `strict=False` there, a sparse weight from a batch above 1 has
   another shape, and a network saved whole does not open. Each of these is an error.
+- `nu` of a multicompartment learning rule may be a pair of which each is a number or a
+  tensor with one rate per weight, for every rule, on every connection shape, and for a
+  masked or sparse weight. A dimension that shares its rates may be 1, for example
+  `[1, target]`. `PostPre` with one rate per weight works on dense, sparse and
+  `MCC_LocalConnection` connections, where the old classes raise an error. A `nu` with
+  another number of elements than two is now an error; the third was ignored before.
+- `scale_nu(factor)` on a multicompartment learning rule multiplies its learning rates, by
+  one number or by a pair `(pre, post)`. `Network.scale_nu(factor)` does so for all rules
+  on `MulticompartmentConnection`s; older connections keep their rates, with a warning.
+  A reset does not undo it, and a `state_dict` holds the rates once they were scaled. See
+  `bindsnet/learning/README.md` (#291).
 - A `Bias` may hold one value per target neuron.
 - `value_only` on a feature class of your own: set it to `True` if `compute` depends on
   nothing but `value`. The connection then keeps the combined features through learning

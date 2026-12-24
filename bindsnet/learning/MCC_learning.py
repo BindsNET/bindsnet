@@ -104,7 +104,7 @@ class MCC_LearningRule(ABC):
         connection: AbstractMulticompartmentConnection,
         feature_value: Optional[torch.Tensor] = None,
         range: Optional[Union[list, tuple]] = None,
-        nu: Optional[Union[float, Sequence[float]]] = None,
+        nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
         reduction: Optional[callable] = None,
         decay: float = 0.0,
         enforce_polarity: Union[bool, torch.Tensor] = False,

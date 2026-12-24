@@ -187,7 +187,7 @@ def MCC_LocalConnection1D(
     kernel_size: int,
     stride: int,
     n_filters: int,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     reduction: Optional[callable] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
@@ -205,7 +205,8 @@ def MCC_LocalConnection1D(
     :param kernel_size: Size of the part of the input that a target neuron reads.
     :param stride: Distance between neighbouring locations.
     :param n_filters: Number of target neurons per location.
-    :param nu: Learning rate for both pre- and post-synaptic events.
+    :param nu: Learning rate for pre- and post-synaptic events: one number, or a pair of
+        which each is a number or a tensor with one rate per weight.
     :param reduction: Method for reducing parameter updates along the minibatch
         dimension.
     :param weight_decay: Constant multiple to decay weights by on each iteration.
@@ -225,7 +226,7 @@ def MCC_LocalConnection2D(
     kernel_size: Union[int, Tuple[int, int]],
     stride: Union[int, Tuple[int, int]],
     n_filters: int,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     reduction: Optional[callable] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
@@ -244,7 +245,8 @@ def MCC_LocalConnection2D(
         target neuron reads.
     :param stride: Vertical and horizontal distance between neighbouring locations.
     :param n_filters: Number of target neurons per location.
-    :param nu: Learning rate for both pre- and post-synaptic events.
+    :param nu: Learning rate for pre- and post-synaptic events: one number, or a pair of
+        which each is a number or a tensor with one rate per weight.
     :param reduction: Method for reducing parameter updates along the minibatch
         dimension.
     :param weight_decay: Constant multiple to decay weights by on each iteration.
@@ -264,7 +266,7 @@ def MCC_LocalConnection3D(
     kernel_size: Union[int, Tuple[int, int, int]],
     stride: Union[int, Tuple[int, int, int]],
     n_filters: int,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     reduction: Optional[callable] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
@@ -283,7 +285,8 @@ def MCC_LocalConnection3D(
         order of the sizes of the source layer.
     :param stride: Distance between neighbouring locations, likewise.
     :param n_filters: Number of target neurons per location.
-    :param nu: Learning rate for both pre- and post-synaptic events.
+    :param nu: Learning rate for pre- and post-synaptic events: one number, or a pair of
+        which each is a number or a tensor with one rate per weight.
     :param reduction: Method for reducing parameter updates along the minibatch
         dimension.
     :param weight_decay: Constant multiple to decay weights by on each iteration.
@@ -322,7 +325,7 @@ def MCC_LocalConnection(
     kernel_size: Union[int, Tuple[int, int]],
     stride: Union[int, Tuple[int, int]],
     n_filters: int,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     reduction: Optional[callable] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
@@ -350,7 +353,8 @@ def MCC_LocalConnection(
         target neuron reads.
     :param stride: Vertical and horizontal distance between neighbouring locations.
     :param n_filters: Number of target neurons per location.
-    :param nu: Learning rate for both pre- and post-synaptic events.
+    :param nu: Learning rate for pre- and post-synaptic events: one number, or a pair of
+        which each is a number or a tensor with one rate per weight.
     :param reduction: Method for reducing parameter updates along the minibatch
         dimension.
     :param weight_decay: Constant multiple to decay weights by on each iteration.

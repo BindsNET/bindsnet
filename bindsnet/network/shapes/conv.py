@@ -252,7 +252,7 @@ def MCC_Conv1dConnection(
     stride: int = 1,
     padding: int = 0,
     dilation: int = 1,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     reduction: Optional[callable] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
@@ -269,7 +269,8 @@ def MCC_Conv1dConnection(
     :param stride: stride for convolution.
     :param padding: padding for convolution.
     :param dilation: dilation for convolution.
-    :param nu: Learning rate for both pre- and post-synaptic events.
+    :param nu: Learning rate for pre- and post-synaptic events: one number, or a pair of
+        which each is a number or a tensor with one rate per weight.
     :param reduction: Method for reducing parameter updates along the minibatch
         dimension.
     :param weight_decay: Constant multiple to decay weights by on each iteration.
@@ -290,7 +291,7 @@ def MCC_Conv2dConnection(
     stride: Union[int, Tuple[int, int]] = 1,
     padding: Union[int, Tuple[int, int]] = 0,
     dilation: Union[int, Tuple[int, int]] = 1,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     reduction: Optional[callable] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
@@ -308,7 +309,8 @@ def MCC_Conv2dConnection(
     :param stride: Vertical and horizontal stride for convolution.
     :param padding: Vertical and horizontal padding for convolution.
     :param dilation: Vertical and horizontal dilation for convolution.
-    :param nu: Learning rate for both pre- and post-synaptic events.
+    :param nu: Learning rate for pre- and post-synaptic events: one number, or a pair of
+        which each is a number or a tensor with one rate per weight.
     :param reduction: Method for reducing parameter updates along the minibatch
         dimension.
     :param weight_decay: Constant multiple to decay weights by on each iteration.
@@ -329,7 +331,7 @@ def MCC_Conv3dConnection(
     stride: Union[int, Tuple[int, int, int]] = 1,
     padding: Union[int, Tuple[int, int, int]] = 0,
     dilation: Union[int, Tuple[int, int, int]] = 1,
-    nu: Optional[Union[float, Sequence[float]]] = None,
+    nu: Optional[Union[float, Sequence[Union[float, torch.Tensor]]]] = None,
     reduction: Optional[callable] = None,
     weight_decay: float = 0.0,
     w_dtype: torch.dtype = torch.float32,
@@ -347,7 +349,8 @@ def MCC_Conv3dConnection(
     :param stride: Depth-wise, vertical and horizontal stride for convolution.
     :param padding: Depth-wise, vertical and horizontal padding for convolution.
     :param dilation: Depth-wise, vertical and horizontal dilation for convolution.
-    :param nu: Learning rate for both pre- and post-synaptic events.
+    :param nu: Learning rate for pre- and post-synaptic events: one number, or a pair of
+        which each is a number or a tensor with one rate per weight.
     :param reduction: Method for reducing parameter updates along the minibatch
         dimension.
     :param weight_decay: Constant multiple to decay weights by on each iteration.

@@ -161,7 +161,10 @@ Learning rules
 Learning rules live in ``bindsnet.learning``. They modify connection weights ``w`` from
 pre-synaptic spikes/traces (``source``) and post-synaptic spikes/traces (``target``).
 ``nu`` is the (pre, post) learning-rate pair; ``reduction`` aggregates over the batch;
-``weight_decay`` optionally decays weights each step.
+``weight_decay`` optionally decays weights each step. Each of the two rates is a number or
+a tensor with one rate per weight. On a ``MulticompartmentConnection`` the rates can be
+changed during training with ``scale_nu``, on a rule or on the whole ``Network``. This is a
+tool for training, not part of any of the models below.
 
 Post-pre STDP (``PostPre``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
