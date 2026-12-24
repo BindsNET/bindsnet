@@ -369,6 +369,15 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   Such files do not go back to 0.3.5: these keys, and `feature.<name>.positive` for
   `enforce_polarity`, need `strict=False` there, a sparse weight from a batch above 1 has
   another shape, and a network saved whole does not open. Each of these is an error.
+- `MCC_learning.WeightDependentPostPre`: the rule `WeightDependentPostPre` for a
+  `MulticompartmentConnection` of every shape with weights, except the mean field, also
+  with a mask or a sparse weight. On the CPU with one sample the results equal those of
+  the old rule bit for bit; with more samples or on a GPU, up to rounding. They differ on
+  the shapes where the old classes learn wrong weights (convolutions and local
+  connections, above), and sparse learning keeps its pattern. Both limits must be finite
+  for every weight, and both layers must record traces, or building the rule is an error.
+  The old rule accepts limits that are finite for some of the weights only; the others
+  then become NaN.
 - `nu` of a multicompartment learning rule may be a pair of which each is a number or a
   tensor with one rate per weight, for every rule, on every connection shape, and for a
   masked or sparse weight. A dimension that shares its rates may be 1, for example

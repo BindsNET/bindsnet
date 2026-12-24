@@ -10,7 +10,7 @@ step against a from-scratch transcription of the paper.
 | Rule (`bindsnet.learning`) | Multicompartment twin (`bindsnet.learning.MCC_learning`) | Paper | Test |
 |---|---|---|---|
 | `PostPre` | `PostPre` | Morrison, Diesmann & Gerstner (2008), *Biol. Cybern.* 98:459, eqs. 11-14: additive pair STDP with traces | `test/network/test_learning_rule_specs.py` |
-| `WeightDependentPostPre` | - | same, soft-bounded: F+ = nu_post (w_max - w), F- = nu_pre (w - w_min) | same |
+| `WeightDependentPostPre` | `WeightDependentPostPre` | same, soft-bounded: F+ = nu_post (w_max - w), F- = nu_pre (w - w_min) | same |
 | `Hebbian` | `Hebbian` | BindsNET's own definition: both trace terms potentiate | same |
 | `DiehlAndCook` | `DiehlAndCook` | Diehl & Cook (2015), *Front. Comput. Neurosci.* 9:99, Sect. 2.3: post-spike-only rule dw = eta (x_pre - x_tar)(w_max - w)^mu | same |
 | `MSTDP`, `MSTDPET` | `MSTDP`, `MSTDPET` | Florian (2007), *Neural Comput.* 19:1468, eqs. 3.9-3.12 and 2.7-2.8 | `test/network/test_mstdp_florian.py` |
