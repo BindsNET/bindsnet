@@ -100,7 +100,7 @@ def _kept_fraction(decay: float, feature) -> float:
 def _read_constant(name: str, value, zero: bool = False) -> torch.Tensor:
     # A time constant as a tensor. ``zero``: 0 has a meaning too.
     try:
-        tc = torch.tensor(value)
+        tc = torch.as_tensor(value).detach().clone()
     except (TypeError, ValueError, RuntimeError) as e:
         raise TypeError(f"{name} takes a time constant, not {value!r:.60}") from e
     if not ((tc >= 0) if zero else (tc > 0)).all():
