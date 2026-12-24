@@ -161,6 +161,27 @@ class Network(torch.nn.Module):
         if name is None:
             name = self._automatic_name(layer, self.layers, type(layer).__name__)
 
+        first = self.layers.get(name, layer)
+        if first is not layer:
+            built = [
+                pair
+                for pair, connection in self.connections.items()
+                if connection.source is first or connection.target is first
+            ]
+            warnings.warn(
+                f"The network already has a layer {name!r}. The new one replaces it."
+                + (
+                    f" The connections {built} were built on the first one and keep it: "
+                    "its last spikes go on being sent at every step. Build them again "
+                    "on the new layer."
+                    if built
+                    else ""
+                )
+                + " To replace a layer on purpose, first do "
+                f"`del network.layers[{name!r}]`.",
+                stacklevel=2,
+            )
+
         self.layers[name] = layer
         self.add_module(name, layer)
         layer.name = name

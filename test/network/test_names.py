@@ -312,6 +312,42 @@ def test_replacing_on_purpose_does_not_warn(no_warnings):
     assert net.connections["X", "Y"] is second and net.X_to_Y is second
 
 
+def test_new_layer_under_a_name_in_use_warns():
+    """One warning, on the line of the caller, that names the connections which stay with
+    the first layer: they go on sending its last spikes. The new layer still replaces it.
+
+    Caught: the check made after the new layer is stored, which never warns.
+    """
+    net = named()
+    first, new = net.layers["X"], Input(20)
+    with pytest.warns(UserWarning, match=r"a layer 'X'.*\[\('X', 'Y'\)\]") as record:
+        net.add_layer(new, "X")
+    assert len(record) == 1
+    assert record[0].filename == __file__
+    assert net.layers["X"] is new and net.X is new and new.name == "X"
+    assert net.connections["X", "Y"].source is first
+
+    # A layer without connections: the warning has none to name.
+    net = Network()
+    net.add_layer(Input(20), "X")
+    with pytest.warns(UserWarning, match="a layer 'X'") as record:
+        net.add_layer(Input(20), "X")
+    assert "onnection" not in str(record[0].message)
+
+
+def test_same_layer_again_does_not_warn():
+    """Nothing is replaced. Nor does the way the warning names: delete the first one.
+
+    Caught: ``if name in self.layers`` in place of the comparison of the layers.
+    """
+    net = named()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        net.add_layer(net.layers["X"], "X")
+        del net.layers["X"]
+        net.add_layer(Input(20), "X")
+
+
 # Copies and files
 def in_file(net, path):
     net.save(str(path / "net.pt"))

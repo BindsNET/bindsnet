@@ -88,6 +88,9 @@ leave the name out, the layer gets one from its class and a number, such as :cod
 The number depends on the order in which the layers are added. Give a name yourself to layers you feed input to, and in
 networks you save.
 
+A new layer with a name that is in use replaces the first one, with a warning: connections built on the first layer keep
+it, and must be built again.
+
 Other layer types include :py:class:`bindsnet.network.nodes.Input` (for user-specified input spikes),
 :py:class:`bindsnet.network.nodes.McCullochPitts` (the McCulloch-Pitts neuron model),
 :py:class:`bindsnet.network.nodes.AdaptiveLIFNodes` (LIF neurons with adaptive thresholds), and

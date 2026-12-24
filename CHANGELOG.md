@@ -446,6 +446,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   long style works as before and builds the same network. Networks saved whole by older
   versions get the names of their layers when they are loaded. A layer class of your own
   that uses an attribute `name` for something else finds the layer's name there.
+- `Network.add_layer` warns when the network already has another layer of that name. The
+  new layer replaces it, as before, but connections built on the first one keep it: they
+  go on sending its last spikes at every step, also without input.
 - `spike_dtype` argument for the spike encoders: `torch.bool` or `torch.uint8` (see
   Deprecated).
 - `true_poisson` argument for `poisson`, `PoissonEncoder` and `poisson_loader`: `False`

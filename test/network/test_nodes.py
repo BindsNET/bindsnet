@@ -50,7 +50,7 @@ class TestNodes:
                 layer = nodes(
                     n, rest=0.0, reset=-10.0, thresh=10.0, refrac=3, tc_decay=1.5e3
                 )
-                network.add_layer(layer=layer, name=f"{i}_params_{n}")
+                network.add_layer(layer=layer, name=f"{nodes.__name__}_params_{n}")
 
                 assert layer.rest == 0.0
                 assert layer.reset == -10.0
