@@ -1195,8 +1195,10 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         :return: Post-synaptic input, shape ``[batch, *target.shape]``.
         """
         if self.keep_delivered_trace:
-            # A copy: the layer changes its trace in place. Past ``Module.__setattr__``.
-            self.__dict__["_delivered"] = self.source.x.clone()
+            # A copy: the layer changes its trace in place. On a GPU a product costs a run
+            # less time than ``clone``, which is a memory copy. Past ``Module.__setattr__``.
+            x = self.source.x
+            self.__dict__["_delivered"] = x * 1.0 if x.is_cuda else x.clone()
         fold = self._fold_cache
         if fold is None or not fold.fresh(self.pipeline):
             fold = self._fold(s.flatten(1))
