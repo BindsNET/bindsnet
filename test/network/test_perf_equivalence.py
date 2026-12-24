@@ -1317,3 +1317,67 @@ def test_mcc_rmax_step_is_the_plain_formula(reward, tc_c, batch, device):
         w = w + (rates[0] * given * trace).sum(0)
         assert torch.allclose(conn.pipeline[0].value, w, rtol=1e-6, atol=2e-7)
     assert (w - start).abs().max() > 1e-3
+
+
+@pytest.mark.parametrize("rates", ["numbers", "per weight"])
+@pytest.mark.parametrize(
+    "limits", ["numbers", "whole numbers", "per weight", "per target", "double"]
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+def test_mcc_weight_dependent_step_is_the_plain_formula(dtype, limits, rates):
+    """``MCC_learning.WeightDependentPostPre`` writes its three matrices into memory that it
+    keeps. Here against the formula it had before, with new matrices: the same bits, for
+    one sample and for several, in turns.
+
+    Caught: one memory for both terms; the difference to a limit in double precision
+    rounded to the type of the weights; a limit rounded to single precision for weights in
+    double; memory of the first type or size kept for another.
+    """
+    g = torch.Generator().manual_seed(4)
+    n_in, n_out = 30, 20
+    low, high = {
+        "numbers": (0.1, 0.7),
+        "whole numbers": (0, 1),
+        "per weight": [
+            torch.rand(n_in, n_out, generator=g) * 0.1 + x for x in (0, 0.8)
+        ],
+        "per target": [torch.rand(n_out, generator=g) * 0.1 + x for x in (0, 0.8)],
+        "double": [
+            torch.rand(n_in, n_out, generator=g, dtype=torch.float64) * 0.1 + x
+            for x in (0, 0.8)
+        ],
+    }[limits]
+    nu = [0.03, 0.05]
+    if rates == "per weight":
+        nu = [torch.rand(n_in, n_out, generator=g) * n for n in nu]
+    source, target = Input(n=n_in, traces=True), LIFNodes(n=n_out, traces=True)
+    w = (torch.rand(n_in, n_out, generator=g) * 0.4 + 0.2).to(dtype)
+    rule = dict(learning_rule=MCC_learning.WeightDependentPostPre, nu=nu)
+    weight = Weight("w", w.clone(), range=[low, high], value_dtype=dtype, **rule)
+    conn = MulticompartmentConnection(source, target, "cpu", [weight])
+    low, high = weight.range
+    start = w
+    for batch in (1, 1, 4, 4, 1, 3):
+        s_pre, x_pre = torch.rand(2, batch, n_in, generator=g)
+        s_post, x_post = torch.rand(2, batch, n_out, generator=g)
+        source.s, target.s, source.x, target.x = (
+            s_pre < 0.3,
+            s_post < 0.3,
+            x_pre,
+            x_post,
+        )
+        conn.update(learning=True)
+
+        s_pre, s_post = source.s.float(), target.s.float()
+        down, up = s_pre.t() @ x_post, x_pre.t() @ s_post
+        if rates == "numbers":
+            down, up = down * torch.tensor(nu[0]), up * torch.tensor(nu[1])
+        else:
+            down, up = down * nu[0], up * nu[1]
+        down, up = down * (w - low), up * (high - w)
+        w = w.clone().add_(up - down)
+        w = w.clamp_(low, high) if limits.endswith("numbers") else w
+        if not limits.endswith("numbers"):
+            w = w.clamp_(*(torch.as_tensor(x, dtype=dtype) for x in (low, high)))
+        assert torch.equal(weight.value, w)
+    assert (w - start).abs().max() > 0.05

@@ -758,6 +758,9 @@ class WeightDependentPostPre(MCC_LearningRule):
     clamp that ends every learning step. The change belongs to a spike and does not depend
     on the simulation step ``dt``. Same equations as
     ``bindsnet.learning.WeightDependentPostPre``.
+
+    On a CPU the rule keeps the memory of its last step for the next one: for a dense
+    connection up to three matrices of the size of the weights. They are not saved.
     """
 
     _finite_ends = (0, 1)
@@ -800,11 +803,9 @@ class WeightDependentPostPre(MCC_LearningRule):
         rate_pre, rate_post = self.learning_rate(0), self.learning_rate(1)
         down = up = None
         if self._on(0, rate_pre):
-            corr = c.topology.corr_sum(c.pre("s"), c.post("x"), self.reduction, stored)
-            down = _times(corr.mul_(rate_pre), w - low)
+            down = self._term("down", c.pre("s"), c.post("x"), rate_pre, w, low)
         if self._on(1, rate_post):
-            corr = c.topology.corr_sum(c.pre("x"), c.post("s"), self.reduction, stored)
-            up = _times(corr.mul_(rate_post), high - w)
+            up = self._term("up", c.pre("x"), c.post("s"), rate_post, high, w)
         if up is not None and down is not None:
             w.add_(up.sub_(down))
         elif up is not None:
@@ -812,6 +813,48 @@ class WeightDependentPostPre(MCC_LearningRule):
         elif down is not None:
             w.sub_(down)
         super().update(**kwargs)
+
+    def _term(self, name: str, pre, post, rate, a, b) -> torch.Tensor:
+        # ``rate * corr(pre, post) * (a - b)``, summed over the batch.
+        shape, f = self.connection.topology, self.feature
+        w, stored, for_corr, for_term = f.entries, f.stored, None, None
+        given = [x for x in (pre, post, rate, a, b) if isinstance(x, torch.Tensor)]
+        # A GPU keeps freed memory by itself, and autograd needs the results it saw.
+        if w.device.type == "cpu" and not (
+            torch.is_grad_enabled() and any(x.requires_grad for x in given)
+        ):
+            sums = stored is None and self.reduction in DEFAULT_REDUCTIONS
+            if shape.fills_out and sums:
+                for_corr = self._memory("corr", shape.param_shape, pre.dtype)
+            if torch.result_type(a, b) == w.dtype:
+                for_term = self._memory(name, w.shape, w.dtype)
+        else:
+            self._kept = None
+        corr = shape.corr_sum(pre, post, self.reduction, stored, for_corr)
+        if for_term is None:
+            return _times(corr.mul_(rate), a - b)
+        # A number as a tensor without dimensions, which leaves the type to the weights.
+        a = a if isinstance(a, torch.Tensor) else torch.tensor(a, dtype=torch.float64)
+        return _times(corr.mul_(rate), torch.sub(a, b, out=for_term))
+
+    _kept = None  # see _memory
+
+    def _memory(self, name: str, shape: tuple, dtype: torch.dtype) -> torch.Tensor:
+        # Room for a result as large as the weights, the same at every step. The system
+        # may take a large matrix back as soon as it is freed, and then fills a new one
+        # with fresh pages at every step: that took two thirds of the time of a step with
+        # 784 by 400 weights, in some runs and not in others.
+        self._kept = {} if self._kept is None else self._kept
+        kept = self._kept.get(name)
+        if kept is None or kept.shape != shape or kept.dtype != dtype:
+            with torch.inference_mode(False):  # it may outlive that mode
+                kept = torch.empty(tuple(shape), dtype=dtype, device="cpu")
+            self._kept[name] = kept
+        return kept
+
+    def __getstate__(self) -> dict:
+        # Neither a file nor a copy needs what is overwritten at every step.
+        return {k: v for k, v in self.__dict__.items() if k != "_kept"}
 
 
 class Hebbian(MCC_LearningRule):

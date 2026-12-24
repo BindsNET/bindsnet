@@ -131,6 +131,8 @@ class Topology(ABC):
     bias_shape: Tuple[int, ...] = ()
     # False: a rule may sum the batch before it keeps a trace of the correlation.
     keeps_samples = True
+    # True: :meth:`corr_sum` over the default reductions writes into ``out``.
+    fills_out = False
     # False: the shape has no correlation, so no learning rule works on it.
     learns = True
     # Names of the tensors, ``[batch, ...]``, that are saved, moved and reset with the
@@ -238,10 +240,14 @@ class Topology(ABC):
         shape = self.target.shape
         return x if len(shape) == 1 else x.view(*x.shape[:-1], *shape)
 
-    def corr_sum(self, pre, post, reduction, stored=None) -> torch.Tensor:
+    def corr_sum(self, pre, post, reduction, stored=None, out=None) -> torch.Tensor:
         # language=rst
         """
         :meth:`corr`, reduced over the batch.
+
+        :param out: Memory of the form of the result. Only a shape with
+            ``fills_out = True`` writes into it, and only for all pairs of neurons
+            (``stored`` is None) and the default reductions. Others ignore it.
         """
         return reduce_batch(reduction, self.corr(pre, post, stored))
 

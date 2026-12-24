@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "The two adaptation features share one base class, so compute and reset_state_variables are inherited",
+  "reason": "Topology.corr_sum takes out, memory for the result, and Topology.fills_out says whether a shape uses it",
   "date": "2026-12-24",
-  "commit": "2e37ea4",
+  "commit": "0e3d25e",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -131,6 +131,11 @@
    "date": "2026-12-24",
    "commit": "2e37ea4",
    "reason": "The two adaptation features share one base class, so compute and reset_state_variables are inherited"
+  },
+  {
+   "date": "2026-12-24",
+   "commit": "0e3d25e",
+   "reason": "Topology.corr_sum takes out, memory for the result, and Topology.fills_out says whether a shape uses it"
   }
  ],
  "surface": {
@@ -434,7 +439,7 @@
   "bindsnet.network.shapes.base.Topology.apply": "(self, s, a, bias=None)",
   "bindsnet.network.shapes.base.Topology.bind": "(self, source, target)",
   "bindsnet.network.shapes.base.Topology.corr": "(self, pre, post, stored=None)",
-  "bindsnet.network.shapes.base.Topology.corr_sum": "(self, pre, post, reduction, stored=None)",
+  "bindsnet.network.shapes.base.Topology.corr_sum": "(self, pre, post, reduction, stored=None, out=None)",
   "bindsnet.network.shapes.base.Topology.eligibility": "(self, p_plus, s_post, s_pre, p_minus, per_sample, stored=None, out=None)",
   "bindsnet.network.shapes.base.Topology.in_target_form": "(self, x)",
   "bindsnet.network.shapes.base.Topology.layout": "(self, x)",
@@ -471,7 +476,7 @@
   "bindsnet.network.shapes.dense.Dense.apply": "(self, s, a, bias=None)",
   "bindsnet.network.shapes.dense.Dense.bind": "(self, source, target)",
   "bindsnet.network.shapes.dense.Dense.corr": "(self, pre, post, stored=None)",
-  "bindsnet.network.shapes.dense.Dense.corr_sum": "(self, pre, post, reduction, stored=None)",
+  "bindsnet.network.shapes.dense.Dense.corr_sum": "(self, pre, post, reduction, stored=None, out=None)",
   "bindsnet.network.shapes.dense.Dense.eligibility": "(self, p_plus, s_post, s_pre, p_minus, per_sample, stored=None, out=None)",
   "bindsnet.network.shapes.dense.Dense.layout": "(self, x)",
   "bindsnet.network.shapes.dense.Dense.offset": "(self, b)",

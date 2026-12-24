@@ -23,6 +23,8 @@ class Dense(Topology):
     The default shape of a ``MulticompartmentConnection``.
     """
 
+    fills_out = True
+
     def __init__(self, sparse_compute: bool = False) -> None:
         # language=rst
         """
@@ -115,11 +117,11 @@ class Dense(Topology):
         else:
             trace.baddbmm_(pre, post, beta=decay)
 
-    def corr_sum(self, pre, post, reduction, stored=None) -> torch.Tensor:
+    def corr_sum(self, pre, post, reduction, stored=None, out=None) -> torch.Tensor:
         if reduction not in DEFAULT_REDUCTIONS:
             return super().corr_sum(pre, post, reduction, stored)
         if stored is None:
-            return pre.t() @ post
+            return torch.mm(pre.t(), post, out=out)
         if not self._by_product(pre, stored):
             return super().corr_sum(pre, post, reduction, stored)
         return (pre.t() @ post)[stored]

@@ -385,7 +385,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   connections, above), and sparse learning keeps its pattern. Both limits must be finite
   for every weight, and both layers must record traces, or building the rule is an error.
   The old rule accepts limits that are finite for some of the weights only; the others
-  then become NaN.
+  then become NaN. On a CPU the rule keeps the memory of its last step, for a dense
+  connection up to three matrices of the size of the weights. Without it, most runs spent
+  the larger part of each step on getting new memory from the system.
 - `MCC_learning.Rmax`: the rule `Rmax` for a `MulticompartmentConnection` of every shape
   with weights, except the mean field, also with a mask or a sparse weight. The old rule
   works on dense connections, `SparseConnection` and `LocalConnection` only. Differences
