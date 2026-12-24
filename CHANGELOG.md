@@ -378,6 +378,21 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   for every weight, and both layers must record traces, or building the rule is an error.
   The old rule accepts limits that are finite for some of the weights only; the others
   then become NaN.
+- `MCC_learning.Rmax`: the rule `Rmax` for a `MulticompartmentConnection` of every shape
+  with weights, except the mean field, also with a mask or a sparse weight. The old rule
+  works on dense connections, `SparseConnection` and `LocalConnection` only. On the CPU
+  with one sample the results equal those of the old rule bit for bit; with more samples
+  or on a GPU, up to rounding. Rounding can grow in a long run, because it also enters the
+  spike probabilities: over 25,586 random networks the largest difference of a weight was
+  0.0012, in one of the 37 where it was above 0.000002. Differences by design:
+  - With `tc_c = inf` and a spike probability of exactly 0 (strong inhibition) the weights
+    of the old rule become NaN. The new rule takes the limit of the paper's equation.
+  - The trace starts afresh when the number of samples changes, where the old rule raises
+    an error. It is saved in the `state_dict`, and sparse learning keeps its pattern.
+
+  Every learning rule of the old connection classes now has a multicompartment version.
+- `add_to_trace_` on the shapes of `bindsnet.network.shapes`: adds one step to a trace per
+  sample, in place. A shape of your own inherits it.
 - `nu` of a multicompartment learning rule may be a pair of which each is a number or a
   tensor with one rate per weight, for every rule, on every connection shape, and for a
   masked or sparse weight. A dimension that shares its rates may be 1, for example

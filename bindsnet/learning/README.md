@@ -14,7 +14,13 @@ step against a from-scratch transcription of the paper.
 | `Hebbian` | `Hebbian` | BindsNET's own definition: both trace terms potentiate | same |
 | `DiehlAndCook` | `DiehlAndCook` | Diehl & Cook (2015), *Front. Comput. Neurosci.* 9:99, Sect. 2.3: post-spike-only rule dw = eta (x_pre - x_tar)(w_max - w)^mu | same |
 | `MSTDP`, `MSTDPET` | `MSTDP`, `MSTDPET` | Florian (2007), *Neural Comput.* 19:1468, eqs. 3.9-3.12 and 2.7-2.8 | `test/network/test_mstdp_florian.py` |
-| `Rmax` | - | Vasilaki et al. (2009), *PLoS Comput. Biol.* 5:e1000586, eqs. 7, 8, 13 | `test/network/test_learning_rule_specs.py` |
+| `Rmax` | `Rmax` | Vasilaki et al. (2009), *PLoS Comput. Biol.* 5:e1000586, eqs. 7, 8, 13 | `test/network/test_learning_rule_specs.py` |
+
+The multicompartment versions are compared step by step, on every connection shape, with a
+loop over all synapses in double precision (`test/network/shape_reference.py`):
+`test_shape_dense.py`, `test_shape_conv.py` and `test_shape_local.py`,
+`test_rule_weight_dependent.py`, `test_rule_rmax.py`, and `test_learning_rates.py` for one
+rate per weight.
 
 ## Things that are easy to get wrong
 
@@ -28,6 +34,13 @@ step against a from-scratch transcription of the paper.
   BindsNET replication used. The paper's own rule is `DiehlAndCook` (below).
 - **`Rmax` `tc_c`.** `tc_c = 0` is the strict policy-gradient rule; `tc_c = inf` is
   naive Hebbian (Vasilaki et al. eq. 8).
+- **`Rmax` needs `tc_trace` of the source equal to `tc_decay` of the target.** The paper
+  uses one kernel for the voltage and for the learning rule. The defaults are 20 for the
+  trace and 10 for the voltage of `SRM0Nodes`; in a test network this made the weight
+  changes 1.5 to 2 times larger. `Network.run` also delivers a spike to the next layer one
+  step later, while the trace holds it at once. The changes then correlate with those of
+  the paper's equation by 0.94 to 0.99 at `dt = 1`, and by more than 0.99 at `dt = 0.1`.
+  With `one_step=True` the two agree. Both points hold for the old rule and the new one.
 - **Traces.** `traces_additive=False` (default) resets the trace to `trace_scale` on
   each spike (Morrison's saturating trace with A = 1); `traces_additive=True` adds
   `trace_scale` per spike (the accumulating trace, which is what Diehl & Cook use).

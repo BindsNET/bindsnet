@@ -204,7 +204,8 @@ Weight-dependent post-pre (``WeightDependentPostPre``)
 ``PostPre`` whose potentiation/depression magnitudes are scaled by the distance of the
 weight from its bounds (``wmin``/``wmax``), yielding soft saturation at the limits:
 Morrison et al. (2008) eqs. (13)-(14) with :math:`F_+ = \nu_\text{post}(w_\max - w)` and
-:math:`F_- = \nu_\text{pre}(w - w_\min)` (the multiplicative / soft-bound rule).
+:math:`F_- = \nu_\text{pre}(w - w_\min)` (the multiplicative / soft-bound rule). The
+multicompartment rule is validated in ``test/network/test_rule_weight_dependent.py``.
 
 Diehl & Cook STDP (``DiehlAndCook``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -252,7 +253,9 @@ pre-synaptic trace, where :math:`Y_i` is the post-synaptic spike and
 :math:`p_i = 1 - e^{-\rho_i \delta t}` its spike probability; ``tc_c`` is
 :math:`\tau_c` (``0`` = strict policy gradient, ``inf`` = naive Hebbian). The constant
 :math:`g'/g = 1/\Delta u` of eq. (8) is absorbed into ``nu``. Validated in
-``test/network/test_learning_rule_specs.py``.
+``test/network/test_learning_rule_specs.py``, and ``MCC_learning.Rmax`` for every
+connection shape in ``test/network/test_rule_rmax.py``. With ``tc_c = inf`` the second
+term is 0, also where :math:`p_i = 0`.
 
 Spike clamps and traces
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -295,6 +298,12 @@ Known deviations from the papers
   ``DiehlAndCook2015`` model keeps ``PostPre`` as its default because that is what the
   published BindsNET replication used; the paper's rule is available as
   ``DiehlAndCook`` and can be selected with the model's ``learning_rule`` argument.
+* ``Rmax`` reads the source trace of the present step, which already holds this step's
+  spikes. ``Network.run`` delivers a spike to the voltage one step later, unless
+  ``one_step=True``, so the rule is one step ahead of eq. (8) of Vasilaki et al. (2009),
+  where both have the same kernel at the same time. The kernels are equal only if
+  ``tc_trace`` of the source layer equals ``tc_decay`` of the target layer; their defaults
+  are 20 and 10. See ``bindsnet/learning/README.md`` for the size of both effects.
 * Until September 2026 the multicompartment ``MCC_learning.PostPre`` multiplied each
   update by the simulation step ``dt`` (the classic ``PostPre`` and Morrison et al.
   (2008) eqs. (13)-(14) do not). The factor was removed; results at ``dt = 1`` are
