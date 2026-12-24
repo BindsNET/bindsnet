@@ -706,14 +706,6 @@ def test_averaging_with_weights_per_sample(rule, continues):
     assert not torch.equal(shared.w, WEIGHTS)
 
 
-def test_learning_rate_per_weight_is_refused():
-    """With a message that says so. Caught: an error of torch instead."""
-    for nu in ([torch.ones(N_IN, N_OUT), 0.1], [0.1, torch.ones(N_IN, N_OUT)]):
-        f = tf.Weight("w", WEIGHTS.clone(), learning_rule=M.PostPre, nu=nu)
-        with pytest.raises(NotImplementedError, match="learning rate per weight"):
-            _connection(f)
-
-
 @pytest.mark.parametrize("rule", REWARD_RULES)
 def test_time_constants_and_traces_replaced_by_hand(rule):
     """One time constant per neuron, or a plain number, given after a step; and a trace

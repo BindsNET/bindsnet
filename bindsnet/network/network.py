@@ -1,12 +1,16 @@
 import tempfile
-from typing import Dict, Iterable, Optional, Type
+import warnings
+from typing import Dict, Iterable, Optional, Sequence, Type, Union
 
 import torch
 
 from bindsnet.learning.reward import AbstractReward
 from bindsnet.network.monitors import AbstractMonitor
 from bindsnet.network.nodes import AbstractInput, CSRMNodes, Nodes
-from bindsnet.network.topology import AbstractConnection
+from bindsnet.network.topology import (
+    AbstractConnection,
+    AbstractMulticompartmentConnection,
+)
 
 
 def load(
@@ -521,6 +525,33 @@ class Network(torch.nn.Module):
 
         for monitor in self.monitors:
             self.monitors[monitor].reset_state_variables()
+
+    def scale_nu(self, factor: Union[float, Sequence[float]]) -> None:
+        # language=rst
+        """
+        Multiply the learning rates of the network by ``factor``: those of every learning
+        rule on a ``MulticompartmentConnection``, see ``MCC_LearningRule.scale_nu``.
+        Connections of the older classes, such as ``Connection``, are not scaled; a
+        warning names those that learn.
+
+        :param factor: One number, or a pair for the pre- and the post-synaptic rate.
+        """
+        from bindsnet.learning.learning import NoOp  # here: a circular import
+
+        left_out = []
+        for name, connection in self.connections.items():
+            if isinstance(connection, AbstractMulticompartmentConnection):
+                for feature in connection.pipeline:
+                    rule = getattr(feature, "learning_rule", None)
+                    if rule is not None:  # a sub-feature has none
+                        rule.scale_nu(factor)
+            elif not isinstance(connection.update_rule, NoOp):
+                left_out.append(name)
+        if left_out:
+            warnings.warn(
+                f"scale_nu does not change the learning rates of {left_out}: only a "
+                "MulticompartmentConnection has them scaled"
+            )
 
     def train(self, mode: bool = True) -> "torch.nn.Module":
         # language=rst

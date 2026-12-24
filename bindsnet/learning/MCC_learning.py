@@ -121,7 +121,11 @@ class MCC_LearningRule(ABC):
         :param connection: A ``MulticompartmentConnection``.
         :param feature_value: Tensor to be updated, for a rule built without a feature.
         :param range: Allowed range for :code:`feature_value`, likewise.
-        :param nu: Single or pair of learning rates for pre- and post-synaptic events.
+        :param nu: Single or pair of learning rates for pre- and post-synaptic events. Each
+            of the two is a number or a tensor of rates in the form of the weights, with
+            1 for a dimension that shares its rates: on a dense connection ``[source,
+            target]``, ``[source, 1]`` or ``[1, target]``. A tensor is copied. See
+            :meth:`scale_nu` to change the rates later.
         :param reduction: Method for reducing parameter updates along the batch
             dimension.
         :param decay: Coefficient controlling rate of decay of the weights each iteration.
@@ -155,20 +159,9 @@ class MCC_LearningRule(ABC):
         self.feature = feature
 
         # Learning rate(s).
-        if nu is None:
-            nu = [0.2, 0.1]
-        elif isinstance(nu, (float, int)):
-            nu = [nu, nu]
-        if any(isinstance(n, torch.Tensor) and n.numel() != 1 for n in nu):
-            raise NotImplementedError(
-                "a learning rate per weight is not built yet: nu takes one number for "
-                "pre- and one for post-synaptic events"
-            )
-        self.nu = torch.zeros(2, dtype=torch.float)
-        self.nu[0] = nu[0]
-        self.nu[1] = nu[1]
+        self.nu = [0.2, 0.1] if nu is None else nu
 
-        if (self.nu == torch.zeros(2)).all() and not isinstance(self, NoOp):
+        if not self.nu.any() and not isinstance(self, NoOp):
             warnings.warn(
                 f"nu is set to [0., 0.] for {type(self).__name__} learning rule. "
                 + "It will disable the learning process."
@@ -188,6 +181,100 @@ class MCC_LearningRule(ABC):
 
     # Bounds of a rule that was built without a feature and without a range.
     _default_range = (-1, +1)
+
+    ### Learning rates ###
+
+    _nu_given = None  # ``nu`` from before the first ``scale_nu``; None if never scaled
+    _nu_used = None  # see _on
+
+    @property
+    def nu(self) -> torch.Tensor:
+        # language=rst
+        """
+        The learning rates for pre- and post-synaptic events: two numbers, kept on the CPU,
+        where reading them costs no sync, or two sets of rates per weight, ``[2,
+        *weights]``, on the device of the weights. Assigning takes what the constructor
+        takes.
+        """
+        return self._nu
+
+    @nu.setter
+    def nu(self, nu) -> None:
+        self._nu = self._read_rates(nu)
+
+    def _read_rates(self, nu) -> torch.Tensor:
+        nu = [nu, nu] if isinstance(nu, (float, int)) else nu
+        pair = [torch.as_tensor(n) for n in nu]
+        if len(pair) != 2:
+            raise ValueError(
+                "nu takes one learning rate, or a pair for pre- and post-synaptic "
+                f"events, not {len(pair)}"
+            )
+        if all(n.numel() == 1 for n in pair):
+            return torch.tensor([float(n) for n in pair], dtype=torch.float)
+        shape, device = self.connection.topology.param_shape, self.feature.value.device
+        for n in pair:
+            fits = len(n.shape) == len(shape) and all(
+                a in (1, b) for a, b in zip(n.shape, shape)
+            )
+            if n.numel() != 1 and not fits:
+                raise ValueError(
+                    f"learning rates of shape {tuple(n.shape)} do not fit weights of "
+                    f"shape {tuple(shape)}: give one per weight, with 1 for a dimension "
+                    "that shares its rates"
+                )
+        pair = [n.to_dense().to(device, torch.float) for n in pair]
+        pair = [n.reshape([1] * len(shape)) if n.numel() == 1 else n for n in pair]
+        return torch.stack(torch.broadcast_tensors(*pair))
+
+    def learning_rate(self, i: int) -> torch.Tensor:
+        # language=rst
+        """
+        Learning rate for pre- (``i = 0``) or post-synaptic events (``i = 1``), in a form
+        that multiplies a change of ``self.feature.entries``: a number, or one per entry.
+        """
+        return self._per_entry(self._nu[i])
+
+    def _per_entry(self, rate):
+        # Rates per weight in the form of ``feature.entries``; a number as it is.
+        stored = self.feature.stored
+        if stored is None or not rate.dim():
+            return rate
+        return spread(rate, self.connection.topology.param_shape)[stored]
+
+    def _on(self, i: int, rate) -> bool:
+        # Whether ``rate``, which is ``nu[i]``, is other than 0 somewhere. For rates per
+        # weight the answer is kept until they change: asking makes a GPU wait.
+        if not rate.dim():
+            return bool(rate)
+        nu, kept = self._nu, self._nu_used
+        if kept is None or not unchanged(nu, *kept[:2]):
+            kept = self._nu_used = nu, change_count(nu), nu.flatten(1).any(1).tolist()
+        return kept[2][i]
+
+    def scale_nu(self, factor: Union[float, Sequence[float]]) -> None:
+        # language=rst
+        """
+        Multiply the learning rates by ``factor``, from the next learning step on. Called
+        again and again, for example with 0.99 after every sample, it lowers them step by
+        step. This is a tool for training, not a model of what synapses do.
+
+        ``reset_state_variables`` does not bring the first rates back. A ``state_dict``
+        holds the rates once they were scaled, and a network that loads it goes on with
+        them.
+
+        :param factor: One number, or a pair for the pre- and the post-synaptic rate.
+        """
+        factor = torch.as_tensor(factor, dtype=torch.float)
+        if factor.shape not in ((), (1,), (2,)) or not factor.isfinite().all():
+            raise ValueError(
+                f"scale_nu takes one number, or a pair (pre, post), not {factor.tolist()}"
+            )
+        nu = self._nu
+        if self._nu_given is None:
+            self._nu_given = nu
+        factor = factor.expand(2).to(nu.device)
+        self._nu = nu * factor.view(2, *[1] * (nu.dim() - 1))
 
     ### What a rule can use ###
 
@@ -241,10 +328,19 @@ class MCC_LearningRule(ABC):
 
         :param pre: Source activity, from ``self.connection.pre``.
         :param post: Target activity, from ``self.connection.post``.
+        :param rate: A learning rate from ``self.nu``: a number, or one per weight. (A
+            factor per sample belongs on ``pre`` or ``post``.)
         :param slot: Names the averaging buffer, when a rule adds more than one term.
         """
         shape, f = self.connection.topology, self.feature
-        if self.average_update:
+        if getattr(rate, "ndim", 0):
+            change = shape.corr_sum(pre, post, self.reduction, f.stored)
+            change = self._per_entry(rate) * change
+            if self.average_update:
+                self._add_averaged(change, sign, slot)
+            else:
+                f.entries.add_(change, alpha=sign)
+        elif self.average_update:
             change = shape.corr_sum(pre, post * rate, self.reduction, f.stored)
             self._add_averaged(change, sign, slot)
         else:
@@ -304,13 +400,31 @@ class MCC_LearningRule(ABC):
 
     ### Saving ###
 
+    @property
+    def _nu_key(self) -> str:
+        # The name of the learning rates in a file. It holds that of the rule, so that a
+        # network with another rule does not take them for its own.
+        return f"nu.{type(self).__name__}"
+
+    @property
+    def _state_names(self) -> set:
+        # What ``state_tensors`` may hold.
+        return {*self.state, self._nu_key}
+
+    def _place_rates(self, nu: torch.Tensor) -> torch.Tensor:
+        # Two numbers belong on the CPU, rates per weight next to the weights.
+        return nu.to("cpu" if nu.dim() == 1 else self.feature.value.device)
+
     def state_tensors(self) -> dict:
         # language=rst
         """
         :attr:`state` as tensors, without what does not exist yet: a tensor that is
-        None, a counter that is 0.
+        None, a counter that is 0. With them the learning rates, if ``scale_nu`` has
+        changed them.
         """
         values = {name: getattr(self, name, None) for name in self.state}
+        if self._nu_given is not None:
+            values[self._nu_key] = self.nu
         # A number of Python with a fraction has double precision.
         kinds = {float: torch.float64}
         return {
@@ -322,11 +436,18 @@ class MCC_LearningRule(ABC):
     def load_state_tensors(self, tensors: dict) -> None:
         # language=rst
         """
-        Take over a saved :attr:`state`. What was not saved starts afresh.
+        Take over a saved :attr:`state`. What was not saved starts afresh: learning rates
+        go back to what they were before ``scale_nu``.
         """
         # Copies first: a ``state_dict`` of this very network holds the tensors that the
         # reset clears.
         tensors = {k: v.detach().clone() for k, v in tensors.items()}
+        nu = tensors.pop(self._nu_key, None)
+        if nu is not None:
+            self._nu_given = self._nu if self._nu_given is None else self._nu_given
+            self._nu = self._place_rates(nu)
+        elif self._nu_given is not None:
+            self._nu, self._nu_given = self._place_rates(self._nu_given), None
         self.reset_state_variables()
         for name, saved in tensors.items():
             now = getattr(self, name, None)
@@ -368,7 +489,10 @@ class MCC_LearningRule(ABC):
         state = dict(state)
         if getattr(state.get("update"), "__name__", None) == "_connection_update":
             del state["update"]
-        state.pop("_decay_key", None)  # a change count means nothing in a copy
+        for name in ("_decay_key", "_nu_used"):
+            state.pop(name, None)  # a change count means nothing in a copy
+        if "nu" in state:  # of 0.3.5
+            state["_nu"] = state.pop("nu")
         old = {k: state.pop(k) for k in ("feature_value", "min", "max") if k in state}
         self.__dict__.update(state)
         if "feature_value" in old:
@@ -428,6 +552,12 @@ class NoOp(MCC_LearningRule):
         # The copied feature ties its rule to itself.
         weak = isinstance(self._feature, weakref.ref)
         return {k: v for k, v in self.__dict__.items() if k != "_feature" or not weak}
+
+    def scale_nu(self, factor) -> None:
+        # language=rst
+        """
+        Nothing: this rule has no learning rate, and ``decay`` is not one.
+        """
 
     def update(self, **kwargs) -> None:
         # language=rst
@@ -490,9 +620,9 @@ class PostPre(MCC_LearningRule):
         """
         c = self.connection
         rate_pre, rate_post = self.nu
-        if rate_pre:
+        if self._on(0, rate_pre):
             self.add(c.pre("s"), c.post("x"), rate_pre, -1.0, "_pre")
-        if rate_post:
+        if self._on(1, rate_post):
             self.add(c.pre("x"), c.post("s"), rate_post, 1.0, "_post")
         super().update(**kwargs)
 
@@ -591,8 +721,8 @@ class DiehlAndCook(MCC_LearningRule):
         """
         ``w += nu[1] * (x_pre - x_tar) s_post * (w_max - w) ** mu``.
         """
-        rate = self.nu[1]
-        if rate:
+        rate = self.learning_rate(1)
+        if self._on(1, rate):
             c, f = self.connection, self.feature
             pre, post = c.pre("x") - self.x_tar, c.post("s")
             corr = c.topology.corr_sum(pre, post, self.reduction, f.stored)
@@ -770,6 +900,7 @@ class MSTDP(MCC_LearningRule):
             self._remember(s_pre, s_post, kwargs)
 
         reward = _fit_reward(kwargs["reward"], c.topology, f.stored, len(s_pre))
+        rate = self.learning_rate(0)
         if self.average_update:
             if self._prev_target_s is None:
                 form = c.topology.param_shape if f.stored is None else f.entries.shape
@@ -778,10 +909,15 @@ class MSTDP(MCC_LearningRule):
                 change = c.topology.rewarded_sum(
                     self._past(), reward, self.reduction, f.stored
                 )
-            self._add_averaged(change, rate=self.nu[0])
+            self._add_averaged(change, rate=rate)
+        elif self._prev_target_s is not None and rate.dim():
+            change = c.topology.rewarded_sum(
+                self._past(), reward, self.reduction, f.stored
+            )
+            f.entries.add_(rate * change)
         elif self._prev_target_s is not None:
             c.topology.add_rewarded_(
-                f.entries, self._past(), self.nu[0], reward, self.reduction, f.stored
+                f.entries, self._past(), rate, reward, self.reduction, f.stored
             )
 
         if not self.zero_lag:
@@ -923,14 +1059,18 @@ class MSTDPET(MCC_LearningRule):
         # In place without zero_lag: it is made anew at the end of this step.
         e, tc = self.eligibility, self.tc_e_trace
         self.eligibility_trace += e / tc if self.zero_lag else e.div_(tc)
-        trace, rate, summed = self.eligibility_trace, self.nu[0] * self.dt, False
+        trace, summed = self.eligibility_trace, False
+        rate = self.learning_rate(0) * self.dt
         if len(trace) > 1 and self.reduction in DEFAULT_REDUCTIONS:
             # The batch first, so that only one sum of the size of the weights is made.
             if not several:
                 trace = trace.sum(0, keepdim=True)
             else:
                 summed = one_per_sample(reward, len(form))
-        if summed:
+        if summed and rate.dim():
+            r = reward.view(1, -1).to(trace)
+            change = rate * (r @ trace.flatten(1)).view(form)
+        elif summed:
             r = (rate * reward).view(1, -1).to(trace)
             change = (r @ trace.flatten(1)).view(form)
         else:

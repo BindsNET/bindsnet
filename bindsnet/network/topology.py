@@ -363,10 +363,10 @@ class AbstractMulticompartmentConnection(ABC, Module):
         by ``torch.nn.Module._apply``. Without this, ``network.to(device)`` leaves them
         on their original device and ``compute``/``update`` raise a cpu/cuda device
         mismatch. The feature value is moved in place (via ``.data``), so whoever holds
-        it keeps the same tensor. A rule's learning rates stay on the CPU, where reading
-        them costs no sync. With ``.double()`` or ``.half()`` the tensors of a rule and of
-        the shape keep their type: both read the layers in ``float32``, whatever the type
-        of the weights.
+        it keeps the same tensor. Two learning rates stay on the CPU, where reading them
+        costs no sync; one per weight move with the weights. With ``.double()`` or
+        ``.half()`` the tensors of a rule and of the shape keep their type: both read the
+        layers in ``float32``, whatever the type of the weights.
         """
         super()._apply(fn, recurse)
         for feature in self.pipeline:
@@ -383,9 +383,9 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 feature._bounds = feature._held = None
             rule = getattr(feature, "learning_rule", None)
             if rule is not None:
-                _move_tensors(rule, fn, skip=("nu",), keep_type=True)
-                if isinstance(getattr(rule, "nu", None), torch.Tensor):
-                    rule.nu = rule.nu.cpu()  # a file may have put it elsewhere
+                _move_tensors(rule, fn, skip=("_nu",), keep_type=True)
+                if hasattr(rule, "_nu"):  # also from where a file may have put it
+                    rule._nu = rule._place_rates(rule._nu)
         _move_tensors(self.topology, fn, keep_type=True)
         return self
 
@@ -935,7 +935,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             if hasattr(f, "load_mask") and f.mask is not None:
                 saved[f"{key}.mask"] = f.mask
             rule = getattr(f, "learning_rule", None)
-            if getattr(rule, "state", ()):
+            if hasattr(rule, "state_tensors"):
                 state = rule.state_tensors()
                 saved.update({f"{key}.rule.{k}": v for k, v in state.items()})
         for name in self.topology.state:
@@ -1006,9 +1006,9 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             state = {k[len(start) :]: k for k in state_dict if k.startswith(start)}
             state = {name: take(k) for name, k in state.items()}
             rule = getattr(f, "learning_rule", None)
-            if getattr(rule, "state", ()):
+            if hasattr(rule, "state_tensors"):
                 # What a rule had not saved starts afresh.
-                same = set(state) <= set(rule.state)
+                same = set(state) <= rule._state_names
                 rule.load_state_tensors(state if same else {})
         for name in self.topology.state:
             key = f"{prefix}topology.{name}"
