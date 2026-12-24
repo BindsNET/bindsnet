@@ -501,6 +501,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     every step writes again: `clone()` it to keep it.
 
 ### Fixed
+- `import bindsnet` no longer switches off the warnings of the whole program. The ALOV300
+  data set, which `bindsnet.datasets` loads, did so in every release since 2019, so no
+  warning of BindsNET, or of any other package, was shown after the import. Expect
+  messages that were hidden before, for example that the spike encoders will return
+  `torch.bool`. Results do not change. To hide them, use Python's `warnings` filters.
 - `single` and `rank_order`, with their encoders, work with `device="cuda"`. Before, they
   stopped with "Expected all tensors to be on the same device". The spikes equal those
   on the CPU.

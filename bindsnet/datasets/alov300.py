@@ -1,7 +1,6 @@
 import os
 import sys
 import time
-import warnings
 import zipfile
 from urllib.request import urlretrieve
 
@@ -16,8 +15,6 @@ from bindsnet.datasets.preprocess import (
     crop_sample,
     cropPadImage,
 )
-
-warnings.filterwarnings("ignore")
 
 
 class ALOV300(Dataset):
