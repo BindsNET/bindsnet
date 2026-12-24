@@ -442,18 +442,18 @@ class MCC_LearningRule(ABC):
 
     def _check_ends(self) -> None:
         # Looks again only when an end was changed.
-        ends = [self.feature.range[i] for i in self._finite_ends]
+        low, high = self.feature.range
         kept = self._checked_ends
-        if kept is not None and all(unchanged(r, *was) for r, was in zip(ends, kept)):
+        if kept is not None and unchanged(low, *kept[0]) and unchanged(high, *kept[1]):
             return
-        for r in ends:
+        for r in [(low, high)[i] for i in self._finite_ends]:
             if r is None or not torch.isfinite(torch.as_tensor(r)).all():
                 which = " and ".join(("lower", "upper")[i] for i in self._finite_ends)
                 raise ValueError(
                     f"{type(self).__name__} needs a finite {which} bound for every "
                     "weight (range = [w_min, w_max])."
                 )
-        self._checked_ends = [(r, change_count(r)) for r in ends]
+        self._checked_ends = [(r, change_count(r)) for r in (low, high)]
 
     ### Called by the feature ###
 

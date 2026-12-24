@@ -61,6 +61,13 @@ def load(
     return network
 
 
+# Options of ``Network.run`` that are given by name, and what the names stand for.
+_NAMED_IN_RUN = {
+    **dict.fromkeys(("inputs", "clamp", "unclamp", "injects_v"), "layer"),
+    **dict.fromkeys(("masks", "a_plus", "a_minus"), "connection"),
+}
+
+
 class Network(torch.nn.Module):
     # language=rst
     """
@@ -667,22 +674,23 @@ class Network(torch.nn.Module):
     def _warn_of_unknown_names(self, inputs: dict, options: dict) -> None:
         # What ``run`` is given under a name the network does not have is not used, and a
         # connection to a layer that is not in the network passes on no spike.
-        given = [("inputs", inputs, self.layers)]
-        for name in ("clamp", "unclamp", "injects_v"):
-            given.append((name, options.get(name), self.layers))
-        for name in ("masks", "a_plus", "a_minus"):
-            given.append((name, options.get(name), self.connections))
-        for name, x, known in given:
-            unknown = isinstance(x, dict) and [k for k in x if k not in known]
+        for option, x in (("inputs", inputs), *options.items()):
+            kind = _NAMED_IN_RUN.get(option)
+            if kind is None or not isinstance(x, dict):
+                continue
+            known = self.layers if kind == "layer" else self.connections
+            unknown = [name for name in x if name not in known]
             if unknown:
-                kind = "layer" if known is self.layers else "connection"
                 warnings.warn(
-                    f"{name}: the network has no {kind} "
+                    f"{option}: the network has no {kind} "
                     f"{', '.join(map(repr, unknown))}; it is not used"
                 )
+        layer = self.layers.get
         for names, c in self.connections.items():
-            for name, layer in zip(names, (c.source, c.target)):
-                if self.layers.get(name) is not layer:
+            if layer(names[0]) is c.source and layer(names[1]) is c.target:
+                continue
+            for name, built_with in zip(names, (c.source, c.target)):
+                if layer(name) is not built_with:
                     warnings.warn(
                         f"connection {names}: {name!r} is not the layer that the "
                         "connection was built with, whose spikes it reads"

@@ -433,6 +433,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `test/network/test_conv_equivalence.py` and `test_shape_conv.py`: compare the
   multicompartment convolutions with the old classes, and with a plain double-precision
   loop. `test_local_equivalence.py` and `test_shape_local.py` do so for local connections.
+- `test/network/test_random_cases.py`: random shapes, sizes, options and spikes, drawn with
+  Hypothesis, give what the plain double-precision loop gives, for every shape and rule.
+  `BINDSNET_EXAMPLES=5000` searches that many new cases per test.
+- `test/network/test_robustness.py`: wrong and unusual use of a multicompartment
+  connection gives a right result or an error that names the mistake.
 - `test/network/test_shape_pool.py`: compares the multicompartment max pooling with the
   old classes, and with a plain double-precision loop.
 - `examples/benchmark/mcc_vs_old_bench.py`: time and memory of the old connection
@@ -478,6 +483,27 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   connection before its layers too: add the layers first.
 
 ### Changed
+- A `MulticompartmentConnection` refuses what can only give a wrong number, with an error
+  that names the argument. Before, each of these ran, and gave wrong weights, NaN or no
+  learning without a message:
+  - a list of features in the place of `device`, which left the connection without them;
+  - one learning feature in two connections, or twice in one pipeline;
+  - `norm` that is NaN, infinite or below 0; `decay` (`weight_decay`) outside 0 to 1;
+    learning rates that are not finite; a negative time constant, or a `tc_e_trace` of 0;
+    `x_tar` or `mu` of `DiehlAndCook` that is NaN; a negative `average_update`;
+  - `norm_frequency` other than `"sample"` and `"time step"`; text for `enforce_polarity`;
+  - limits assigned later that are NaN, of another size, or exchanged; for
+    `WeightDependentPostPre` and `DiehlAndCook` also limits that are no longer finite;
+  - a mask of another size on a sparse weight, and fewer values than weights on a
+    convolution or local connection (a single number still works).
+- A `MulticompartmentConnection` gives a warning for an option that neither it nor its
+  learning rule reads, such as a misspelled `tc_pluss`, and for a linked feature with a
+  value or a rule of its own. `Network.run` gives one for inputs, clamps, masks and
+  `a_plus`/`a_minus` under a name that the network does not have, and for a connection that
+  was built between other layers than those it was added to, whose output stays 0. Before,
+  all of these were silent. Results do not change.
+- `WeightDependentPostPre` and `DiehlAndCook` of the multicompartment system raise a
+  `ValueError` for limits that are not finite, no longer an `AssertionError`.
 - The examples pass `spike_dtype=torch.bool` to the spike encoders (the
   `EnvironmentPipeline` examples through `functools.partial`), so they show the
   0.4.0 default and print no warning. The two benchmark scripts pass
@@ -524,6 +550,25 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   has, so `summary` counted no synapses. Spikes do not change. Affects code that looks these connections up by name
   (`("0", "1")` is now `("Input", "1")`), or loads a `state_dict` of a converted network
   that an older version saved (`0_to_1.w` is now `Input_to_1.w`).
+- A feature that `append_pipeline`, `insert_pipeline` or the constructor of a
+  `MulticompartmentConnection` refuses leaves nothing behind. Before, it stayed in the
+  pipeline and was used, or was accepted without a check when it was tried again.
+- A learning rule starts afresh when a sparse matrix with other stored weights is written
+  into `feature.value`. Before, `MSTDPET`, `Rmax` and averaging went on with the numbers of
+  the old places, if both matrices store equally many weights.
+- A learning step that fails leaves the weights of `Hebbian` with their signs, and the
+  traces of `MSTDP` where they were.
+- A network loaded with `torch.load(..., map_location="cuda")` can be moved back to the
+  CPU. Before, the time step of its layers stayed on the GPU and the next run failed.
+- `AdaptationBaseSynapsHistory` and `AdaptationBaseOtherSynaps` move to a GPU with their
+  network. Before, their small network stayed behind and the next step failed.
+- A feature added to a connection without features gets the device of the connection, also
+  after a move.
+- Two features of one name can both be taken out of a pipeline.
+- `Weight` takes a sparse tensor, one number as `nu`, and limits as lists or numpy arrays.
+- `Network.run` names what is wrong with an input that is not a tensor or is shorter than
+  the run, and with a `time` that is not a number. Rules that learn from a reward say so
+  when it is missing. Before, these gave errors that named no argument.
 - `import bindsnet` no longer switches off the warnings of the whole program. The ALOV300
   data set, which `bindsnet.datasets` loads, did so in every release since 2019, so no
   warning of BindsNET, or of any other package, was shown after the import. Expect
