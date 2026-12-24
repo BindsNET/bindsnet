@@ -4,6 +4,7 @@ planted in the code one at a time, and these are the places where one went unsee
 
 import copy
 
+import numpy as np
 import pytest
 import torch
 
@@ -16,8 +17,11 @@ from bindsnet.network.shapes import Conv
 from bindsnet.network.topology import (
     Connection,
     MCC_Connection,
+    MCC_Conv1dConnection,
     MCC_Conv2dConnection,
     MCC_LocalConnection,
+    MCC_LocalConnection2D,
+    MCC_MaxPool1dConnection,
     MCC_MeanFieldConnection,
     MCC_SparseConnection,
     MulticompartmentConnection,
@@ -161,6 +165,10 @@ def test_the_decay_of_a_value_without_a_feature():
     assert torch.equal(value, torch.full(FORM, 0.75))
 
 
+def test_a_decay_may_be_given_before_there_is_a_value():
+    assert M.NoOp(decay=0.25).decay == 0.75
+
+
 @pytest.mark.parametrize("missing", ["source", "target"])
 @pytest.mark.parametrize("rule", ["PostPre", "WeightDependentPostPre", "Hebbian"])
 def test_a_rule_that_reads_both_traces_asks_for_both(rule, missing):
@@ -262,6 +270,99 @@ def test_rmax_with_a_time_constant_per_target(batch):
     torch.testing.assert_close(learn(torch.tensor(tcs)), alone)
 
 
+@pytest.mark.parametrize("continues", [False, True])
+def test_averaging_with_one_rate_per_weight(continues):
+    """The same rate for every weight gives what one number gives."""
+
+    def learn(nu):
+        options = dict(average_update=3, continues_update=continues)
+        options.update(learning_rule=M.PostPre, nu=nu)
+        conn = _connect(tf.Weight("w", torch.ones(FORM), **options))
+        after = []
+        for step in range(6):
+            _activity(conn, seed=step)
+            conn.update(learning=True)
+            after.append(conn.w.clone())
+        return torch.stack(after)
+
+    want = learn((0.01, 0.02))
+    assert (want[-1] != 1).any()
+    rates = torch.full(FORM, 0.01), torch.full(FORM, 0.02)
+    torch.testing.assert_close(learn(rates), want)
+
+
+@pytest.mark.parametrize("rule", ["MSTDP", "MSTDPET"])
+def test_a_trace_without_memory(rule):
+    """A time constant of 0: the trace holds the present spikes only."""
+    options = dict(learning_rule=getattr(M, rule), nu=0.1, tc_plus=0.0, tc_minus=0.0)
+    conn = _connect(tf.Weight("w", torch.ones(FORM), **options))
+    for step in range(3):
+        _activity(conn, seed=step)
+        conn.update(learning=True, reward=1.0)
+    s, t = conn.source.s.float(), conn.target.s.float()
+    assert torch.equal(conn.update_rule.p_plus, s)
+    assert torch.equal(conn.update_rule.p_minus, -t)
+
+
+def test_the_rates_of_a_rule_built_without_any():
+    conn, value = _connect(tf.Weight("w", torch.ones(FORM))), torch.ones(FORM)
+    rule = M.PostPre(conn, feature_value=value)
+    torch.testing.assert_close(torch.as_tensor(rule.nu), torch.tensor([0.2, 0.1]))
+
+
+def test_one_factor_in_a_list_scales_both_rates():
+    rule = _connect(tf.Weight("w", torch.ones(FORM), **PAIR)).update_rule
+    rule.scale_learning_rates([2.0])
+    torch.testing.assert_close(torch.as_tensor(rule.nu), torch.tensor([0.02, 0.04]))
+
+
+def test_a_reward_per_synapse_on_two_stored_weights():
+    """As on the full matrix, where the other weights are held at 0."""
+    w = torch.tensor([[0.5, 0.0], [0.0, 0.7]])
+    reward = torch.tensor([[[1.0], [-2.0]]])  # one per source neuron
+
+    def learn(**form):
+        options = dict(learning_rule=M.MSTDP, nu=0.1)
+        conn = _connect(
+            tf.Weight("w", w.clone(), **options, **form), layers=_layers(2, 2)
+        )
+        for step in range(4):
+            _activity(conn, seed=step)
+            conn.update(learning=True, reward=reward)
+        return conn.w.to_dense()
+
+    dense = learn(mask=w == 0)
+    assert ((dense != w) == (w != 0)).all()
+    torch.testing.assert_close(learn(sparse=True), dense)
+
+
+def test_diehl_and_cook_refuses_an_open_upper_limit_when_built():
+    rule = dict(learning_rule=M.DiehlAndCook, nu=0.1)
+    with pytest.raises(ValueError, match="finite"):
+        _connect(tf.Weight("w", torch.ones(FORM), range=[0.0, np.inf], **rule))
+
+
+def test_the_old_name_for_no_learning_gives_no_warning(recwarn):
+    conn = _connect(tf.Weight("w", torch.ones(FORM), learning_rule=learning.NoOp))
+    assert isinstance(conn.update_rule, M.NoOp) and not recwarn.list
+
+
+@pytest.mark.parametrize("takes_all", [False, True])
+def test_only_a_rule_that_takes_any_option_is_asked_nothing(takes_all, recwarn):
+    class Any(M.MCC_LearningRule):
+        def __init__(self, connection=None, feature_value=None, **kwargs):
+            kwargs.pop("mine", None)
+            super().__init__(connection, feature_value, **kwargs)
+
+    class Fixed(M.MCC_LearningRule):
+        def __init__(self, connection=None, feature_value=None, nu=None, feature=None):
+            super().__init__(connection, feature_value, nu=nu, feature=feature)
+
+    assert M._unread_options(Any if takes_all else Fixed, ["mine"]) == (
+        [] if takes_all else ["mine"]
+    )
+
+
 # --- Shapes ---------------------------------------------------------------------------
 
 
@@ -312,6 +413,97 @@ def test_a_mean_field_connection_with_a_bias(w):
     torch.testing.assert_close(conn.compute(s), want)
 
 
+def test_a_mean_field_connection_with_a_plain_number():
+    conn = MCC_MeanFieldConnection(*_layers(), w=0.5)
+    s = _uniform(2, N_IN, seed=2) < 0.5
+    want = (s.float().mean(1, keepdim=True) * 0.5).expand(2, N_OUT)
+    torch.testing.assert_close(conn.compute(s).expand(2, N_OUT), want)
+
+
+def test_only_a_dense_connection_computes_sparsely():
+    layers = Input(shape=(2, 5)), LIFNodes(shape=(1, 4))
+    assert (
+        _connect(tf.Weight("w"), layers=layers, topology=Conv(2)).sparse_compute
+        is False
+    )
+
+
+def test_a_convolution_from_a_layer_without_channels_is_refused():
+    layers = Input(shape=(8,)), LIFNodes(shape=(1, 4))
+    with pytest.raises(ValueError, match=r"channels first; not \(8,\)"):
+        MCC_Conv1dConnection(*layers, 3)
+
+
+@pytest.mark.parametrize("form", [(), (2,), (2, 1)])
+def test_an_offset_for_all_weights_of_a_convolution(form):
+    """One number per weight, or fewer that stand for all of them."""
+    layers = Input(shape=(2, 5)), LIFNodes(shape=(1, 4))
+    shape = _connect(tf.Weight("w"), layers=layers, topology=Conv(2)).topology
+    b = _uniform(*form) if form else torch.tensor(0.5)
+    want = b.expand(1, 2, 2).sum().expand(1, 4)
+    torch.testing.assert_close(shape.offset(b).view(1, 4), want)
+
+
+def test_a_channel_whose_weights_sum_to_0_is_excitatory():
+    w = torch.tensor([[[0.5, -0.5], [-0.5, 0.25]]])  # one filter, two channels
+    layers = Input(shape=(2, 5)), LIFNodes(shape=(1, 4))
+    conn = _connect(
+        tf.Weight("w", w, enforce_polarity=True), layers=layers, topology=Conv(2)
+    )
+    assert torch.equal(conn.w, torch.tensor([[[0.5, 0.0], [-0.5, 0.0]]]))
+
+
+def test_a_reward_times_rate_of_1_is_not_special_for_a_convolution():
+    def change(nu):
+        layers = (
+            Input(shape=(2, 5), traces=True),
+            LIFNodes(shape=(1, 4), traces=True),
+        )
+        options = dict(learning_rule=M.MSTDP, nu=nu, reduction=torch.sum)
+        weight = tf.Weight("w", torch.zeros(1, 2, 2), **options)
+        conn = _connect(weight, layers=layers, topology=Conv(2))
+        for step in range(3):
+            _activity(conn, seed=step)
+            conn.update(learning=True, reward=1.0)
+        return conn.w
+
+    assert change(1.0).any()
+    torch.testing.assert_close(change(1.0), 2 * change(0.5))
+
+
+@pytest.mark.parametrize("batch", [2, 3])
+def test_one_set_of_weights_for_a_batch(batch):
+    """Also as ``[1, source, target]``, which a feature of your own may give."""
+
+    class Copies(tf.AbstractFeature):
+        is_static = value_only = True
+
+        def __init__(self, name, value):
+            super().__init__(name=name, value=value)
+
+        def compute(self, s):
+            return self.value[None]
+
+        def initialize_value(self):
+            return torch.ones(FORM)
+
+    w, s = _uniform(*FORM), _uniform(batch, N_IN, seed=2) < 0.5
+    conn = _connect(Copies("w", w.clone()))
+    torch.testing.assert_close(conn.compute(s), s.float() @ w)
+
+
+def test_the_number_of_filters_may_be_a_list_of_one():
+    source, target = Input(shape=(1, 6, 6)), LIFNodes(3 * 4)
+    for build in (MCC_LocalConnection, MCC_LocalConnection2D):
+        assert build(source, target, 4, 2, [3]).topology.n_filters == 3
+
+
+def test_a_local_matrix_of_another_size_is_refused():
+    source, target = Input(shape=(1, 6, 6)), LIFNodes(3 * 4)
+    with pytest.raises(ValueError, match=r"w has shape \(36, 1\), not \(36, 12\)"):
+        MCC_LocalConnection(source, target, 4, 2, 3, w=torch.ones(36, 1))
+
+
 def test_a_local_connection_tells_its_geometry():
     source, target = Input(shape=(1, 6, 6)), LIFNodes(3 * 4)
     conn = MCC_LocalConnection(source, target, 4, 2, 3)
@@ -335,6 +527,39 @@ def test_old_arguments_in_other_forms():
         for limits in ({}, dict(wmin=0.0, wmax=1.0)):
             conn = MCC_Connection(*_layers(), w=given, b=b, **limits)
             assert torch.equal(conn.w, w) and torch.equal(conn.b, torch.tensor(b))
+
+
+def test_one_number_for_all_weights():
+    """It acts for every weight, and cannot learn."""
+
+    def dense(w, **rule):
+        return MCC_Connection(*_layers(), w=w, **rule)
+
+    def conv(w, **rule):
+        layers = (
+            Input(shape=(2, 5), traces=True),
+            LIFNodes(shape=(1, 4), traces=True),
+        )
+        return MCC_Conv1dConnection(*layers, 2, w=w, **rule)
+
+    for build, form in ((dense, FORM), (conv, (1, 2, 2))):
+        conn, full = build(0.5), build(torch.full(form, 0.5))
+        s = _uniform(3, *conn.source.shape) < 0.5
+        assert s.any() and torch.equal(conn.compute(s), full.compute(s))
+        with pytest.raises(ValueError, match="needs"):
+            build(0.5, update_rule=M.PostPre, nu=0.1)
+
+
+def test_a_numpy_array_as_norm():
+    want = 1.0 + np.arange(N_OUT)
+    conn = MCC_Connection(*_layers(), w=_uniform(*FORM), norm=want)
+    conn.normalize()
+    torch.testing.assert_close(conn.w.sum(0), torch.tensor(want).float())
+
+
+def test_a_target_that_is_no_layer_is_named():
+    with pytest.raises(AssertionError, match="Target is not a Nodes object"):
+        MCC_Connection(_layers()[0], "b")
 
 
 # --- Moves, saving and loading --------------------------------------------------------
@@ -542,6 +767,83 @@ def test_a_mask_of_another_form_in_a_file():
     assert conn.w.any()
 
 
+def _masked(seed, w_seed=0):
+    mask = _uniform(*FORM, seed=seed) < 0.3
+    return _connect(tf.Weight("w", _uniform(*FORM, seed=w_seed), mask=mask))
+
+
+def test_the_mask_of_a_file_warns_only_if_it_frees_a_weight(recwarn):
+    conn = _masked(seed=1)
+    conn.load_state_dict(_masked(seed=1, w_seed=5).state_dict())
+    assert not recwarn.list
+    with pytest.warns(UserWarning, match="lets weights act that this connection held"):
+        conn.load_state_dict(_masked(seed=2).state_dict())
+
+
+def test_a_sparse_weight_takes_no_mask_from_a_file():
+    w = _uniform(*FORM)
+    state = _connect(tf.Weight("w", w.clone(), sparse=True)).state_dict()
+    state["feature.w.mask"] = torch.ones(1, *FORM, dtype=torch.bool)
+    with pytest.raises(RuntimeError, match="a sparse weight takes no mask"):
+        _connect(tf.Weight("w", w.clone(), sparse=True)).load_state_dict(state)
+
+
+def _adapting(window):
+    hidden = [_uniform(3, window), _uniform(1, 3, seed=1)]
+    start = _uniform(*FORM) < 0.5
+    return _connect(tf.AdaptationBaseSynapsHistory("a", start, ann_values=hidden))
+
+
+@pytest.mark.parametrize("change", ["double", "half"])
+def test_an_adaptation_feature_after_a_change_of_type(change):
+    """The weights change their type, the small network that decides does not."""
+    same, other = _adapting(4), getattr(_adapting(4), change)()
+    for s in _spikes(12):
+        want, got = same.compute(s), other.compute(s)
+        assert torch.equal(want, got.to(want.dtype))
+    assert want.any()
+
+
+def test_what_a_feature_keeps_has_to_fit_and_to_be_there():
+    state, key = _adapting(4).state_dict(), "feature.a.spike_buffer"
+    with pytest.raises(RuntimeError, match=f"size mismatch for {key}"):
+        _adapting(5).load_state_dict(state)
+    del state[key]
+    with pytest.raises(RuntimeError, match=f'Missing key.*"{key}"'):
+        _adapting(4).load_state_dict(state)
+
+
+def test_what_a_shape_keeps_has_to_fit_and_to_be_there():
+    def build(n):
+        return MCC_MaxPool1dConnection(
+            Input(shape=(1, n)), LIFNodes(shape=(1, n - 1)), 2
+        )
+
+    state, key = build(6).state_dict(), "topology.firing_rates"
+    with pytest.raises(RuntimeError, match=f"size mismatch for {key}"):
+        build(7).load_state_dict(state)
+    del state[key]
+    with pytest.raises(RuntimeError, match=f'Missing key.*"{key}"'):
+        build(6).load_state_dict(state)
+
+
+def test_an_old_file_without_limits_leaves_the_present_ones():
+    old = Connection(*_layers(), w=torch.ones(FORM), wmin=0.0, wmax=1.0)
+    state = {k: v for k, v in old.state_dict().items() if k not in ("wmin", "wmax")}
+    new = MCC_Connection(*_layers(), w=torch.zeros(FORM), wmin=-3.0, wmax=3.0)
+    new.load_state_dict(state)
+    assert (float(new.wmin), float(new.wmax)) == (-3.0, 3.0)
+
+
+def test_a_connection_of_0_3_5_without_a_rule_has_no_limits():
+    conn = _connect(tf.Weight("w", _uniform(*FORM)))
+    del conn.pipeline[0].range
+    state = {k: v for k, v in vars(conn).items() if k != "topology"}
+    old = MulticompartmentConnection.__new__(MulticompartmentConnection)
+    old.__setstate__({**state, "sparse_compute": False})
+    assert (float(old.wmin), float(old.wmax)) == (-np.inf, np.inf)
+
+
 # --- A window of past spikes ----------------------------------------------------------
 
 
@@ -705,6 +1007,42 @@ def test_a_sub_feature_runs_at_every_step():
     for s in _spikes(5):
         conn.compute(s)
     assert counter.n == 5
+
+
+@pytest.mark.parametrize("value", [-0.5, 1.5])
+def test_a_probability_is_between_0_and_1(value):
+    with pytest.raises(AssertionError, match="out of range"):
+        tf.Probability("p", torch.full(FORM, value))
+
+
+def test_a_mask_without_a_value_lets_a_few_synapses_through():
+    torch.manual_seed(0)
+    conn = _connect(tf.Mask("m"), layers=_layers(200, 200))
+    assert 0.008 < conn.pipeline[0].value.float().mean() < 0.012
+
+
+def test_a_value_of_another_type_is_converted_with_a_warning():
+    with pytest.warns(UserWarning, match="data type torch.float64 but parameter"):
+        weight = tf.Weight("w", _uniform(*FORM).double())
+    assert weight.value.dtype == torch.float32
+
+
+@pytest.mark.parametrize("low", [1.0, torch.full(FORM, 1.0)])
+def test_a_reversed_range_is_refused_when_the_feature_is_built(low):
+    with pytest.raises(AssertionError, match="larger than"):
+        tf.Weight("w", torch.ones(FORM), range=[low, 0.5])
+
+
+def test_the_ends_of_what_a_feature_takes():
+    assert tf.Weight("w", torch.zeros(FORM), range=[0, 0]).range == [0, 0]
+    low = torch.zeros(FORM)
+    assert tf.Weight("w", low.clone(), range=[low, low + 0.0]).range[0] is low
+    assert tf.Weight("w", torch.ones(FORM), decay=None).value.all()
+    with pytest.raises(AssertionError, match="decay should be of type float"):
+        tf.Weight("w", torch.ones(FORM), decay=1)
+    conn = _connect(tf.Weight("w", torch.ones(FORM), decay=1.0))
+    conn.update(learning=True)
+    assert not conn.w.any()
 
 
 # --- The adaptation features ----------------------------------------------------------
