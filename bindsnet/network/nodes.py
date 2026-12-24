@@ -1,9 +1,19 @@
+import warnings
 from abc import ABC, abstractmethod
 from functools import reduce
 from operator import mul
 from typing import Iterable, Optional, Union
 
 import torch
+
+
+def _warn_of_unused(layer, options: dict) -> None:
+    # The layers take any keyword, and those they do not name do nothing.
+    if options:
+        warnings.warn(
+            f"{type(layer).__name__} does not use {', '.join(map(repr, options))}",
+            stacklevel=3,
+        )
 
 
 class Nodes(torch.nn.Module):
@@ -224,6 +234,7 @@ class Input(Nodes, AbstractInput):
         :param trace_scale: Scaling factor for spike trace.
         :param sum_input: Whether to sum all inputs.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -294,6 +305,7 @@ class McCullochPitts(Nodes):
         :param sum_input: Whether to sum all inputs.
         :param thresh: Spike threshold voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -376,6 +388,7 @@ class IFNodes(Nodes):
         :param refrac: Refractory (non-firing) period of the neuron.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -491,6 +504,7 @@ class LIFNodes(Nodes):
         :param tc_decay: Time constant of neuron voltage decay.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -627,6 +641,7 @@ class BoostedLIFNodes(Nodes):
         :param refrac: Refractory (non-firing) period of the neuron.
         :param tc_decay: Time constant of neuron voltage decay.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -758,6 +773,7 @@ class CurrentLIFNodes(Nodes):
         :param tc_i_decay: Time constant of synaptic input current decay.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -910,6 +926,7 @@ class AdaptiveLIFNodes(Nodes):
         :param tc_theta_decay: Time constant of adaptive threshold decay.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -1066,6 +1083,7 @@ class DiehlAndCookNodes(Nodes):
         :param lbound: Lower bound of the voltage.
         :param one_spike: Whether to allow only one spike per timestep.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -1223,6 +1241,7 @@ class IzhikevichNodes(Nodes):
         :param rest: Resting membrane voltage.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -1413,6 +1432,7 @@ class CSRMNodes(Nodes):
         :param tc_theta_decay: Time constant of adaptive threshold decay.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -1654,6 +1674,7 @@ class SRM0Nodes(Nodes):
         :param rho_0: Stochastic intensity at threshold.
         :param d_thresh: Width of the threshold region.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,

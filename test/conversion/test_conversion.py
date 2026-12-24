@@ -94,6 +94,23 @@ def test_data_based_normalization_from_path(tmp_path):
     assert isinstance(normalized, nn.Module)
 
 
+def test_a_silent_layer_is_not_divided_by_0():
+    """A layer without activity on all of the data has nothing to be scaled by."""
+    layers = [nn.Linear(8, 6), nn.ReLU(), nn.Linear(6, 5), nn.ReLU(), nn.Linear(5, 4)]
+    layers[2].bias.data.fill_(-1000.0)
+    ann = nn.Sequential(nn.Sequential(*layers))
+    data = torch.rand(20, 8)
+    want = ann(data)
+    first = layers[0].weight.clone()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        got = data_based_normalization(ann, data=data)
+    assert all(p.isfinite().all() for p in got.parameters())
+    assert not torch.equal(layers[0].weight, first)  # the others are scaled
+    assert layers[1](layers[0](data)).max() < 1.1
+    assert got(data).shape == want.shape and got(data).isfinite().all()
+
+
 def main():
     test_conversion_1()
     test_conversion_2()

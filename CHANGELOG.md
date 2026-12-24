@@ -215,8 +215,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - The multicompartment `MSTDP` rule with more than one sample per batch adds its update
   to the weights in one step instead of two, so the weights are rounded once. The
   formula is the same. Before, its rounding error was up to 1.5 times that of the old
-  `MSTDP` rule (batch 64); now it is about the same, except on a CPU with
-  `MKL_CBWR=COMPATIBLE`, where it can still be larger. Affects networks that use this
+  `MSTDP` rule (batch 64); now it is about the same, except on a CPU with fewer than
+  about 16 target neurons or with `MKL_CBWR=COMPATIBLE`, where it can still be larger. Affects networks that use this
   rule on a dense weight, without `average_update`, with a batch above 1 and a reward
   that is a number: weights change in the last digits. In a long run a spike can then
   move, and from there the run differs from one made with an older version. A learning
@@ -507,6 +507,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `decay` too small to change numbers of the weights' type gives one (1e-4 with
   `torch.float16`), and `MCC_SparseConnection` with `wmin` above 0, which stores every
   synapse. Before, all of these were silent. Results do not change.
+- A layer gives a warning for an option it does not use, such as `tresh=-50` or a `name`.
+  Before, every layer class took any keyword and dropped it without a message. Results do
+  not change.
 - `WeightDependentPostPre` and `DiehlAndCook` of the multicompartment system raise a
   `ValueError` for limits that are not finite, no longer an `AssertionError`.
 - The examples pass `spike_dtype=torch.bool` to the spike encoders (the
@@ -574,14 +577,16 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `Network.run` names what is wrong with an input that is not a tensor or is shorter than
   the run, and with a `time` that is not a number. Rules that learn from a reward say so
   when it is missing. Before, these gave errors that named no argument.
-- Normalizing weights that have nearly vanished leaves them as they are. Before, if `norm`
-  divided by their sum was more than the type of the weights holds, they became infinite or
-  NaN and stayed so: after 10,000 silent steps with `weight_decay=0.01`, or in `float16`
+- Normalizing weights that have nearly vanished counts their sum as 0, so they stay near 0.
+  Before, if `norm` divided by the sum was more than the type of the weights holds, they
+  became infinite or NaN and stayed so: after 10,000 silent steps with `weight_decay=0.01`, or in `float16`
   below a sum of about 2e-5. The old connections still do this.
 - `MSTDP` on a dense connection keeps the weights when the reward times the learning rate
   is very large. Before, from about 1e8, two parts of the change that cancel took all
   digits of the weights with them. Up to a product of 1 nothing changes; above it, the last
   digit can.
+- `data_based_normalization` does not scale a layer that was silent on all of the data.
+  Before, it divided the weights by 0, and they became infinite or NaN.
 - `Weight` accepts a masked weight that lies outside of `range`: the mask holds it at 0.
 - Loading a `state_dict` no longer writes into the input of the last run. An `Input` layer
   keeps the last step of the caller's tensor, and the file was read into that place: the

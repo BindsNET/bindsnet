@@ -1,7 +1,9 @@
+import warnings
+
 import pytest
 import torch
 
-from bindsnet.network import Network
+from bindsnet.network import Network, nodes
 from bindsnet.network.nodes import (
     AdaptiveLIFNodes,
     IFNodes,
@@ -93,6 +95,26 @@ class TestNodes:
             for d in tensor_devs:
                 print(d, d == torch.device("cuda:0"))
                 assert d == torch.device("cuda:0")
+
+
+LAYERS = [
+    cls
+    for cls in vars(nodes).values()
+    if isinstance(cls, type) and issubclass(cls, Nodes) and cls is not Nodes
+]
+
+
+@pytest.mark.parametrize("cls", LAYERS, ids=lambda cls: cls.__name__)
+def test_an_option_a_layer_does_not_use_gives_a_warning(cls):
+    """Every layer took any keyword and dropped it, a misspelled one too."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        cls(5, traces=True, tc_trace=10.0)
+    with pytest.warns(
+        UserWarning, match=f"{cls.__name__} does not use 'tresh'"
+    ) as seen:
+        cls(5, traces=True, tresh=-50.0)
+    assert [w.filename for w in seen] == [__file__]  # it points at the caller
 
 
 if __name__ == "__main__":
