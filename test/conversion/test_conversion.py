@@ -68,7 +68,9 @@ def test_connections_carry_the_names_of_their_layers():
         nn.Linear(6, 5), nn.ReLU(), nn.Linear(5, 4), nn.ReLU(), nn.Linear(4, 3)
     )
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        # Only the warning about names: a layer that is silent for all of the random data
+        # gives another one.
+        warnings.simplefilter("error", FutureWarning)
         snn = ann_to_snn(nn.Sequential(ann), input_shape=(6,), data=torch.rand(20, 6))
 
     assert list(snn.layers) == ["Input", "1", "3", "5"]
