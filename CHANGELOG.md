@@ -237,8 +237,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `SparseConnection` and `MeanFieldConnection` and return a `MulticompartmentConnection`.
   The results equal those of the old classes bit for bit with one sample, and up to
   rounding with more. The exceptions: `MSTDP` differs in the last digits, and on a GPU
-  `MSTDPET` too; sparse learning keeps its pattern (above); and `Dales_rule`, which set
-  every weight to 0, now works.
+  `MSTDPET` too; `MCC_SparseConnection` is equal up to rounding if the input holds numbers
+  other than 0 and 1; sparse learning keeps its pattern (above); and `Dales_rule`, which
+  set every weight to 0, now works.
   `MCC_MeanFieldConnection` adds `b`, which `MeanFieldConnection` accepts and ignores, and
   draws its default weights between `wmin` and `wmax`, where the old class can start
   outside them. Refused with an error, because the form is unclear or wrong: signs in one
