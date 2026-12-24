@@ -515,6 +515,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     every step writes again: `clone()` it to keep it.
 
 ### Fixed
+- `ann_to_snn` gives its connections the names of the layers they connect. Before, the
+  first one was called `("0", "1")`, although the input layer is called `"Input"`, and
+  after a module that is skipped, such as `nn.ReLU`, the source had a name that no layer
+  has, so `summary` counted no synapses. Spikes do not change. Affects code that looks these connections up by name
+  (`("0", "1")` is now `("Input", "1")`), or loads a `state_dict` of a converted network
+  that an older version saved (`0_to_1.w` is now `Input_to_1.w`).
 - `import bindsnet` no longer switches off the warnings of the whole program. The ALOV300
   data set, which `bindsnet.datasets` loads, did so in every release since 2019, so no
   warning of BindsNET, or of any other package, was shown after the import. Expect

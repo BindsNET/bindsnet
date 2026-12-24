@@ -1,3 +1,5 @@
+import warnings
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -52,6 +54,28 @@ def test_conversion_from_path(tmp_path):
     snn = ann_to_snn(file_path, input_shape=(784,))
 
     assert snn is not None
+
+
+def test_connections_carry_the_names_of_their_layers():
+    """
+    Regression test: the first connection was called ``("0", "1")`` although the input
+    layer is called ``"Input"``, and after a skipped module (here ``nn.ReLU``) a source
+    name was used that no layer has.
+
+    Caught: the name of the source counted down from that of the target.
+    """
+    ann = nn.Sequential(
+        nn.Linear(6, 5), nn.ReLU(), nn.Linear(5, 4), nn.ReLU(), nn.Linear(4, 3)
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        snn = ann_to_snn(nn.Sequential(ann), input_shape=(6,), data=torch.rand(20, 6))
+
+    assert list(snn.layers) == ["Input", "1", "3", "5"]
+    assert list(snn.connections) == [("Input", "1"), ("1", "3"), ("3", "5")]
+    for (source, target), connection in snn.connections.items():
+        assert snn.layers[source] is connection.source
+        assert snn.layers[target] is connection.target
 
 
 def test_data_based_normalization_from_path(tmp_path):

@@ -346,7 +346,7 @@ def ann_to_snn(
             continue
 
         snn.add_layer(layer, name=str(i))
-        snn.add_connection(connection, source=str(i - 1), target=str(i))
+        snn.add_connection(connection)
 
         prev = layer
 
@@ -359,6 +359,6 @@ def ann_to_snn(
 
     if layer is not None or connection is not None:
         snn.add_layer(layer, name=str(i))
-        snn.add_connection(connection, source=str(i - 1), target=str(i))
+        snn.add_connection(connection)
 
     return snn
