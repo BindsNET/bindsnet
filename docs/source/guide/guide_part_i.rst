@@ -496,6 +496,57 @@ This script will result in figures that looks something like this:
 Notice that, in the voltages plot, no voltage goes above -52mV, the default threshold of the :code:`LIFNodes` object.
 After hitting this point, neurons' voltage is reset to -64mV, which can also be seen in the figure.
 
+Long Runs and Large Inputs
+--------------------------
+
+An encoder makes the input of the whole run before it starts, one byte for each input and time step. That is little for a
+small image over 250 steps (0.2 MB), but 328 MB for an input of 2 x 128 x 128 over 10,000 steps, for each sample. A
+*stream* makes the same input one step at a time while the network runs, and keeps one step in memory. It goes into
+:code:`inputs` where the tensor goes:
+
+.. code-block:: python
+
+    import torch
+    from bindsnet.encoding import PoissonStream
+    from bindsnet.network import Network
+    from bindsnet.network.monitors import Monitor
+    from bindsnet.network.nodes import Input, LIFNodes
+    from bindsnet.network.topology import MulticompartmentConnection
+    from bindsnet.network.topology_features import Weight
+
+    network = Network()
+    source_layer = network.add_layer(Input(shape=(2, 128, 128)), name="A")
+    target_layer = network.add_layer(LIFNodes(n=100), name="B")
+    weight = Weight("weight", value=0.003 * torch.rand(source_layer.n, target_layer.n))
+    network.add_connection(
+        MulticompartmentConnection(source_layer, target_layer, "cpu", [weight])
+    )
+    monitor = network.add_monitor(Monitor(target_layer, state_vars=["s"]))
+
+    # Firing rates in Hz, of shape [batch_size, *shape of the layer].
+    rates = 20 * torch.rand(1, 2, 128, 128)
+
+    network.run(inputs={"A": PoissonStream(rates)}, time=10_000)
+    print(monitor.get("s").sum())
+
+There is one stream for each encoder: :code:`PoissonStream`, :code:`BernoulliStream`, :code:`RankOrderStream`,
+:code:`SingleStream` and :code:`RepeatStream`, all in :py:mod:`bindsnet.encoding.streams`. The first dimension of the data
+is always the batch, and each sample is encoded by itself. To read input from elsewhere, for example a file of events that
+is too large to load, write a subclass of :code:`Stream` whose method
+:code:`step(t)` returns the input of time step :code:`t`.
+
+For the input of this example, the Poisson encoder needed 1.6 GB of memory at its peak and the stream 0.3 MB, however long
+the run. The time is close: with Poisson and Bernoulli streams, whole runs of a small network took up to 6% longer than
+with the encoders, on a CPU and on an A100 GPU. The regular trains (:code:`true_poisson=False`) took up to 11% longer on the
+GPU; on the CPU they were as fast or faster, in a third of the time for this input.
+
+- Use a stream for long runs and large inputs, above all on a GPU, where memory is short.
+- Use an encoder for short runs, to look at the spikes or keep them, and to give a network the same spikes twice.
+- Every run starts the stream again. The random streams draw new spikes each time.
+- A stream draws its random numbers during the run, among those of the network. Two different networks can therefore get
+  different spikes from one seed. Give each stream a generator of its own to compare them on the same spikes:
+  :code:`PoissonStream(rates, generator=torch.Generator().manual_seed(0))`.
+
 Simulation Notes
 ----------------
 

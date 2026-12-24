@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "names may be left out of add_layer, add_connection and add_monitor (#407, #408)",
+  "reason": "streams: a subclass writes step(), not __getitem__ (#301)",
   "date": "2026-12-24",
-  "commit": "80de3ec",
+  "commit": "a3843a2",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -126,6 +126,16 @@
    "date": "2026-12-24",
    "commit": "80de3ec",
    "reason": "names may be left out of add_layer, add_connection and add_monitor (#407, #408)"
+  },
+  {
+   "date": "2026-12-24",
+   "commit": "c1d8620",
+   "reason": "streams: input spikes made during the run (#301)"
+  },
+  {
+   "date": "2026-12-24",
+   "commit": "a3843a2",
+   "reason": "streams: a subclass writes step(), not __getitem__ (#301)"
   }
  ],
  "surface": {
@@ -247,6 +257,18 @@
   "bindsnet.encoding.loaders.bernoulli_loader": "(data, time=None, dt=1.0, **kwargs)",
   "bindsnet.encoding.loaders.poisson_loader": "(data, time, dt=1.0, **kwargs)",
   "bindsnet.encoding.loaders.rank_order_loader": "(data, time, dt=1.0, **kwargs)",
+  "bindsnet.encoding.streams.BernoulliStream": "(datum, max_prob=1.0, device=None, generator=None)",
+  "bindsnet.encoding.streams.BernoulliStream.step": "(self, t)",
+  "bindsnet.encoding.streams.PoissonStream": "(datum, dt=1.0, true_poisson=True, device=None, generator=None)",
+  "bindsnet.encoding.streams.PoissonStream.step": "(self, t)",
+  "bindsnet.encoding.streams.RankOrderStream": "(datum, time, dt=1.0, device=None)",
+  "bindsnet.encoding.streams.RankOrderStream.step": "(self, t)",
+  "bindsnet.encoding.streams.RepeatStream": "(datum, device=None)",
+  "bindsnet.encoding.streams.RepeatStream.step": "(self, t)",
+  "bindsnet.encoding.streams.SingleStream": "(datum, sparsity=0.5, device=None)",
+  "bindsnet.encoding.streams.SingleStream.step": "(self, t)",
+  "bindsnet.encoding.streams.Stream": "(batch_size, shape, dt=None)",
+  "bindsnet.encoding.streams.Stream.step": "(self, t)",
   "bindsnet.environment.cue_reward.CueRewardSimulator": "(**kwargs)",
   "bindsnet.environment.cue_reward.CueRewardSimulator.make": "(self, name)",
   "bindsnet.environment.cue_reward.CueRewardSimulator.render": "(self)",

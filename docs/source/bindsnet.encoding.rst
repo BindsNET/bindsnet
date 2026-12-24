@@ -28,6 +28,14 @@ bindsnet.encoding.loaders module
    :undoc-members:
    :show-inheritance:
 
+bindsnet.encoding.streams module
+--------------------------------
+
+.. automodule:: bindsnet.encoding.streams
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 
 Module contents
 ---------------

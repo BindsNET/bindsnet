@@ -51,6 +51,61 @@ def _spike_dtype(spike_dtype: Optional[torch.dtype], name: str) -> torch.dtype:
     return spike_dtype
 
 
+# What an encoder works out from its input before it makes spikes. The streams in
+# ``streams.py`` use the same functions.
+
+
+def _single_spikes(datum: torch.Tensor, sparsity: float) -> torch.Tensor:
+    # Which inputs spike in the first step.
+    return datum > torch.quantile(datum, 1 - sparsity)
+
+
+def _bernoulli_probability(datum: torch.Tensor, max_prob: float) -> torch.Tensor:
+    # Probability of a spike in a step.
+    assert 0 <= max_prob <= 1, "Maximum firing probability must be in range [0, 1]"
+    assert (datum >= 0).all(), "Inputs must be non-negative"
+
+    # Normalize inputs and rescale (spike probability proportional to input intensity).
+    if datum.max() > 1.0:
+        datum = datum / datum.max()
+    return max_prob * datum
+
+
+def _poisson_probability(datum: torch.Tensor, dt: float) -> torch.Tensor:
+    # Probability of a spike in a step, of a Poisson process with rates in Hz.
+    assert (datum >= 0).all(), "Inputs must be non-negative"
+    spike_prob = datum * (dt / 1000)
+    if (spike_prob > 1).any():
+        raise ValueError(
+            f"A Poisson train has at most one spike per step, so rates must not be "
+            f"above 1000 / dt = {1000 / dt:g} Hz; the highest is {datum.max():g} "
+            f"Hz. Lower the rates or dt, or pass true_poisson=False for the trains "
+            f"of the versions before 0.4.0, which stay below the rate asked for."
+        )
+    return spike_prob
+
+
+def _poisson_mean_gap(datum: torch.Tensor, dt: float) -> torch.Tensor:
+    # Mean number of steps between the spikes of the regular trains, from rates in Hz;
+    # 0 where the rate is 0.
+    assert (datum >= 0).all(), "Inputs must be non-negative"
+    rate = torch.zeros(datum.shape, device=datum.device)
+    rate[datum != 0] = 1 / datum[datum != 0] * (1000 / dt)
+    return rate
+
+
+def _rank_order_times(datum: torch.Tensor, time: int) -> torch.Tensor:
+    # Step of the spike of each input, counted from 1, in order of decreasing intensity;
+    # 0 for an input without a spike.
+    assert (datum >= 0).all(), "Inputs must be non-negative"
+    datum = datum / datum.max()
+    times = torch.zeros(datum.shape, device=datum.device)
+    times[datum != 0] = 1 / datum[datum != 0]
+    times *= time / times.max()  # Extended through simulation time.
+    times = torch.ceil(times).long()
+    return torch.where((times > 0) & (times < time), times, 0)
+
+
 def single(
     datum: torch.Tensor,
     time: int,
@@ -80,9 +135,8 @@ def single(
     time = int(time / dt)
     shape = list(datum.shape)
     datum = torch.tensor(datum, device=device)
-    quantile = torch.quantile(datum, 1 - sparsity)
     s = torch.zeros([time, *shape], device=device)
-    s[0] = datum > quantile
+    s[0] = _single_spikes(datum, sparsity)
     return s.to(spike_dtype)
 
 
@@ -127,28 +181,20 @@ def bernoulli(
     :param float max_prob: Maximum probability of spike per Bernoulli trial.
     """
     spike_dtype = _spike_dtype(spike_dtype, "bernoulli")
-    # Setting kwargs.
-    max_prob = kwargs.get("max_prob", 1.0)
-
-    assert 0 <= max_prob <= 1, "Maximum firing probability must be in range [0, 1]"
-    assert (datum >= 0).all(), "Inputs must be non-negative"
-
-    shape, size = datum.shape, datum.numel()
-    datum = datum.flatten().to(device)
+    shape = datum.shape
+    spike_prob = _bernoulli_probability(
+        datum.flatten().to(device), kwargs.get("max_prob", 1.0)
+    )
 
     if time is not None:
         time = int(time / dt)
 
-    # Normalize inputs and rescale (spike probability proportional to input intensity).
-    if datum.max() > 1.0:
-        datum = datum / datum.max()
-
     # Make spike data from Bernoulli sampling.
     if time is None:
-        spikes = torch.bernoulli(max_prob * datum).to(device)
+        spikes = torch.bernoulli(spike_prob)
         spikes = spikes.view(*shape)
     else:
-        spikes = torch.bernoulli(max_prob * datum.repeat([time, 1]))
+        spikes = torch.bernoulli(spike_prob.repeat([time, 1]))
         spikes = spikes.view(time, *shape)
 
     return spikes.to(spike_dtype)
@@ -217,25 +263,14 @@ def poisson(
 
         return y.view(time, *shape).to(spike_dtype)
     elif true_poisson:
-        spike_prob = datum * (dt / 1000)
-        if (spike_prob > 1).any():
-            raise ValueError(
-                f"A Poisson train has at most one spike per step, so rates must not be "
-                f"above 1000 / dt = {1000 / dt:g} Hz; the highest is {datum.max():g} "
-                f"Hz. Lower the rates or dt, or pass true_poisson=False for the trains "
-                f"of the versions before 0.4.0, which stay below the rate asked for."
-            )
-        spikes = torch.bernoulli(spike_prob.expand(time, size))
+        spikes = torch.bernoulli(_poisson_probability(datum, dt).expand(time, size))
         return spikes.view(time, *shape).to(spike_dtype)
     else:
-        # Compute firing rates in seconds as function of data intensity,
-        # accounting for simulation time step.
-        rate = torch.zeros(size, device=device)
-        rate[datum != 0] = 1 / datum[datum != 0] * (1000 / dt)
-
         # Create Poisson distribution and sample inter-spike intervals
         # (incrementing by 1 to avoid zero intervals).
-        dist = torch.distributions.Poisson(rate=rate, validate_args=False)
+        dist = torch.distributions.Poisson(
+            rate=_poisson_mean_gap(datum, dt), validate_args=False
+        )
         intervals = dist.sample(sample_shape=torch.Size([time + 1]))
         intervals[:, datum != 0] += (intervals[:, datum != 0] == 0).float()
 
@@ -273,24 +308,14 @@ def rank_order(
     :return: Tensor of shape ``[time, n_1, ..., n_k]`` of rank order-encoded spikes.
     """
     spike_dtype = _spike_dtype(spike_dtype, "rank_order")
-    assert (datum >= 0).all(), "Inputs must be non-negative"
-
     shape, size = datum.shape, datum.numel()
-    datum = datum.flatten().to(device)
     time = int(time / dt)
+    times = _rank_order_times(datum.flatten().to(device), time)
 
-    # Create spike times in order of decreasing intensity.
-    datum = datum / datum.max()
-    times = torch.zeros(size, device=device)
-    times[datum != 0] = 1 / datum[datum != 0]
-    times *= time / times.max()  # Extended through simulation time.
-    times = torch.ceil(times).long()
-
-    # Create spike times tensor (one spike per neuron whose time lies in
-    # ``(0, time)``; vectorised form of the per-neuron loop).
+    # Create spike times tensor (at most one spike per neuron; vectorised form of the
+    # per-neuron loop).
     spikes = torch.zeros(time, size, device=device, dtype=spike_dtype)
-    fire = (times > 0) & (times < time)
-    idx = fire.nonzero(as_tuple=False).squeeze(1)
-    spikes[times[fire] - 1, idx] = 1
+    idx = times.nonzero(as_tuple=False).squeeze(1)
+    spikes[times[idx] - 1, idx] = 1
 
     return spikes.reshape(time, *shape)

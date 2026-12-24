@@ -449,6 +449,17 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `Network.add_layer` warns when the network already has another layer of that name. The
   new layer replaces it, as before, but connections built on the first one keep it: they
   go on sending its last spikes at every step, also without input.
+- Streams make the input of a run one time step at a time, while the network runs, so a
+  long run with a large input no longer needs memory for all of its steps (#301).
+  `PoissonStream`, `BernoulliStream`, `RankOrderStream`, `SingleStream` and
+  `RepeatStream` (in `bindsnet.encoding`) go into the `inputs` of `Network.run` where a
+  tensor goes: `network.run({"X": PoissonStream(rates)}, time=10_000)`. The spikes are
+  `torch.bool` and have the distribution of the encoder of the same name; without random
+  numbers, and on a CPU for the Poisson process and Bernoulli, they are the same bit for
+  bit. Data has the shape `[batch, *shape]`, and each sample is encoded by itself. A
+  subclass of `Stream` can read input from elsewhere, such as a file of events. A stream
+  whose shape, batch size or `dt` does not fit the network raises an error. Runs with
+  tensors are unchanged.
 - `spike_dtype` argument for the spike encoders: `torch.bool` or `torch.uint8` (see
   Deprecated).
 - `true_poisson` argument for `poisson`, `PoissonEncoder` and `poisson_loader`: `False`
