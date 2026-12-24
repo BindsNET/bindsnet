@@ -369,6 +369,32 @@ def test_weights_of_another_type(name, dtype, batch):
     assert (conn.w.to_dense() - w0).abs().max() > 0.1
 
 
+@pytest.mark.parametrize("copies", [False, True])
+@pytest.mark.parametrize("nu", [NU, (NU[0], 0.0), (0.0, NU[1])])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+def test_reused_memory_does_not_change_the_result(dtype, nu, copies):
+    """The rule writes its products into memory it already has. Same bits as the plain
+    formula, whose products have the wider type of the two factors.
+
+    Caught: products always kept in the type of the weights; terms added one by one.
+    """
+    c = case("dense")
+    w = c.weights(0.2, 0.8).to(dtype)
+    w = w.repeat(3, 1, 1) if copies else w
+    conn = c.connection(w, 3, value_dtype=dtype, range=[0.0, 1.0], nu=nu)
+    for s_pre, s_post, x_pre, x_post in c.activity(6, 3):
+        _learn(conn, (s_pre, s_post, x_pre, x_post))
+        change = 0
+        if nu[0]:
+            corr = s_pre.flatten(1).float().t() @ x_post.flatten(1)
+            change = change - torch.tensor(nu[0]) * corr * (w - 0.0)
+        if nu[1]:
+            corr = x_pre.flatten(1).t() @ s_post.flatten(1).float()
+            change = change + torch.tensor(nu[1]) * corr * (1.0 - w)
+        w = w.clone().add_(change).clamp_(0.0, 1.0)
+        assert torch.equal(conn.w, w)
+
+
 @pytest.mark.parametrize("how", ["replaced", "in place"])
 @pytest.mark.parametrize("name", ["dense", "sparse", "masked", "conv 2d", "local 2d"])
 def test_limits_may_change(name, how):

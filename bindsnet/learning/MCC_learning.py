@@ -627,6 +627,13 @@ class PostPre(MCC_LearningRule):
         super().update(**kwargs)
 
 
+def _times(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    # ``a * b`` in the memory of ``b``, which has the form of the weights, if its type can
+    # hold the result. A new matrix of that size at every step can cost more time than the
+    # product itself.
+    return b.mul_(a) if torch.result_type(a, b) == b.dtype else a * b
+
+
 class WeightDependentPostPre(MCC_LearningRule):
     # language=rst
     """
@@ -689,16 +696,19 @@ class WeightDependentPostPre(MCC_LearningRule):
                 for x in (low, high)
             )
         rate_pre, rate_post = self.learning_rate(0), self.learning_rate(1)
-        change = 0
+        down = up = None
         if self._on(0, rate_pre):
-            pre, post = c.pre("s"), c.post("x")
-            corr = c.topology.corr_sum(pre, post, self.reduction, stored)
-            change -= rate_pre * corr * (w - low)
+            corr = c.topology.corr_sum(c.pre("s"), c.post("x"), self.reduction, stored)
+            down = _times(corr.mul_(rate_pre), w - low)
         if self._on(1, rate_post):
-            pre, post = c.pre("x"), c.post("s")
-            corr = c.topology.corr_sum(pre, post, self.reduction, stored)
-            change += rate_post * corr * (high - w)
-        w.add_(change)
+            corr = c.topology.corr_sum(c.pre("x"), c.post("s"), self.reduction, stored)
+            up = _times(corr.mul_(rate_post), high - w)
+        if up is not None and down is not None:
+            w.add_(up.sub_(down))
+        elif up is not None:
+            w.add_(up)
+        elif down is not None:
+            w.sub_(down)
         super().update(**kwargs)
 
 
