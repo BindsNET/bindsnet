@@ -21,6 +21,7 @@ from bindsnet.network.shapes import Conv, Dense
 from bindsnet.network.topology import (
     MCC_Connection,
     MCC_Conv2dConnection,
+    MCC_LocalConnection,
     MCC_LocalConnection2D,
     MCC_SparseConnection,
     MulticompartmentConnection,
@@ -180,11 +181,18 @@ def _later(name, value, **options):
     _run(_in_network(conn))
 
 
-def _in_run(rule=None, **options):
-    nu = None if rule is None else (0.1, 0.1)
-    _run(
-        _network(tf.Weight("w", FULL.clone(), learning_rule=rule, nu=nu))[0], **options
-    )
+def _in_run(rule, reduction=None, **options):
+    options_of_rule = dict(learning_rule=rule, nu=(0.1, 0.1), reduction=reduction)
+    _run(_network(tf.Weight("w", FULL.clone(), **options_of_rule))[0], **options)
+
+
+def _given(x, time=5):
+    _network(tf.Weight("w", FULL.clone()))[0].run({"a": x}, time=time)
+
+
+def _old_masked(**options):
+    layers = Input(16), LIFNodes(8)
+    MCC_LocalConnection(*layers, 2, 2, 2, input_shape=(4, 4), **options)
 
 
 def _masked(mask, sparse=False):
@@ -263,6 +271,17 @@ REFUSED = {
         lambda: _masked(torch.ones(9, 9).bool(), sparse=True),
         "mask of shape",
     ),
+    "reward size": (
+        lambda: _in_run(M.MSTDP, reward=torch.ones(9)),
+        r"reward of shape \(9,\)",
+    ),
+    "reduction without dim": (
+        lambda: _in_run(M.PostPre, reduction=lambda x: x.sum(0)),
+        "reduction is called as",
+    ),
+    "input: no tensor": (lambda: _given(np.ones((5, 1, N_IN))), "inputs: 'a' needs a"),
+    "input: too short": (lambda: _given(_spikes(4)), "inputs: 'a' has 4 time steps"),
+    "time": (lambda: _given(_spikes(5), time="5"), "time takes a number"),
     "adaptation without values": (
         lambda: tf.AdaptationBaseOtherSynaps("a"),
         "needs value.* and ann_values",
@@ -275,6 +294,12 @@ REFUSED = {
     "MCC: wmax size": (lambda: _old(w=FULL, wmax=torch.ones(9)), "wmax of shape"),
     "MCC: b text": (lambda: _old(b="x"), "b takes"),
     "MCC: Dales_rule text": (lambda: _old(Dales_rule="x"), "Dales_rule takes"),
+    "MCC masked: w text": (lambda: _old_masked(w="x"), "w takes"),
+    "MCC masked: wmin text": (lambda: _old_masked(wmin="x"), "wmin takes"),
+    "MCC masked: wmax size": (
+        lambda: _old_masked(w=_uniform(16, 8), wmax=torch.ones(9)),
+        "wmax of shape",
+    ),
     "MCC: name of a Weight": (
         lambda: _old(learning_rule=M.PostPre),
         "learning_rule .* update_rule",

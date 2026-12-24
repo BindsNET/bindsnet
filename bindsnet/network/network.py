@@ -1,5 +1,6 @@
 import tempfile
 import warnings
+from numbers import Number
 from typing import Dict, Iterable, Optional, Sequence, Type, Union
 
 import torch
@@ -514,6 +515,10 @@ class Network(torch.nn.Module):
         # Dynamic setting of batch size.
         if inputs != {}:
             for key in inputs:
+                if not isinstance(inputs[key], torch.Tensor):
+                    raise TypeError(
+                        f"inputs: {key!r} needs a tensor, not {type(inputs[key]).__name__}"
+                    )
                 # goal shape is [time, batch, n_0, ...]
                 if len(inputs[key].size()) == 1:
                     # current shape is [n_0, ...]
@@ -539,7 +544,14 @@ class Network(torch.nn.Module):
                 break
 
         # Effective number of timesteps.
+        if not isinstance(time, (int, float, Number, torch.Tensor)):
+            raise TypeError(f"time takes a number, not {time!r:.60}")
         timesteps = int(time / self.dt)
+        for key, x in inputs.items():
+            if key in self.layers and len(x) < timesteps:
+                raise ValueError(
+                    f"inputs: {key!r} has {len(x)} time steps, and the run {timesteps}"
+                )
 
         # Run synapse updates.
         if "a_minus" in kwargs:

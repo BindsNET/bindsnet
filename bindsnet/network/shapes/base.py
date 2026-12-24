@@ -17,7 +17,12 @@ def reduce_batch(reduction: callable, x: torch.Tensor) -> torch.Tensor:
     sample both are exact.
     """
     if reduction not in DEFAULT_REDUCTIONS:
-        return reduction(x, dim=0)
+        try:
+            return reduction(x, dim=0)
+        except TypeError as e:
+            raise TypeError(
+                "a reduction is called as reduction(x, dim=0); dimension 0 is the batch"
+            ) from e
     return x[0] if len(x) == 1 else x.sum(0)
 
 

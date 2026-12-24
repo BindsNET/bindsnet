@@ -942,6 +942,15 @@ def _fit_reward(reward, shape, stored, samples):
     if one_each:
         n_dims = 1 if stored is not None else len(shape.param_shape)
         return reward if reward.dim() == n_dims + 1 else reward.view(-1, *[1] * n_dims)
+    form = (samples, *shape.param_shape)
+    if reward.dim() > len(form) or any(
+        a not in (1, b) for a, b in zip(reward.shape[::-1], form[::-1])
+    ):
+        raise ValueError(
+            f"reward of shape {tuple(reward.shape)} does not fit weights of shape "
+            f"{form[1:]} and {samples} samples. One reward per sample has shape "
+            f"{(samples, *[1] * len(form[1:]))}"
+        )
     if stored is not None and reward.numel() > 1:
         return spread(reward, shape.param_shape)[..., stored[0], stored[1]]
     return reward
