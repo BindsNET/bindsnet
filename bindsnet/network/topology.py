@@ -669,6 +669,11 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
     # Set by the ``MCC_`` functions, see ``shapes.base.from_old_arguments``.
     _old_habits = False
 
+    # Whether ``compute`` keeps a copy of the source trace. A learning rule sets it that
+    # reads :meth:`delivered_trace`.
+    keep_delivered_trace = False
+    _delivered = None
+
     def __init__(
         self,
         source: Nodes,
@@ -737,6 +742,24 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         Variable ``var`` of the target layer, likewise.
         """
         return self.topology.layout(getattr(self.target, var))
+
+    def delivered_trace(self) -> torch.Tensor:
+        # language=rst
+        """
+        The trace ``x`` of the source layer as it was when :meth:`compute` last delivered
+        its spikes, in the form of :meth:`pre`. It holds the spikes that the target
+        neurons have received by now, and no others. ``pre("x")`` is the trace after this
+        step's spikes, which ``Network.run`` delivers one step later (with
+        ``one_step=True`` at once, if the source layer was added before the target).
+
+        Only for a connection with ``keep_delivered_trace = True``.
+        """
+        if self._delivered is None:
+            raise RuntimeError(
+                "no spikes were delivered yet: call the connection's compute() before "
+                "update(), with keep_delivered_trace = True"
+            )
+        return self.topology.layout(self._delivered)
 
     ### The names of the older connection classes, over the first ``Weight`` feature ###
 
@@ -1171,6 +1194,9 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         :param s: Incoming spikes, shape ``[batch, *source.shape]``.
         :return: Post-synaptic input, shape ``[batch, *target.shape]``.
         """
+        if self.keep_delivered_trace:
+            # A copy: the layer changes its trace in place. Past ``Module.__setattr__``.
+            self.__dict__["_delivered"] = self.source.x.clone()
         fold = self._fold_cache
         if fold is None or not fold.fresh(self.pipeline):
             fold = self._fold(s.flatten(1))

@@ -1201,10 +1201,17 @@ class Rmax(MCC_LearningRule):
     neurons and belongs to the learning rate. In a time step ``dt`` the probability of a
     spike, ``s_prob``, stands for :math:`\\rho\\,dt`.
 
-    Multicompartment version of ``bindsnet.learning.Rmax``. It works on every connection
-    shape that learns. One eligibility trace is kept per sample, so the reward may change
-    between one number and one per sample at any step. With another number of samples the
-    trace starts afresh.
+    The paper has one kernel :math:`\\epsilon` for the voltage and for the rule. The rule
+    therefore reads the source trace as it was when the spikes were delivered that the
+    present voltage holds. For equal kernels, set ``tc_trace`` of the source layer equal to
+    ``tc_decay`` of the target layer; their defaults are 20 and 10.
+
+    Multicompartment version of ``bindsnet.learning.Rmax``, which reads the source trace
+    after this step's spikes. In ``Network.run`` that is one step too early, unless
+    ``one_step=True``; only then are the two rules equal. This one works on every
+    connection shape that learns. One eligibility trace is kept per sample, so the reward
+    may change between one number and one per sample at any step. With another number of
+    samples the trace starts afresh.
     """
 
     # One per sample, ``[batch, *weights]``, or ``[batch, stored]`` for a sparse value.
@@ -1243,6 +1250,7 @@ class Rmax(MCC_LearningRule):
         ), "Rmax needs stochastically firing neurons, use SRM0Nodes."
         self.tc_c = torch.tensor(tc_c)
         self.tc_e_trace = torch.tensor(tc_e_trace)
+        connection.keep_delivered_trace = True
 
     def _update_constants(self) -> None:
         # What follows from dt and the time constants, computed again only when one of
@@ -1268,7 +1276,8 @@ class Rmax(MCC_LearningRule):
         # language=rst
         """
         ``e = e * (1 - dt / tc_e_trace) + (s_post - p / (1 + tc_c / dt * p)) * x_pre`` with
-        ``p`` the spike probability of the target neuron, then ``w += nu[0] * reward * e``:
+        ``p`` the spike probability of the target neuron and ``x_pre`` the source trace of
+        ``MulticompartmentConnection.delivered_trace``, then ``w += nu[0] * reward * e``:
         the reward of a step meets the trace that already holds this step.
 
         Keyword arguments:
@@ -1280,7 +1289,7 @@ class Rmax(MCC_LearningRule):
             neuron by itself.
         """
         c, shape, f = self.connection, self.connection.topology, self.feature
-        x_pre, p = c.pre("x"), c.post("s_prob")
+        x_pre, p = c.delivered_trace(), c.post("s_prob")
         self._update_constants()
         reward = _fit_reward(kwargs["reward"], shape, f.stored, len(x_pre))
 

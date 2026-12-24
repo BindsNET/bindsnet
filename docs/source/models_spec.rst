@@ -249,7 +249,7 @@ Reward-maximizing rule for stochastic ``SRM0Nodes``: Vasilaki, Fremaux, Urbanczi
 Senn & Gerstner (2009), *PLoS Comput. Biol.* 5(12):e1000586, eqs. (7)-(8) with the
 escape rate of eq. (13). The eligibility trace decays with ``tc_e_trace`` and, on each
 step, adds :math:`[Y_i - p_i / (1 + (\tau_c/\delta t)\, p_i)]` times the additive
-pre-synaptic trace, where :math:`Y_i` is the post-synaptic spike and
+pre-synaptic trace of the spikes that have reached neuron :math:`i`, where :math:`Y_i` is the post-synaptic spike and
 :math:`p_i = 1 - e^{-\rho_i \delta t}` its spike probability; ``tc_c`` is
 :math:`\tau_c` (``0`` = strict policy gradient, ``inf`` = naive Hebbian). The constant
 :math:`g'/g = 1/\Delta u` of eq. (8) is absorbed into ``nu``. Validated in
@@ -298,12 +298,14 @@ Known deviations from the papers
   ``DiehlAndCook2015`` model keeps ``PostPre`` as its default because that is what the
   published BindsNET replication used; the paper's rule is available as
   ``DiehlAndCook`` and can be selected with the model's ``learning_rule`` argument.
-* ``Rmax`` reads the source trace of the present step, which already holds this step's
-  spikes. ``Network.run`` delivers a spike to the voltage one step later, unless
-  ``one_step=True``, so the rule is one step ahead of eq. (8) of Vasilaki et al. (2009),
-  where both have the same kernel at the same time. The kernels are equal only if
-  ``tc_trace`` of the source layer equals ``tc_decay`` of the target layer; their defaults
-  are 20 and 10. See ``bindsnet/learning/README.md`` for the size of both effects.
+* ``Rmax`` of the older connection classes reads the source trace of the present step,
+  which already holds this step's spikes. ``Network.run`` delivers a spike to the voltage
+  one step later, unless ``one_step=True``, so that rule is one step ahead of eq. (8) of
+  Vasilaki et al. (2009), where both have the same kernel at the same time.
+  ``MCC_learning.Rmax`` reads the trace of the delivered spikes, as eq. (8) asks.
+* In both ``Rmax`` rules the kernels are equal only if ``tc_trace`` of the source layer
+  equals ``tc_decay`` of the target layer; their defaults are 20 and 10. See
+  ``bindsnet/learning/README.md`` for the size of both effects.
 * Until September 2026 the multicompartment ``MCC_learning.PostPre`` multiplied each
   update by the simulation step ``dt`` (the classic ``PostPre`` and Morrison et al.
   (2008) eqs. (13)-(14) do not). The factor was removed; results at ``dt = 1`` are

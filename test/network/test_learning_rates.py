@@ -164,6 +164,7 @@ def _learn(conn, activity, reward=0.7):
     s_pre, s_post, x_pre, x_post, p_post = (a.to(device) for a in activity)
     conn.source.s, conn.target.s = s_pre, s_post
     conn.source.x, conn.target.x = x_pre, x_post
+    conn.compute(s_pre)  # ``Rmax`` reads the trace of the spikes it delivers
     conn.target.s_prob = p_post
     conn.update(learning=True, reward=reward)
 

@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "scale_nu renamed to scale_learning_rates, on a rule and on the network",
+  "reason": "delivered_trace, which Rmax reads to follow the timing of eq. 8",
   "date": "2026-12-23",
-  "commit": "45aa4a3",
+  "commit": "f4b11d0",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -116,6 +116,11 @@
    "date": "2026-12-23",
    "commit": "45aa4a3",
    "reason": "scale_nu renamed to scale_learning_rates, on a rule and on the network"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "f4b11d0",
+   "reason": "delivered_trace, which Rmax reads to follow the timing of eq. 8"
   }
  ],
  "surface": {
@@ -572,6 +577,7 @@
   "bindsnet.network.topology.MulticompartmentConnection": "(source, target, device, pipeline=None, manual_update=False, traces=False, sparse_compute=False, topology=None, **kwargs)",
   "bindsnet.network.topology.MulticompartmentConnection.compute": "(self, s)",
   "bindsnet.network.topology.MulticompartmentConnection.compute_window": "(self, s)",
+  "bindsnet.network.topology.MulticompartmentConnection.delivered_trace": "(self)",
   "bindsnet.network.topology.MulticompartmentConnection.normalize": "(self)",
   "bindsnet.network.topology.MulticompartmentConnection.post": "(self, var)",
   "bindsnet.network.topology.MulticompartmentConnection.pre": "(self, var)",

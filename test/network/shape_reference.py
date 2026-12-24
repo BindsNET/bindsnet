@@ -354,7 +354,8 @@ class RuleReference:
 
         :param s_pre: Source spikes of this step, ``[batch, *source shape]``.
         :param s_post: Target spikes of this step, ``[batch, *target shape]``.
-        :param x_pre: Source traces at this step.
+        :param x_pre: Source traces at this step. For ``Rmax`` as they were when the
+            spikes that this step's voltage holds were delivered.
         :param x_post: Target traces at this step.
         :param reward: A number, one value per sample, or one per sample and weight.
         :param p_post: Probability of each target neuron to spike at this step.

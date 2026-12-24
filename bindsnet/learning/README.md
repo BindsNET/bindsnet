@@ -37,10 +37,14 @@ rate per weight.
 - **`Rmax` needs `tc_trace` of the source equal to `tc_decay` of the target.** The paper
   uses one kernel for the voltage and for the learning rule. The defaults are 20 for the
   trace and 10 for the voltage of `SRM0Nodes`; in a test network this made the weight
-  changes 1.5 to 2 times larger. `Network.run` also delivers a spike to the next layer one
-  step later, while the trace holds it at once. The changes then correlate with those of
-  the paper's equation by 0.94 to 0.99 at `dt = 1`, and by more than 0.99 at `dt = 0.1`.
-  With `one_step=True` the two agree. Both points hold for the old rule and the new one.
+  changes 1.5 to 1.9 times as large. This holds for the old rule and the new one.
+- **The two `Rmax` rules read the source trace at different times.** `Network.run` delivers
+  a spike to the next layer one step after it was fired. `MCC_learning.Rmax` reads the
+  trace of the spikes that were delivered, so with equal time constants its changes are
+  those of the paper's equation. The old `Rmax` reads the trace that already holds this
+  step's spikes. Its changes correlated with the paper's by 0.94 to 0.997 at `dt = 1`, and
+  by 0.993 to 0.999 at `dt = 0.1`. With `one_step=True` and the source layer added before
+  the target, a spike is delivered at once, and the two rules are equal.
 - **Traces.** `traces_additive=False` (default) resets the trace to `trace_scale` on
   each spike (Morrison's saturating trace with A = 1); `traces_additive=True` adds
   `trace_scale` per spike (the accumulating trace, which is what Diehl & Cook use).
@@ -178,6 +182,8 @@ weight = Weight("w", w, range=[0, 1], learning_rule=SignedPostPre, nu=(1e-4, 1e-
 
 - `c.pre(name)` and `c.post(name)` give a variable of the source or target layer (`"s"`
   for spikes, `"x"` for the trace) in the form the shape needs.
+  `c.delivered_trace()` is the source trace without the spikes that have not reached the
+  target yet; for it, set `keep_delivered_trace = True` on the connection.
 - `self.add(pre, post, rate, sign)` adds `sign * rate * pre * post` at every weight,
   reduced over the batch. Give it `self.nu[0]` or `self.nu[1]` as `rate`, and your rule
   works with one rate per weight and with `scale_learning_rates`. If your rule writes into

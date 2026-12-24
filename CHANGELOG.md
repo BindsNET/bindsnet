@@ -381,17 +381,23 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   then become NaN.
 - `MCC_learning.Rmax`: the rule `Rmax` for a `MulticompartmentConnection` of every shape
   with weights, except the mean field, also with a mask or a sparse weight. The old rule
-  works on dense connections, `SparseConnection` and `LocalConnection` only. On the CPU
-  with one sample the results equal those of the old rule bit for bit; with more samples
-  or on a GPU, up to rounding. Rounding can grow in a long run, because it also enters the
-  spike probabilities: over 25,586 random networks the largest difference of a weight was
-  0.0012, in one of the 37 where it was above 0.000002. Differences by design:
+  works on dense connections, `SparseConnection` and `LocalConnection` only. Differences
+  by design:
+  - The rule reads the source trace of the spikes that have reached the target neuron, as
+    eq. 8 of Vasilaki et al. (2009) asks. The old rule reads the trace that already holds
+    this step's spikes, which `Network.run` delivers one step later. So the results differ,
+    also for a network that moves from `Connection` to `MCC_Connection` with
+    `update_rule=Rmax`. With `one_step=True`, and the source layer added before the target,
+    the two are equal: bit for bit on the CPU with one sample, else up to rounding.
   - With `tc_c = inf` and a spike probability of exactly 0 (strong inhibition) the weights
     of the old rule become NaN. The new rule takes the limit of the paper's equation.
   - The trace starts afresh when the number of samples changes, where the old rule raises
     an error. It is saved in the `state_dict`, and sparse learning keeps its pattern.
 
   Every learning rule of the old connection classes now has a multicompartment version.
+- `MulticompartmentConnection.delivered_trace()`: the source trace as it was when the
+  connection last delivered spikes, for a learning rule that needs the spikes a target
+  neuron has received. Such a rule sets `keep_delivered_trace = True` on the connection.
 - `add_to_trace_` on the shapes of `bindsnet.network.shapes`: adds one step to a trace per
   sample, in place. A shape of your own inherits it.
 - `nu` of a multicompartment learning rule may be a pair of which each is a number or a

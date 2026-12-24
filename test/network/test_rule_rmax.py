@@ -3,8 +3,10 @@ Comput. Biol.* 5:e1000586, eqs. 7, 8 and 13) on every connection shape that lear
 
 It is compared with ``shape_reference.py``, a transcription of the paper's equations in
 double precision that shares no code with the package; with numbers worked out by hand;
-and with ``bindsnet.learning.Rmax`` on the two old classes where that rule works. Each
-docstring names the deliberate wrong changes that its test was seen to catch.
+with the voltage of the target neurons, whose derivative by a weight is the kernel of
+eq. 8; and with ``bindsnet.learning.Rmax`` on the two old classes where that rule works,
+in runs with ``one_step=True``: in others the old rule reads the source trace one step too
+early. Each docstring names the deliberate wrong changes that its test was seen to catch.
 """
 
 import copy
@@ -71,8 +73,8 @@ class Form:
         return conn
 
     def activity(self, steps, batch=1, seed=0):
-        """Target spikes, source traces and spike probabilities for some steps. Some of
-        the probabilities are exactly 0 or 1."""
+        """Target spikes, source traces as the spikes are delivered, and spike
+        probabilities for some steps. Some of the probabilities are exactly 0 or 1."""
         g = torch.Generator().manual_seed(seed)
         for _ in range(steps):
             s = torch.rand(batch, *self.target, generator=g) < 0.4
@@ -140,13 +142,21 @@ def _rule(conn):
     return conn.pipeline[0].learning_rule
 
 
-def _learn(conn, activity, reward=0.7):
-    """One learning step with the given activity on the two layers."""
+def _deliver(conn, activity):
+    """One step of the two layers with the given activity, up to the learning."""
     device = conn.w.device
-    s, x, p = (a.to(device) for a in activity)
-    conn.source.x, conn.target.s, conn.target.s_prob = x, s, p
-    # The rule has no use for the source spikes, and must not read them.
-    conn.source.s = torch.ones_like(x, dtype=torch.bool)
+    s, x, p = activity
+    s, x, p = s.to(device), x.to(device, copy=True), p.to(device)
+    conn.source.x, spikes = x, torch.ones_like(x, dtype=torch.bool)
+    conn.compute(spikes)
+    # Before the rule comes, the source layer makes a step: its trace changes in place.
+    # The rule must not read that, nor the source spikes, for which it has no use.
+    x.data.fill_(math.nan)
+    conn.source.s, conn.target.s, conn.target.s_prob = spikes, s, p
+
+
+def _learn(conn, activity, reward=0.7):
+    _deliver(conn, activity)
     conn.update(learning=True, reward=reward)
 
 
@@ -389,14 +399,29 @@ def test_unequal_numbers_of_samples_are_refused(name, sizes, device):
 # --- Networks -------------------------------------------------------------------------
 
 
+def _delivered(spikes, tc, dt, at_once):
+    """The sum over eps of eq. 8 at each step, in double precision: every spike adds 1 when
+    it reaches the target, one step after it was fired or ``at_once``, and then decays.
+    """
+    k, out = torch.zeros(spikes.shape[1:], dtype=torch.float64), []
+    for t in range(len(spikes)):
+        now = spikes[t] if at_once else spikes[t - 1] if t else torch.zeros_like(k)
+        k = k * math.exp(-dt / tc) + now
+        out.append(k)
+    return torch.stack(out)
+
+
+@pytest.mark.parametrize("one_step", [False, True])
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("batch", [1, 3])
 @ALL
-def test_in_a_network(name, batch, device):
-    """``Network.run`` with the layers' own spikes, traces and spike probabilities, which
-    monitors record and the reference then takes.
+def test_in_a_network(name, batch, device, one_step):
+    """``Network.run`` in two calls, with the target's spikes and spike probabilities as
+    monitors record them, and the trace of the source worked out here from its spikes.
 
-    Caught: the source spikes in place of their trace; ``dt`` left out of ``tc_c / dt``.
+    Caught: the trace of the present step, which holds a spike before it is delivered; the
+    trace of the step before also with ``one_step``; a trace decayed once more; ``dt`` left
+    out of ``tc_c / dt``.
     """
     form, steps, dt = FORMS[name], 20, 0.5
     w0, present = form.weights(low=0.0, high=2.0)
@@ -406,14 +431,14 @@ def test_in_a_network(name, batch, device):
     net.add_layer(conn.source, "in")
     net.add_layer(conn.target, "out")
     net.add_connection(conn, "in", "out")
-    net.add_monitor(Monitor(conn.source, ["x"], time=steps), "in")
     net.add_monitor(Monitor(conn.target, ["s", "s_prob"], time=steps), "out")
     net.to(device)
     torch.manual_seed(0)
     spikes = _uniform(steps, batch, *form.source, seed=1) < 0.4
-    net.run({"in": spikes.to(device)}, time=steps * dt, reward=0.5)
+    for part in spikes.to(device).split((8, 12)):
+        net.run({"in": part}, time=len(part) * dt, reward=0.5, one_step=one_step)
     s, p = (net.monitors["out"].get(v).cpu() for v in ("s", "s_prob"))
-    x = net.monitors["in"].get("x").cpu()
+    x = _delivered(spikes, 20.0, dt, at_once=one_step)
     assert 0.02 < s.float().mean() < 0.98
     reference = RuleReference(
         form.synapses, w0, "Rmax", NU, 0.0, 2.0, dt=dt, stored=present
@@ -422,6 +447,76 @@ def test_in_a_network(name, batch, device):
         _step(reference, (s[t], x[t], p[t]), 0.5)
     _close(conn.w, reference.w)
     _moved(conn, w0)
+
+
+@pytest.mark.parametrize("one_step", [False, True])
+@pytest.mark.parametrize("device", DEVICES)
+@SOME
+def test_reads_the_kernel_of_the_voltage(name, device, one_step):
+    """Eq. 8 has the kernel with which a spike acts on the voltage. So without a target
+    spike, and with equal time constants, the voltage must be the resting one plus the
+    weights times the trace that the rule reads, at every step. Between two runs the layers
+    make some steps without learning, and one run follows a reset.
+
+    Caught: the trace of the present step; the trace kept at the last learning step.
+    """
+    form, dt = FORMS[name], 0.5
+    w0, present = form.weights()
+    conn = form.connection(w0, present, batch=2, nu=(0.0, 0.0))
+    conn.source.tc_trace.fill_(10.0)  # as ``tc_decay`` of the target
+    conn.target.thresh.fill_(1e6)
+    net = Network(dt=dt, batch_size=2)
+    net.add_layer(conn.source, "in")
+    net.add_layer(conn.target, "out")
+    net.add_connection(conn, "in", "out")
+    net.to(device)
+    spikes = (_uniform(24, 2, *form.source, seed=1) < 0.4).to(device)
+    for t, now in enumerate(spikes):
+        if t == 18:
+            net.reset_state_variables()
+        net.train(not 8 <= t < 12)
+        net.run({"in": now[None]}, time=dt, reward=1.0, one_step=one_step)
+        u = conn.target.v.double().cpu() - conn.target.rest.double().cpu()
+        read = conn.delivered_trace().cpu()
+        want = form.synapses.output(read, w0).view(u.shape)
+        torch.testing.assert_close(u, want, rtol=0, atol=2e-4)
+    assert u.abs().max() > 0.1 and not conn.target.s.any()
+
+
+@pytest.mark.parametrize("one_step", [False, True])
+def test_layers_that_feed_back(one_step):
+    """A layer onto itself, and one onto a layer that comes before it: their spikes arrive
+    one step later in either mode, those of the layer before at once with ``one_step``.
+
+    Caught: one delay for the whole network, taken from ``one_step``.
+    """
+    dt, steps, batch = 0.5, 20, 2
+    net = Network(dt=dt, batch_size=batch)
+    net.add_layer(Input(n=6, traces=True, traces_additive=True), "in")
+    for name, n in (("a", 5), ("b", 4)):
+        layer = SRM0Nodes(n=n, thresh=-62.0, traces=True, traces_additive=True)
+        net.add_layer(layer, name)
+        net.add_monitor(Monitor(layer, ["s", "s_prob"], time=steps), name)
+    conns = {}
+    for pair in (("in", "a"), ("a", "a"), ("a", "b"), ("b", "a")):
+        source, target = (net.layers[n] for n in pair)
+        w = _uniform(source.n, target.n, seed=len(conns), high=2.0)
+        f = tf.Weight("w", w.clone(), learning_rule=M.Rmax, range=[0.0, 2.0], nu=NU)
+        conn = T.MulticompartmentConnection(source, target, "cpu", [f])
+        net.add_connection(conn, *pair)
+        conns[pair] = conn, w
+    torch.manual_seed(0)
+    spikes = _uniform(steps, batch, 6, seed=1) < 0.4
+    net.run({"in": spikes}, time=steps * dt, reward=0.5, one_step=one_step)
+    s = {n: net.monitors[n].get("s") for n in "ab"} | {"in": spikes}
+    for (a, b), (conn, w0) in conns.items():
+        at_once = one_step and (a, b) in (("in", "a"), ("a", "b"))
+        x, p = _delivered(s[a], 20.0, dt, at_once), net.monitors[b].get("s_prob")
+        reference = RuleReference(dense(*w0.shape), w0, "Rmax", NU, 0.0, 2.0, dt=dt)
+        for t in range(steps):
+            _step(reference, (s[b][t], x[t], p[t]), 0.5)
+        _close(conn.w, reference.w, f"{a} to {b}:")
+        _moved(conn, w0)
 
 
 OLD = ("Connection", "LocalConnection")
@@ -464,7 +559,7 @@ def _run(net, conn, device, kind):
         x = torch.rand(STEPS, batch, *net.layers["in"].shape, generator=g) < 0.3
         if kind == "per sample":
             reward = reward * torch.rand(batch, 1, 1, generator=g).to(device)
-        net.run({"in": x.to(device)}, time=STEPS * net.dt, reward=reward)
+        net.run({"in": x.to(device)}, STEPS * net.dt, one_step=True, reward=reward)
         rule = conn.update_rule
         monitor = net.monitors["out"]
         record.append(
@@ -492,7 +587,8 @@ OLD_OPTIONS = {
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("cls", OLD)
 def test_same_as_the_old_rule(cls, device, batch, option):
-    """With one sample on a CPU equal bit for bit: spikes, voltages, weights and trace.
+    """With ``one_step=True``, where the old rule reads the right source trace.
+    With one sample on a CPU equal bit for bit: spikes, voltages, weights and trace.
     Otherwise equal spikes, weights within 2e-6 and voltages within 1e-4, the limits that
     ``test_mcc_equivalence.py`` uses, or within 1e-6 of their size: without limits on the
     weights the voltages grow to thousands of mV.
@@ -844,9 +940,10 @@ def test_weights_of_another_type(name, dtype, atol, batch, device):
 
 
 def test_what_the_rule_needs():
-    """Stochastic target neurons, additive source traces, and the time step.
+    """Stochastic target neurons, additive source traces, delivered spikes, and the time
+    step.
 
-    Caught: each of the three checks left out.
+    Caught: each of the four checks left out.
     """
 
     def build(source=None, target=None):
@@ -862,6 +959,8 @@ def test_what_the_rule_needs():
     with pytest.raises(AssertionError, match="SRM0Nodes"):
         build(target=LIFNodes(n=5, traces=True, traces_additive=True))
     conn = build()
+    with pytest.raises(RuntimeError, match="no spikes were delivered"):
+        conn.update(learning=True, reward=1.0)
     conn.dt = None
     with pytest.raises(RuntimeError, match="Rmax needs the time step"):
         _learn(conn, next(FORMS["dense"].activity(1)))
@@ -960,9 +1059,11 @@ def test_makes_no_second_tensor_per_sample_and_weight(name, reward):
     trace = _rule(conn).eligibility_trace
     where = trace.data_ptr()
     known = {t.untyped_storage().data_ptr() for t in (trace, conn.w)}
-    with LargestResult(known) as watch:
-        for activity in steps[1:]:
-            _learn(conn, activity, given)
+    watch = LargestResult(known)
+    for activity in steps[1:]:
+        _deliver(conn, activity)
+        with watch:
+            conn.update(learning=True, reward=given)
     assert _rule(conn).eligibility_trace.data_ptr() == where
     # A convolution also needs what its kernels read, [batch, positions, channels, kernel].
     most = batch * 3 * 8 * 4 if name == "conv" else 2 * math.prod(form.param)
