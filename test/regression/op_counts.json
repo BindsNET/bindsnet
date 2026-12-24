@@ -3,8 +3,8 @@
   "torch": "2.14.1+cu130",
   "python": "3.11.9",
   "date": "2026-12-23",
-  "commit": "54c3f090f893bc2d7f04b42c98f5873c545f2d4a+uncommitted bindsnet code changes",
-  "reason": "WeightDependentPostPre reuses the memory of its products"
+  "commit": "ac2089b48341e81ecba0a4884f5f37b163d55284+uncommitted bindsnet code changes",
+  "reason": "Rmax for MulticompartmentConnection"
  },
  "excluded": {},
  "totals": {
@@ -56,6 +56,8 @@
   "mcc.NoOp.b4": 0,
   "mcc.PostPre.b1": 12,
   "mcc.PostPre.b4": 12,
+  "mcc.Rmax.b1": 16,
+  "mcc.Rmax.b4": 14,
   "mcc.WeightDependentPostPre.b1": 19,
   "mcc.WeightDependentPostPre.b4": 19,
   "nodes.AdaptiveLIFNodes_forward.b1": 20,
@@ -751,6 +753,32 @@
    "aten::mul.Tensor": 2,
    "aten::t": 2,
    "aten::unbind.int": 1
+  },
+  "mcc.Rmax.b1": {
+   "aten::_to_copy": 1,
+   "aten::add.Tensor": 1,
+   "aten::add_.Tensor": 2,
+   "aten::clamp_": 1,
+   "aten::div.Tensor": 1,
+   "aten::mul.Tensor": 4,
+   "aten::mul_.Tensor": 1,
+   "aten::select.int": 2,
+   "aten::sub.Tensor": 1,
+   "aten::unsqueeze": 2
+  },
+  "mcc.Rmax.b4": {
+   "aten::_to_copy": 1,
+   "aten::add.Tensor": 1,
+   "aten::add_.Tensor": 1,
+   "aten::baddbmm_": 1,
+   "aten::clamp_": 1,
+   "aten::div.Tensor": 1,
+   "aten::mul.Tensor": 2,
+   "aten::mul_.Tensor": 1,
+   "aten::select.int": 1,
+   "aten::sub.Tensor": 1,
+   "aten::sum.dim_IntList": 1,
+   "aten::unsqueeze": 2
   },
   "mcc.WeightDependentPostPre.b1": {
    "aten::_local_scalar_dense": 2,
@@ -1528,6 +1556,13 @@
    "date": "2026-12-23",
    "commit": "54c3f090f893bc2d7f04b42c98f5873c545f2d4a+uncommitted bindsnet code changes",
    "reason": "WeightDependentPostPre reuses the memory of its products"
+  },
+  {
+   "torch": "2.14.1+cu130",
+   "python": "3.11.9",
+   "date": "2026-12-23",
+   "commit": "ac2089b48341e81ecba0a4884f5f37b163d55284+uncommitted bindsnet code changes",
+   "reason": "Rmax for MulticompartmentConnection"
   }
  ]
 }

@@ -131,6 +131,12 @@ class Local(Topology):
         out = post.reshape(-1, 1, filters, locations, 1) * self._windows(pre)
         return out.reshape(-1, *self.param_shape)
 
+    def add_to_trace_(self, trace, decay: float, pre, post, stored=None) -> None:
+        _check_samples(pre, post)
+        _, filters, locations, _ = self._split
+        post = post.reshape(-1, 1, filters, locations, 1)
+        trace.mul_(decay).view(-1, *self._split).addcmul_(post, self._windows(pre))
+
     def rewarded(self, rate, reward, e: torch.Tensor) -> torch.Tensor:
         # The order of the older ``MSTDPET``.
         return rate * (reward * e)

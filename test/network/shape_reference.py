@@ -282,6 +282,7 @@ RULES = {
     "DiehlAndCook": dict(x_tar=0.0, mu=1.0),
     "MSTDP": _MSTDP,
     "MSTDPET": dict(_MSTDP, tc_e_trace=25.0),
+    "Rmax": dict(tc_c=5.0, tc_e_trace=25.0),
 }
 
 
@@ -345,8 +346,9 @@ class RuleReference:
         self.p_minus = 0.0  # P-, [batch, n_target]
         self.last_zeta = None  # zeta of the previous step, [batch, *param_shape]
         self.z = 0.0  # MSTDPET's trace, [batch, *param_shape]
+        self.e = 0.0  # Rmax's trace, [batch, *param_shape]
 
-    def step(self, s_pre, s_post, x_pre, x_post, reward=0.0):
+    def step(self, s_pre, s_post, x_pre, x_post, reward=0.0, p_post=None):
         """
         Apply one step and return the new weights.
 
@@ -355,6 +357,7 @@ class RuleReference:
         :param x_pre: Source traces at this step.
         :param x_post: Target traces at this step.
         :param reward: A number, one value per sample, or one per sample and weight.
+        :param p_post: Probability of each target neuron to spike at this step.
         """
         s_pre, s_post = _per_sample(s_pre), _per_sample(s_post)
         x_pre, x_post = _per_sample(x_pre), _per_sample(x_post)
@@ -396,6 +399,20 @@ class RuleReference:
             tc = option["tc_e_trace"]
             self.z = self.z * math.exp(-self.dt / tc) + zeta / tc
             w = w + nu0 * self.dt * reduce(reward * self.z)
+
+        elif self.rule == "Rmax":
+            # Vasilaki et al. (2009). One Euler step of eq. 8,
+            #   de/dt = -e / tc_e + [Y - rho / (1 + tc_c rho)] sum_f eps(t - t_f),
+            # with a spike as Y dt = 1, x_pre as the sum over eps, and the probability of
+            # a spike in the step as rho dt. Then eq. 7, with the new e.
+            rho = _per_sample(p_post) / self.dt
+            if math.isinf(option["tc_c"]):
+                expected = torch.zeros_like(rho)  # the limit, also where rho is 0
+            else:
+                expected = rho / (1 + option["tc_c"] * rho)
+            leak = self.e / option["tc_e_trace"]
+            self.e = self.e - self.dt * leak + C(x_pre, s_post - self.dt * expected)
+            w = w + nu0 * reduce(reward * self.e)
 
         self.w = self._after(w)
         return self.w.clone()

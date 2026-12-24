@@ -13,6 +13,7 @@ import io
 import lzma
 import pickle
 import random
+import warnings
 import weakref
 from pathlib import Path
 
@@ -1859,19 +1860,30 @@ def test_replaced_value_is_seen_by_its_rule():
 
 
 def test_old_rules_and_wrong_rules():
+    """Every rule of the old classes stands for its multicompartment version.
+
+    Caught: a rule without one; a class of the old module that is no rule accepted.
+    """
+
     def build(rule, **kw):
         return _connection(tf.Weight("w", WEIGHTS.clone(), learning_rule=rule, **kw))
 
     with pytest.warns(FutureWarning, match="MCC_learning.PostPre"):
         assert isinstance(build(L.PostPre).update_rule, M.PostPre)
-    with pytest.raises(NotImplementedError, match="Rmax"):
-        build(L.Rmax)
+    old = [r for r in vars(L).values() if isinstance(r, type)]
+    old = [r for r in old if issubclass(r, L.LearningRule) and r is not L.LearningRule]
+    assert len(old) == 8
+    for rule in old:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            assert M.multicompartment_rule(rule) is getattr(M, rule.__name__)
 
     class Mine(L.LearningRule):
         pass
 
-    with pytest.raises(TypeError, match="MCC_LearningRule"):
-        build(Mine)
+    for wrong in (Mine, L.LearningRule):
+        with pytest.raises(TypeError, match="MCC_LearningRule"):
+            build(wrong)
     with pytest.raises(NotImplementedError, match="signal"):
         build(M.PostPre, signal=LIFNodes(n=1))
     conn = build(M.MSTDP)

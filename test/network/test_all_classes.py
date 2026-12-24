@@ -186,7 +186,9 @@ def _build(conn_name, rule=None, batch=BATCH, spec=None, **extra):
     src_shape, tgt_shape, kwargs = spec
     kwargs = {**kwargs, **extra}
     cls = CONNECTION_CLASSES[conn_name]
-    additive = rule is learning.Rmax
+    additive = "Rmax" in (
+        getattr(r, "__name__", "") for r in (rule, extra.get("learning_rule"))
+    )
     src = nodes.Input(shape=src_shape, traces=True, traces_additive=additive)
     if additive:  # Rmax needs stochastic SRM0 targets (Vasilaki et al. 2009).
         tgt = nodes.SRM0Nodes(shape=tgt_shape, traces=True, traces_additive=True)
@@ -372,11 +374,15 @@ def test_mcc_rule_on_every_shape(rule_name, name):
     shape_name, src_shape, tgt_shape, kwargs = MCC_SPECS[name]
     torch.manual_seed(0)
     net = Network(dt=1.0, batch_size=BATCH)
-    src = nodes.Input(shape=src_shape, traces=True)
-    tgt = nodes.LIFNodes(shape=tgt_shape, traces=True, thresh=-60.0)
+    rule = MCC_RULE_CLASSES[rule_name]
+    srm0 = rule_name == "Rmax"
+    src = nodes.Input(shape=src_shape, traces=True, traces_additive=srm0)
+    if srm0:
+        tgt = nodes.SRM0Nodes(shape=tgt_shape, traces=True, traces_additive=True)
+    else:
+        tgt = nodes.LIFNodes(shape=tgt_shape, traces=True, thresh=-60.0)
     net.add_layer(src, name="in")
     net.add_layer(tgt, name="out")
-    rule = MCC_RULE_CLASSES[rule_name]
     if shape_name == "MaxPool":
         with pytest.raises(TypeError, match="unexpected keyword argument"):
             MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)

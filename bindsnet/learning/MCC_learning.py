@@ -7,6 +7,7 @@ from typing import Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 
+from ..network.nodes import SRM0Nodes
 from ..network.shapes.base import (
     DEFAULT_REDUCTIONS,
     change_count,
@@ -38,14 +39,12 @@ def multicompartment_rule(rule: Optional[type]) -> type:
     if inspect.isclass(rule) and issubclass(rule, MCC_LearningRule):
         return rule
     name = getattr(rule, "__name__", repr(rule))
-    if getattr(learning, name, None) is not rule:
+    twin = globals().get(name) if getattr(learning, name, None) is rule else None
+    if twin is None:
         raise TypeError(
             f"{name} is not a multicompartment learning rule: a rule of your own must "
             "be a subclass of bindsnet.learning.MCC_learning.MCC_LearningRule"
         )
-    twin = globals().get(name)
-    if twin is None:
-        raise NotImplementedError(f"{name} has no multicompartment version yet")
     if twin is not NoOp:
         warnings.warn(
             f"bindsnet.learning.{name} is the rule of the old connection classes. Its "
@@ -1180,3 +1179,142 @@ class MSTDPET(MCC_LearningRule):
             self.feature.stored,
             out=self.eligibility,
         )
+
+
+class Rmax(MCC_LearningRule):
+    # language=rst
+    """
+    R-max, a reward-modulated rule derived from reward maximization, by `(Vasilaki et al.,
+    2009) <https://doi.org/10.1371/journal.pcbi.1000586>`_, eqs. 7 and 8:
+
+    .. math::
+
+        \\dot e = -\\frac{e}{\\tau_e} + \\Big[Y(t) -
+        \\frac{\\rho(t)}{1 + \\tau_c\\,\\rho(t)}\\Big] \\sum_f \\epsilon(t - t^f),
+        \\qquad \\dot w = \\eta\\, R(t)\\, e(t)
+
+    with :math:`Y` the target spikes, :math:`\\rho` the rate at which the target neuron
+    fires at its present voltage (eq. 13, ``SRM0Nodes``), and the sum over the source
+    spikes the source trace. The factor :math:`g'/g` of eq. 8 is constant for these
+    neurons and belongs to the learning rate. In a time step ``dt`` the probability of a
+    spike, ``s_prob``, stands for :math:`\\rho\\,dt`.
+
+    Multicompartment version of ``bindsnet.learning.Rmax``. It works on every connection
+    shape that learns. One eligibility trace is kept per sample, so the reward may change
+    between one number and one per sample at any step. With another number of samples the
+    trace starts afresh.
+    """
+
+    # One per sample, ``[batch, *weights]``, or ``[batch, stored]`` for a sparse value.
+    # None: nothing yet.
+    state = ("eligibility_trace",)
+    eligibility_trace = None
+    _decay_key = None
+
+    def __init__(
+        self,
+        connection: AbstractMulticompartmentConnection,
+        *args,
+        tc_c: float = 5.0,
+        tc_e_trace: float = 25.0,
+        **kwargs,
+    ) -> None:
+        # language=rst
+        """
+        Constructor for ``Rmax`` learning rule. See ``MCC_LearningRule`` for the arguments
+        of every rule. Of the learning rates only the first is used.
+
+        :param connection: A ``MulticompartmentConnection`` from a layer with additive
+            spike traces to ``SRM0Nodes``.
+        :param tc_c: Time constant :math:`\\tau_c`, which goes from policy gradient to
+            Hebbian learning: ``0`` is the strict policy gradient, ``float("inf")`` is
+            naive Hebbian.
+        :param tc_e_trace: Time constant :math:`\\tau_e` of the eligibility trace.
+        """
+        super().__init__(connection, *args, **kwargs)
+
+        assert (
+            self.source.traces and self.source.traces_additive
+        ), "Pre-synaptic nodes must use additive spike traces."
+        assert isinstance(
+            self.target, SRM0Nodes
+        ), "Rmax needs stochastically firing neurons, use SRM0Nodes."
+        self.tc_c = torch.tensor(tc_c)
+        self.tc_e_trace = torch.tensor(tc_e_trace)
+
+    def _update_constants(self) -> None:
+        # What follows from dt and the time constants, computed again only when one of
+        # them changes.
+        constants = self.tc_c, self.tc_e_trace
+        key, kept = (self.dt, self.feature_value.device), self._decay_key
+        if (
+            kept is None
+            or kept[0] != key
+            or not all(unchanged(tc, *was) for tc, was in zip(constants, kept[1]))
+        ):
+            self._decay_key = (key, [(tc, change_count(tc)) for tc in constants])
+            # Worked out on the CPU, so that every device takes the same numbers.
+            tc_c, tc_e_trace = (torch.as_tensor(tc).cpu() for tc in constants)
+            ratio, decay = tc_c / self.dt, 1 - self.dt / tc_e_trace
+            self._hebbian = bool(ratio.isinf().any())
+            self._ratio, self._decay = (
+                c.to(key[1], torch.float32) if c.dim() else c.item()
+                for c in (ratio, decay)
+            )
+
+    def update(self, **kwargs) -> None:
+        # language=rst
+        """
+        ``e = e * (1 - dt / tc_e_trace) + (s_post - p / (1 + tc_c / dt * p)) * x_pre`` with
+        ``p`` the spike probability of the target neuron, then ``w += nu[0] * reward * e``:
+        the reward of a step meets the trace that already holds this step.
+
+        Keyword arguments:
+
+        :param Union[float, torch.Tensor] reward: Reward signal from reinforcement
+            learning task.
+            A per-sample reward has shape ``[batch, 1, 1]``. Any other tensor
+            broadcasts to ``[batch, *weights]``: ``[target.n]`` rewards each target
+            neuron by itself.
+        """
+        c, shape, f = self.connection, self.connection.topology, self.feature
+        x_pre, p = c.pre("x"), c.post("s_prob")
+        self._update_constants()
+        reward = _fit_reward(kwargs["reward"], shape, f.stored, len(x_pre))
+
+        expected = p / (1.0 + self._ratio * p)
+        if self._hebbian:  # inf * 0 is not a number; the limit is 0
+            expected.masked_fill_(p == 0, 0.0)
+        post = c.post("s") - expected
+
+        form = shape.param_shape if f.stored is None else f.entries.shape
+        size, trace = (len(x_pre), *form), self.eligibility_trace
+        if trace is None or trace.shape != size:
+            # The first step, another batch size, or other stored weights.
+            with torch.inference_mode(False):  # it may outlive that mode
+                trace = torch.zeros(size, device=x_pre.device)
+            self.eligibility_trace = trace
+        decay = self._decay
+        if isinstance(decay, torch.Tensor):  # one per target neuron
+            trace.mul_(decay)
+            decay = 1.0
+        shape.add_to_trace_(trace, decay, x_pre, post, f.stored)
+
+        f.entries.add_(self._change(reward, len(form)))
+        super().update(**kwargs)
+
+    def _change(self, reward, n_dims: int) -> torch.Tensor:
+        # ``nu[0] * reward * trace``, reduced over the batch.
+        trace, rate = self.eligibility_trace, self.learning_rate(0)
+        batched = isinstance(reward, torch.Tensor) and reward.dim() > n_dims
+        several = batched and len(reward) > 1
+        if len(trace) > 1 and self.reduction in DEFAULT_REDUCTIONS:
+            # The batch first, so that only one tensor of the size of the weights is made.
+            if not several:
+                reward = reward[0] if batched else reward
+                return trace.sum(0).mul_(rate * reward)
+            if one_per_sample(reward, n_dims):
+                change = reward.view(1, -1).to(trace) @ trace.flatten(1)
+                return change.view(trace.shape[1:]).mul_(rate)
+        change = self.connection.topology.rewarded(rate, reward, trace)
+        return reduce_batch(self.reduction, change)

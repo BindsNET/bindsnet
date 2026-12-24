@@ -193,6 +193,12 @@ class Conv(Topology):
         out = torch.bmm(post.flatten(2), self._columns(pre))
         return out.view(-1, *self.param_shape)
 
+    def add_to_trace_(self, trace, decay: float, pre, post, stored=None) -> None:
+        _check_samples(pre, post)
+        columns = self._columns(pre)
+        flat = trace.view(len(trace), self.out_channels, -1)
+        flat.baddbmm_(post.flatten(2), columns, beta=decay)
+
     # The reward rules take torch's gradient of the convolution instead of ``corr``: the
     # same numbers up to rounding, and those of the ``MSTDP`` and ``MSTDPET`` of the
     # older classes to the last bit. Neither way is faster for every size.

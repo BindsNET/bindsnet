@@ -92,7 +92,7 @@ def _rule_workload(rule, batch, mcc):
     """A fresh in->out network after a seeded warm-up; returns the update call."""
     torch.manual_seed(0)
     gen = torch.Generator().manual_seed(1)
-    additive = rule is learning.Rmax
+    additive = rule.__name__ == "Rmax"
     src = Input(n=N_SRC, traces=True, traces_additive=additive)
     if additive:  # Rmax needs stochastic SRM0 targets (Vasilaki et al. 2009).
         tgt = SRM0Nodes(n=N_TGT, traces=True, traces_additive=True)

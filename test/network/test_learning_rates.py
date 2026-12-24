@@ -22,7 +22,7 @@ from bindsnet.learning import learning as L
 from bindsnet.network import Network
 from bindsnet.network import topology as T
 from bindsnet.network import topology_features as tf
-from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
 from bindsnet.network.shapes import Conv, Dense, Local
 
 DEVICES = [
@@ -39,6 +39,7 @@ RULES = {
     "DiehlAndCook": M.DiehlAndCook,
     "MSTDP": M.MSTDP,
     "MSTDPET": M.MSTDPET,
+    "Rmax": M.Rmax,
 }
 # Largest rate, pre and post: most weights stay off the limits.
 NU = {
@@ -48,6 +49,7 @@ NU = {
     "DiehlAndCook": (0.5, 0.02),
     "MSTDP": (0.05, 0.5),
     "MSTDPET": (0.5, 0.5),
+    "Rmax": (0.03, 0.5),
 }
 # Shape, source layer, target layer, the reference's synapses.
 SHAPES = {
@@ -107,9 +109,19 @@ def _present(shape, stored):
     return _uniform(*synapses(shape).param_shape, seed=9) < 0.5
 
 
+def _layers(rule, *shapes, **options):
+    """``Rmax`` asks for neurons that spike at random, and for traces that add up."""
+    nodes = SRM0Nodes if rule == "Rmax" else LIFNodes
+    traces = {"traces": True, "traces_additive": rule == "Rmax"}
+    return (
+        Input(shape=shapes[0], **traces),
+        nodes(shape=shapes[1], **traces, **options),
+    )
+
+
 def _connect(shape, rule, nu, stored="full", batch=1, w0=None, device="cpu", **options):
     make, source, target, _ = SHAPES[shape]
-    layers = Input(shape=source, traces=True), LIFNodes(shape=target, traces=True)
+    layers = _layers(rule, source, target)
     for layer in layers:
         layer.set_batch_size(batch)
         layer.compute_decays(0.5)
@@ -136,20 +148,23 @@ def _connect(shape, rule, nu, stored="full", batch=1, w0=None, device="cpu", **o
 
 
 def _activity(shape, steps, batch=1, seed=0):
-    """Spikes and traces of both sides for some steps, unrelated to each other."""
-    g = torch.Generator().manual_seed(seed)
-    sides = [(batch, *layer) for layer in SHAPES[shape][1:3]]
+    """Spikes and traces of both sides for some steps, and the probability of a target
+    spike, unrelated to each other."""
+    sizes = SHAPES[shape][1:3] if isinstance(shape, str) else shape
+    g, other = (torch.Generator().manual_seed(n) for n in (seed, seed + 99))
+    sides = [(batch, *size) for size in sizes]
     for _ in range(steps):
         s = [torch.rand(side, generator=g) < 0.4 for side in sides]
         x = [torch.rand(side, generator=g) for side in sides]
-        yield (*s, *x)
+        yield (*s, *x, torch.rand(sides[1], generator=other))
 
 
 def _learn(conn, activity, reward=0.7):
     device = conn.w.device
-    s_pre, s_post, x_pre, x_post = (a.to(device) for a in activity)
+    s_pre, s_post, x_pre, x_post, p_post = (a.to(device) for a in activity)
     conn.source.s, conn.target.s = s_pre, s_post
     conn.source.x, conn.target.x = x_pre, x_post
+    conn.target.s_prob = p_post
     conn.update(learning=True, reward=reward)
 
 
@@ -209,7 +224,7 @@ def test_rates_per_weight_match_the_reference(
             _learn(conn, activity, reward)
             torch.testing.assert_close(
                 conn.w.to_dense().cpu().double(),
-                reference.step(*activity, reward=rewards),
+                reference.step(*activity[:4], reward=rewards, p_post=activity[4]),
                 rtol=0,
                 atol=3e-6,
                 msg=lambda m: f"reward per sample {each}, step {t}: {m}",
@@ -378,12 +393,12 @@ def test_rates_per_weight_match_the_old_classes(shape, rule, batch):
     """
     if (shape, rule) == ("dense", "PostPre"):
         pytest.skip("the old rule cannot do this")
-    if shape != "dense" and rule == "DiehlAndCook":
+    if shape != "dense" and rule in ("DiehlAndCook", "Rmax"):
         pytest.skip("the old rule refuses this shape")
     old, new, geometry, *sizes = OLD[shape]
     conns = []
     for build, module in ((old, L), (new, M)):
-        layers = [cls(shape=n, traces=True) for cls, n in zip((Input, LIFNodes), sizes)]
+        layers = _layers(rule, *sizes)
         for layer in layers:
             layer.set_batch_size(batch)
         form = conns[0].w.shape if conns else build(*layers, *geometry).w.shape
@@ -399,12 +414,9 @@ def test_rates_per_weight_match_the_old_classes(shape, rule, batch):
         conn.dt = 1.0
         conns.append(conn)
     start = conns[0].w.clone()
-    g = torch.Generator().manual_seed(0)
-    for _ in range(10):
-        s = [torch.rand(batch, *n, generator=g) < 0.3 for n in sizes]
-        x = [torch.rand(batch, *n, generator=g) for n in sizes]
+    for activity in _activity(sizes, 10, batch):
         for conn in conns:
-            _learn(conn, (*s, *x))
+            _learn(conn, activity)
     exact = batch == 1 and rule not in ("MSTDP", "MSTDPET")
     limits = {"rtol": 0, "atol": 0 if exact else 2e-6}
     torch.testing.assert_close(conns[1].w, conns[0].w, **limits)
@@ -467,7 +479,7 @@ def test_half_the_rate_is_half_the_change(
     sides = [change(None, nu) for nu in ((NU[rule][0], 0.0), (0.0, NU[rule][1]))]
     if rule == "DiehlAndCook":
         near(change((0.5, 0.25)), 0.25 * whole)
-    elif rule in ("MSTDP", "MSTDPET"):
+    elif rule in ("MSTDP", "MSTDPET", "Rmax"):
         near(change((0.5, 0.25)), 0.5 * whole)
     else:
         near(change((0.5, 0.25)), 0.5 * sides[0] + 0.25 * sides[1])
@@ -505,8 +517,8 @@ def test_scaling_many_times():
 def _network(rule="PostPre", nu=None, extra=False, batch=1):
     torch.manual_seed(0)
     net = Network(batch_size=batch)
-    net.add_layer(Input(n=7, traces=True), "a")
-    net.add_layer(LIFNodes(n=5, traces=True, thresh=-60.0), "b")
+    for name, layer in zip("ab", _layers(rule, (7,), (5,), thresh=-60.0)):
+        net.add_layer(layer, name)
     nu = (0.01, 0.02) if nu is None else nu
     weight = tf.Weight(
         "w",
@@ -530,6 +542,7 @@ def _run(net, steps=20, seed=1):
     g = torch.Generator().manual_seed(seed)
     s = torch.rand(steps, net.batch_size, 7, generator=g) < 0.5
     device = net.connections[("a", "b")].w.device
+    torch.manual_seed(seed)  # the spikes of SRM0Nodes
     net.run({"a": s.to(device)}, time=steps, reward=0.5)
 
 

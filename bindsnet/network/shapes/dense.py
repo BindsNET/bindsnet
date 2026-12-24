@@ -86,17 +86,34 @@ class Dense(Topology):
     def source_positive(self, w: torch.Tensor) -> torch.Tensor:
         return w.sum(-1, keepdim=True) >= 0
 
-    def corr(self, pre: torch.Tensor, post: torch.Tensor, stored=None) -> torch.Tensor:
+    @staticmethod
+    def _check_samples(pre: torch.Tensor, post: torch.Tensor) -> None:
         if pre.size(0) != post.size(0):
             # torch.bmm on a GPU does not check this (see ``apply``), and for ``stored``
             # one sample would count for all.
             raise ValueError(
                 f"{pre.size(0)} samples on one side, {post.size(0)} on the other"
             )
+
+    def corr(self, pre: torch.Tensor, post: torch.Tensor, stored=None) -> torch.Tensor:
+        self._check_samples(pre, post)
         if stored is not None:
             # ``pre[:, i]`` gives the same, 3 to 6 times slower on a CPU.
             return pre.index_select(1, stored[0]).mul_(post.index_select(1, stored[1]))
         return torch.bmm(pre.unsqueeze(2), post.unsqueeze(1))
+
+    def add_to_trace_(self, trace, decay: float, pre, post, stored=None) -> None:
+        if stored is not None:
+            super().add_to_trace_(trace, decay, pre, post, stored)
+            return
+        self._check_samples(pre, post)
+        pre, post = pre.unsqueeze(2), post.unsqueeze(1)
+        if len(trace) == 1 and not trace.is_cuda:
+            # One sample gives the bits of ``learning.Rmax`` on every CPU: the product is
+            # rounded before the sum, which a matrix product need not do.
+            trace.mul_(decay).add_(pre * post)
+        else:
+            trace.baddbmm_(pre, post, beta=decay)
 
     def corr_sum(self, pre, post, reduction, stored=None) -> torch.Tensor:
         if reduction not in DEFAULT_REDUCTIONS:

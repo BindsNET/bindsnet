@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "WeightDependentPostPre for MulticompartmentConnection",
+  "reason": "Rmax for MulticompartmentConnection",
   "date": "2026-12-23",
-  "commit": "3de6879",
+  "commit": "ac2089b",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -106,6 +106,11 @@
    "date": "2026-12-23",
    "commit": "3de6879",
    "reason": "WeightDependentPostPre for MulticompartmentConnection"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "ac2089b",
+   "reason": "Rmax for MulticompartmentConnection"
   }
  ],
  "surface": {
@@ -288,6 +293,8 @@
   "bindsnet.learning.MCC_learning.NoOp.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.PostPre": "(connection, *args, average_update=0, continues_update=False, **kwargs)",
   "bindsnet.learning.MCC_learning.PostPre.update": "(self, **kwargs)",
+  "bindsnet.learning.MCC_learning.Rmax": "(connection, *args, tc_c=5.0, tc_e_trace=25.0, **kwargs)",
+  "bindsnet.learning.MCC_learning.Rmax.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.WeightDependentPostPre": "(connection, *args, **kwargs)",
   "bindsnet.learning.MCC_learning.WeightDependentPostPre.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.multicompartment_rule": "(rule)",
@@ -403,6 +410,7 @@
   "bindsnet.network.shapes.base.Topology.abs_sum": "(self, w)",
   "bindsnet.network.shapes.base.Topology.add_corr_": "(self, w, pre, post, rate, sign, reduction, stored=None)",
   "bindsnet.network.shapes.base.Topology.add_rewarded_": "(self, w, past, rate, reward, reduction, stored=None)",
+  "bindsnet.network.shapes.base.Topology.add_to_trace_": "(self, trace, decay, pre, post, stored=None)",
   "bindsnet.network.shapes.base.Topology.apply": "(self, s, a, bias=None)",
   "bindsnet.network.shapes.base.Topology.bind": "(self, source, target)",
   "bindsnet.network.shapes.base.Topology.corr": "(self, pre, post, stored=None)",
@@ -424,6 +432,7 @@
   "bindsnet.network.shapes.conv.Conv": "(kernel_size, stride=1, padding=0, dilation=1)",
   "bindsnet.network.shapes.conv.Conv.abs_sum": "(self, w)",
   "bindsnet.network.shapes.conv.Conv.add_rewarded_": "(self, w, past, rate, reward, reduction, stored=None)",
+  "bindsnet.network.shapes.conv.Conv.add_to_trace_": "(self, trace, decay, pre, post, stored=None)",
   "bindsnet.network.shapes.conv.Conv.apply": "(self, s, a, bias=None)",
   "bindsnet.network.shapes.conv.Conv.bind": "(self, source, target)",
   "bindsnet.network.shapes.conv.Conv.corr": "(self, pre, post, stored=None)",
@@ -438,6 +447,7 @@
   "bindsnet.network.shapes.dense.Dense.abs_sum": "(self, w)",
   "bindsnet.network.shapes.dense.Dense.add_corr_": "(self, w, pre, post, rate, sign, reduction, stored=None)",
   "bindsnet.network.shapes.dense.Dense.add_rewarded_": "(self, w, past, rate, reward, reduction, stored=None)",
+  "bindsnet.network.shapes.dense.Dense.add_to_trace_": "(self, trace, decay, pre, post, stored=None)",
   "bindsnet.network.shapes.dense.Dense.apply": "(self, s, a, bias=None)",
   "bindsnet.network.shapes.dense.Dense.bind": "(self, source, target)",
   "bindsnet.network.shapes.dense.Dense.corr": "(self, pre, post, stored=None)",
@@ -459,6 +469,7 @@
   "bindsnet.network.shapes.dense.Mean.source_positive": "(self, w)",
   "bindsnet.network.shapes.local.Local": "(kernel_size, stride, n_filters)",
   "bindsnet.network.shapes.local.Local.abs_sum": "(self, w)",
+  "bindsnet.network.shapes.local.Local.add_to_trace_": "(self, trace, decay, pre, post, stored=None)",
   "bindsnet.network.shapes.local.Local.apply": "(self, s, a, bias=None)",
   "bindsnet.network.shapes.local.Local.bind": "(self, source, target)",
   "bindsnet.network.shapes.local.Local.corr": "(self, pre, post, stored=None)",

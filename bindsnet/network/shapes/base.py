@@ -167,6 +167,16 @@ class Topology(ABC):
 
     ### What a shape may change, for speed or for the last bit ###
 
+    def add_to_trace_(self, trace, decay: float, pre, post, stored=None) -> None:
+        # language=rst
+        """
+        ``trace = decay * trace + corr(pre, post)``, one per sample, in place.
+
+        :param trace: ``[batch, *param_shape]``, or ``[batch, stored]``.
+        """
+        change = self.corr(pre, post, stored)  # first: it may refuse its arguments
+        trace.mul_(decay).add_(change)
+
     def layout(self, x: torch.Tensor) -> torch.Tensor:
         # language=rst
         """
