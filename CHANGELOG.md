@@ -596,7 +596,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - A whole network read with `torch.load(..., map_location=...)` takes new features, and
   keeps its two learning rates on the CPU, where reading them does not hold up a GPU.
 - `CSRMNodes` on a GPU takes another batch size, and a file that was read to the CPU, and a
-  `NetworkMonitor` without `time` works on a GPU. Before, these raised errors about devices.
+  `NetworkMonitor` without `time` works on a GPU; `MCC_Connection` and the like take
+  weights on the CPU together with `device="cuda"` and limits. Before, these raised errors
+  about devices.
 - `import bindsnet` no longer switches off the warnings of the whole program. The ALOV300
   data set, which `bindsnet.datasets` loads, did so in every release since 2019, so no
   warning of BindsNET, or of any other package, was shown after the import. Expect

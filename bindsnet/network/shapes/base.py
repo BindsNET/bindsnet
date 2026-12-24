@@ -410,7 +410,7 @@ def from_old_arguments(
             w = low + draw * (high - low)
         w = w.to(w_dtype)
     else:
-        w = _read_tensor("w", w)
+        w = _read_tensor("w", w, device=device)
         w = w.to_dense() if w.is_sparse else w
         if w.numel() != 1 and w.dim() < len(topology.param_shape):
             raise ValueError(

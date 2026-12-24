@@ -26,17 +26,9 @@ from bindsnet.network.topology import (
 N_IN, N_OUT = 6, 4
 FORM = (N_IN, N_OUT)
 PAIR = dict(learning_rule=M.PostPre, nu=(0.01, 0.02))
+needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 devices = pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="needs a GPU"
-            ),
-        ),
-    ],
+    "device", ["cpu", pytest.param("cuda", marks=needs_gpu)]
 )
 
 
@@ -381,6 +373,54 @@ def test_everything_of_a_feature_moves_with_the_connection(device):
     assert not torch.equal(conn.w, before)
     assert not conn.w[weight.mask].any()
     torch.testing.assert_close(conn.w.abs().sum(0), weight.norm[0])
+
+
+@needs_gpu
+@pytest.mark.parametrize("how", ["feature", "function", "moved"])
+@pytest.mark.parametrize("limits", ["numbers", "tensors", "signs"])
+def test_a_connection_on_the_gpu_from_parts_on_the_cpu(limits, how):
+    """The same weights as on the CPU, whether it is built there or moves there after some
+    steps. Two learning rates stay on the CPU, also those of a file.
+    """
+
+    def learn(device):
+        w, mask = _uniform(*FORM) - 0.3, _uniform(*FORM, seed=1) < 0.3
+        low, high, rule = -0.2, 0.5, M.PostPre
+        if limits == "tensors":
+            rule = M.WeightDependentPostPre  # reads them itself
+            low, high = torch.full(FORM, low), torch.full(FORM, high)
+        norm = torch.full((1, N_OUT), 1.0)
+        signs = _uniform(N_IN, 1, seed=2) < 0.5 if limits == "signs" else None
+        w = w.clamp(low, high) * ~mask
+        first = "cpu" if how == "moved" else device
+        layers = [layer.to(first) for layer in _layers()]
+        if how == "function":
+            options = dict(wmin=low, wmax=high, update_rule=rule, Dales_rule=signs)
+            conn = MCC_Connection(
+                *layers, 0.1, w=w, norm=norm, mask=mask, device=first, **options
+            )
+        else:
+            options = dict(range=(low, high), learning_rule=rule, nu=0.1)
+            signs = False if signs is None else signs
+            weight = tf.Weight(
+                "w", w, norm=norm, mask=mask, enforce_polarity=signs, **options
+            )
+            conn = MulticompartmentConnection(*layers, first, [weight])
+        net = _in_network(conn)
+        for part in range(2):
+            net.run({"a": _spikes(10, seed=part).to(first)}, time=10)
+            conn.update_rule.scale_learning_rates(0.5)
+            conn.load_state_dict(conn.state_dict())
+            assert conn.update_rule.nu.device.type == "cpu"
+            conn.update(learning=True)  # the end of a run forgets the kept bounds
+            net.to(device)
+            first = device
+        assert conn.w.device.type == torch.device(device).type
+        return conn.w.cpu(), w
+
+    (gpu, start), (cpu, _) = learn("cuda"), learn("cpu")
+    assert (cpu - start).abs().max() > 0.05
+    torch.testing.assert_close(gpu, cpu)
 
 
 @devices
