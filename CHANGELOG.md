@@ -495,13 +495,18 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   - limits assigned later that are NaN, of another size, or exchanged; for
     `WeightDependentPostPre` and `DiehlAndCook` also limits that are no longer finite;
   - a mask of another size on a sparse weight, and fewer values than weights on a
-    convolution or local connection (a single number still works).
+    convolution or local connection (a single number still works);
+  - `Rmax` with a `tc_e_trace` of half a time step or less, whose trace grew to infinity;
+  - an `Updating` sub-feature for `MSTDP`, `MSTDPET` or `Rmax`, which gets no reward and
+    failed at the first step.
 - A `MulticompartmentConnection` gives a warning for an option that neither it nor its
   learning rule reads, such as a misspelled `tc_pluss`, and for a linked feature with a
   value or a rule of its own. `Network.run` gives one for inputs, clamps, masks and
   `a_plus`/`a_minus` under a name that the network does not have, and for a connection that
-  was built between other layers than those it was added to, whose output stays 0. Before,
-  all of these were silent. Results do not change.
+  was built between other layers than those it was added to, whose output stays 0. A
+  `decay` too small to change numbers of the weights' type gives one (1e-4 with
+  `torch.float16`), and `MCC_SparseConnection` with `wmin` above 0, which stores every
+  synapse. Before, all of these were silent. Results do not change.
 - `WeightDependentPostPre` and `DiehlAndCook` of the multicompartment system raise a
   `ValueError` for limits that are not finite, no longer an `AssertionError`.
 - The examples pass `spike_dtype=torch.bool` to the spike encoders (the
@@ -569,6 +574,15 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `Network.run` names what is wrong with an input that is not a tensor or is shorter than
   the run, and with a `time` that is not a number. Rules that learn from a reward say so
   when it is missing. Before, these gave errors that named no argument.
+- Normalizing weights that have nearly vanished leaves them as they are. Before, if `norm`
+  divided by their sum was more than the type of the weights holds, they became infinite or
+  NaN and stayed so: after 10,000 silent steps with `weight_decay=0.01`, or in `float16`
+  below a sum of about 2e-5. The old connections still do this.
+- `MSTDP` on a dense connection keeps the weights when the reward times the learning rate
+  is very large. Before, from about 1e8, two parts of the change that cancel took all
+  digits of the weights with them. Up to a product of 1 nothing changes; above it, the last
+  digit can.
+- `Weight` accepts a masked weight that lies outside of `range`: the mask holds it at 0.
 - Loading a `state_dict` no longer writes into the input of the last run. An `Input` layer
   keeps the last step of the caller's tensor, and the file was read into that place: the
   same data gave another result in the next run. Affects the old connections too.

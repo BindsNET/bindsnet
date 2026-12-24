@@ -83,6 +83,20 @@ def _unread_options(rule: type, options: Iterable[str]) -> list:
     return sorted(set(options) - known)
 
 
+def _kept_fraction(decay: float, feature) -> float:
+    # What a step of ``decay`` leaves of each value, 1 for none.
+    if not decay:
+        return 1.0
+    value = None if feature is None else feature.entries
+    if isinstance(value, torch.Tensor) and value.is_floating_point():
+        if decay < torch.finfo(value.dtype).eps / 4:
+            warnings.warn(
+                f"decay {decay:g} does nothing to values of {value.dtype}: the change of "
+                "each step is rounded away"
+            )
+    return 1.0 - decay
+
+
 def _read_constant(name: str, value, zero: bool = False) -> torch.Tensor:
     # A time constant as a tensor. ``zero``: 0 has a meaning too.
     try:
@@ -225,7 +239,7 @@ class MCC_LearningRule(ABC):
             self.reduction = reduction
 
         # Weight decay.
-        self.decay = 1.0 - decay if decay else 1.0
+        self.decay = _kept_fraction(decay, self.feature)
 
     # Bounds of a rule that was built without a feature and without a range.
     _default_range = (-1, +1)
@@ -619,7 +633,7 @@ class NoOp(MCC_LearningRule):
             feature = _BareValue(feature_value, (None, None))
         self.feature = feature
         if decay:
-            self.decay = 1.0 - decay
+            self.decay = _kept_fraction(decay, feature)
 
     @property
     def feature(self):
@@ -652,7 +666,8 @@ class NoOp(MCC_LearningRule):
     def update(self, **kwargs) -> None:
         # language=rst
         """
-        Apply the decay. Without one nothing is done, and nothing is written.
+        Apply the decay. Without one nothing is done, and nothing is written. The bounds
+        are for learning: a value that only decays goes on towards 0 below its lower one.
         """
         if self.decay != 1.0:
             self.feature.entries.mul_(self.decay)
@@ -1025,6 +1040,7 @@ class MSTDP(MCC_LearningRule):
     average_buffer = None
     average_buffer_index = 0
     zero_lag = False
+    _takes_reward = True  # which ``Updating`` cannot give
     _decay_key = None
 
     def __init__(
@@ -1172,6 +1188,7 @@ class MSTDPET(MCC_LearningRule):
     average_buffer = None
     average_buffer_index = 0
     zero_lag = False
+    _takes_reward = True  # which ``Updating`` cannot give
     _decay_key = None
 
     def __init__(
@@ -1339,6 +1356,7 @@ class Rmax(MCC_LearningRule):
     # None: nothing yet.
     state = ("eligibility_trace",)
     eligibility_trace = None
+    _takes_reward = True  # which ``Updating`` cannot give
     _decay_key = None
 
     def __init__(
@@ -1408,6 +1426,11 @@ class Rmax(MCC_LearningRule):
             # Worked out on the CPU, so that every device takes the same numbers.
             tc_c, tc_e_trace = (torch.as_tensor(tc).cpu() for tc in constants)
             ratio, decay = tc_c / self.dt, 1 - self.dt / tc_e_trace
+            if (decay <= -1).any():
+                raise ValueError(
+                    f"tc_e_trace is at most half a time step ({self.dt:g} ms): the "
+                    "eligibility trace would grow without limit"
+                )
             self._hebbian = bool(ratio.isinf().any())
             self._ratio, self._decay = (
                 c.to(key[1], torch.float32) if c.dim() else c.item()

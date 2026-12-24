@@ -680,13 +680,17 @@ class AbstractFeature(ABC):
                 check_invariants=False,
             )
             total = total.sum(1).to_dense()  # [copies, target.n]
-            total[total == 0] = 1.0
-            entries.mul_((self.norm / total)[place[0], place[2]])
+            entries.mul_(self._scale(total)[place[0], place[2]])
             self._used = (value, change_count(value), *kept[2:])
         else:
-            total = self._shape.abs_sum(value)
-            total[total == 0] = 1.0
-            value.mul_(self.norm / total)
+            value.mul_(self._scale(self._shape.abs_sum(value)))
+
+    def _scale(self, total: torch.Tensor) -> torch.Tensor:
+        # What brings sums of absolute values to ``norm``. A sum so small that the factor
+        # is more than its type holds counts as 0: the factor was infinite, and 0 times
+        # it not a number.
+        total[total <= self.norm * (2 / torch.finfo(total.dtype).max)] = 1.0
+        return self.norm / total
 
     def link(self, parent_feature) -> None:
         # language=rst
@@ -742,9 +746,17 @@ class AbstractFeature(ABC):
                 r[0] <= r[1]
             ), f"Invalid range for feature {self.name}: the min value is larger than the max value"
 
+    # True where ``range`` says nothing about a value; None if nowhere.
+    _range_free = None
+
     def assert_feature_in_range(self):
         r = self.range
         f = self.value
+
+        free = self._range_free
+        if isinstance(f, torch.Tensor) and free is not None:
+            if f.shape[f.dim() - free.dim() :] == free.shape:
+                f = torch.where(free.to(f.device), r[0], f)
 
         if isinstance(r[0], torch.Tensor) or isinstance(f, torch.Tensor):
             assert (
@@ -1021,6 +1033,10 @@ class Weight(AbstractFeature):
         self.enforce_polarity = enforce_polarity
         if norm_frequency == "time step":
             self.is_static = False  # normalization changes ``value`` at every step
+        if mask is not None:
+            if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
+                raise TypeError(f"feature {name!r}: mask takes a bool tensor")
+            self.mask = mask.clone()
         super().__init__(
             name=name,
             value=value,
@@ -1037,14 +1053,11 @@ class Weight(AbstractFeature):
         )
         if mask is None:
             return
-        if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
-            raise TypeError(f"feature {name!r}: mask takes a bool tensor")
         if sparse:
             raise ValueError(
                 f"feature {name!r}: a sparse value has no mask; what it does not store "
                 "is 0 and stays 0"
             )
-        self.mask = mask.clone()
         if isinstance(self.value, (float, int)):
             self.value = torch.full(mask.shape, self.value, dtype=value_dtype)
         if self.value is not None:
@@ -1056,6 +1069,10 @@ class Weight(AbstractFeature):
 
     # True where a weight is held at 0; None if none is.
     mask = None
+
+    @property
+    def _range_free(self) -> Optional[torch.Tensor]:
+        return self.mask
 
     def compute(self, s) -> Union[torch.Tensor, float, int]:
         if not self._mask_holds():
@@ -1568,6 +1585,14 @@ class AbstractSubFeature(ABC):
                 f"sub-feature {self.name!r} ({type(self).__name__}) cannot be used on a "
                 f"{type(topology).__name__} connection: there is nothing to run it on"
             )
+        rule = getattr(self.parent, "learning_rule", None)
+        rule = rule if isinstance(rule, type) else type(rule)
+        if self.drives_update and getattr(rule, "_takes_reward", False):
+            raise ValueError(
+                f"sub-feature {self.name!r} ({type(self).__name__}) cannot run "
+                f"{rule.__name__}: this rule learns from a reward, which reaches only the "
+                "connection's own update"
+            )
 
     def update(self, **kwargs) -> None:
         pass
@@ -1600,7 +1625,8 @@ class Updating(AbstractSubFeature):
     """
     Update parent features values using the assigned update rule, at this entry's
     place in the pipeline. The connection's own update then skips the parent, so it
-    learns once per step.
+    learns once per step. It learns at every step, also while learning is switched off
+    (``Network.train(False)``), and a rule that learns from a reward cannot be used.
     """
 
     drives_update = True

@@ -417,7 +417,14 @@ def from_old_arguments(
                 f"w of shape {tuple(w.shape)}: this connection needs "
                 f"{tuple(topology.param_shape)}"
             )
-        w = torch.clamp(w, low, high) if bounded else w
+        if bounded:
+            given, w = w, torch.clamp(w, low, high)
+            if sparse and ((given == 0) & (w != 0)).any():
+                warnings.warn(
+                    "wmin above 0, or wmax below 0, fills in the synapses that w lacks: "
+                    "they are stored and learn too. SparseConnection does the same",
+                    stacklevel=3,
+                )
     weight = Weight(
         "w",
         w,

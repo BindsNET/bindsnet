@@ -19,8 +19,9 @@ class MaxPool(Topology):
     first of several with the same count. Channels are kept apart.
 
     The counts are in :attr:`firing_rates`. A reset sets them to 0, and so does a run with
-    another number of samples. The shape has no weights, so it takes no feature and no
-    learning rule.
+    another number of samples. They are ``float32`` numbers: a neuron that reaches 2**24
+    (16.8 million) spikes without ``decay`` or a reset is counted no further. The shape has
+    no weights, so it takes no feature and no learning rule.
     """
 
     learns = False

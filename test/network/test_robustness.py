@@ -559,6 +559,133 @@ def test_another_sparse_pattern_starts_the_rule_afresh(name):
     assert torch.equal(conn.w.to_dense(), conn2.w.to_dense())
 
 
+# --- Numbers at the edge of their type ------------------------------------------------
+
+
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+@pytest.mark.parametrize("per_target", [False, True], ids=["number", "tensor"])
+@pytest.mark.parametrize(
+    "dtype, small",
+    [(torch.float32, 1e-39), (torch.float16, 2e-5), (torch.bfloat16, 1e-39)],
+    ids=str,
+)
+def test_weights_that_nearly_vanished_are_not_blown_up(
+    dtype, small, per_target, sparse
+):
+    """``norm`` divided by their sum is more than the type holds: it gave inf and NaN."""
+    w = torch.full((N_IN, N_OUT), 0.25, dtype=dtype)
+    w[:, 0] = 0.0
+    w[1, 0] = small
+    norm = torch.full((N_OUT,), 1.5) if per_target else 1.5
+    _, conn = _network(tf.Weight("w", w, value_dtype=dtype, norm=norm, sparse=sparse))
+    conn.normalize()
+    got = conn.w.to_dense().float()
+    assert (got[:, 0].abs() < 1e-3).all()  # false for NaN too
+    torch.testing.assert_close(got[:, 1:], torch.full((N_IN, N_OUT - 1), 0.25))
+
+
+def test_a_norm_of_0_and_a_sum_of_0():
+    w = FULL.clone()
+    w[:, 0] = 0.0
+    _, conn = _network(tf.Weight("w", w, norm=0.0))
+    conn.normalize()
+    assert not conn.w.any()
+
+
+@pytest.mark.parametrize("tc, holds", [(0.6, True), (0.5, False), (0.1, False)])
+def test_a_trace_that_would_grow_without_limit_is_refused(tc, holds):
+    """``1 - dt / tc_e_trace`` is the factor of a step: at -1 and below it never decays."""
+    rule = dict(learning_rule=M.Rmax, nu=(0.01, 0.01), tc_e_trace=tc, range=[0, 1])
+    target = SRM0Nodes(N_OUT, tc_decay=20.0)
+    net, conn = _network(tf.Weight("w", FULL.clone(), **rule), target=target)
+    if holds:
+        _run(net, reward=1.0)
+        assert conn.update_rule.eligibility_trace.isfinite().all()
+    else:
+        with pytest.raises(ValueError, match="tc_e_trace.*half a time step"):
+            _run(net, reward=1.0)
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("reward", [1.0, 1e8, -1e8, 1e30])
+def test_a_large_reward_keeps_the_digits_of_the_weights(reward, batch):
+    """Every neuron spikes once: the two halves of the change cancel, for any reward.
+    What may be left is one rounding of a sum near 5: 4 samples and a weight."""
+    rule = dict(learning_rule=M.MSTDP, nu=(1.0, 1.0), range=[0.0, 1.0])
+    _, conn = _network(tf.Weight("w", FULL.clone(), **rule))
+    for layer in (conn.source, conn.target):
+        layer.set_batch_size(batch)
+    for spike in (True, False):
+        for layer in (conn.source, conn.target):
+            layer.s = torch.full((batch, layer.n), spike)
+        conn.update(learning=True, reward=reward)
+    assert (conn.w - FULL).abs().max() < 5e-7
+
+
+@pytest.mark.parametrize("rule", [M.PostPre, None], ids=["PostPre", "no rule"])
+@pytest.mark.parametrize(
+    "dtype, decay",
+    [(torch.float16, 1e-4), (torch.bfloat16, 1e-3), (torch.float32, 2e-8)],
+)
+def test_a_decay_that_is_rounded_away_gives_a_warning(dtype, decay, rule):
+    def build(decay):
+        w = tf.Weight(
+            "w",
+            FULL.clone().to(dtype),
+            value_dtype=dtype,
+            learning_rule=rule,
+            decay=decay,
+        )
+        return _network(w)
+
+    with pytest.warns(UserWarning, match=f"decay {decay:g} does nothing"):
+        net, conn = build(decay)
+    _run(net)
+    if rule is None:
+        assert torch.equal(conn.w, FULL.to(dtype))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        net, conn = build(8 * decay)
+    if rule is None:
+        _run(net)
+        assert (conn.w.abs() < FULL.to(dtype).abs()).all()
+
+
+@pytest.mark.parametrize("per_weight", [False, True], ids=["number", "tensor"])
+def test_the_range_says_nothing_about_a_masked_weight(per_weight):
+    """The weights of a masked connection can be given back with the same options."""
+    mask = _uniform(N_IN, N_OUT) < 0.5
+    low = torch.full((N_IN, N_OUT), 0.2) if per_weight else 0.2
+    given = (0.2 + 0.8 * _uniform(N_IN, N_OUT, seed=1)).masked_fill(mask, 0.0)
+    _, conn = _network(tf.Weight("w", given, range=[low, 1.0], mask=mask))
+    assert torch.equal(conn.w, given)
+    given[~mask] = 0.1
+    with pytest.raises(AssertionError, match="out of range"):
+        tf.Weight("w", given, range=[low, 1.0], mask=mask)
+
+
+def test_a_limit_that_fills_in_missing_synapses_gives_a_warning():
+    """The numbers stay those of ``SparseConnection``, which does it silently."""
+    w = torch.zeros(N_IN, N_OUT)
+    w[0] = 0.5
+    with pytest.warns(UserWarning, match="synapses that w lacks"):
+        conn = MCC_SparseConnection(*_layers(), w=w, wmin=0.2, wmax=1.0)
+    assert conn.w._nnz() == N_IN * N_OUT
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        conn = MCC_SparseConnection(*_layers(), w=w, wmin=0.0, wmax=1.0)
+    assert conn.w._nnz() == N_OUT
+
+
+@pytest.mark.parametrize("rule", [M.MSTDP, M.MSTDPET, M.Rmax])
+def test_a_rule_with_a_reward_is_refused_in_the_pipeline(rule):
+    """``Updating`` gets no reward: the first step failed, whatever ``run`` was given."""
+    target = SRM0Nodes(N_OUT, tc_decay=20.0, traces=True)
+    weight = tf.Weight("w", FULL.clone(), learning_rule=rule, nu=(0.1, 0.1))
+    with pytest.raises(ValueError, match=f"{rule.__name__}.*reward"):
+        _network(weight, tf.Updating("u", weight), target=target)
+
+
 # --- Saving and loading ---------------------------------------------------------------
 
 
