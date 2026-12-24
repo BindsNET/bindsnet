@@ -1294,14 +1294,19 @@ class Rmax(MCC_LearningRule):
             neuron by itself.
         """
         c, shape, f = self.connection, self.connection.topology, self.feature
-        x_pre, s, p = c.delivered_trace(), c.post("s"), c.post("s_prob")
+        x_pre, p = c.delivered_trace(), c.post("s_prob")
+        s = c.target.s.reshape(p.shape)  # not made float first: that costs a call
         stored = f.stored
         self._update_constants()
         reward = _fit_reward(kwargs["reward"], shape, stored, len(x_pre))
 
-        below = (self._ratio * p).add_(1.0)
+        if p.is_cuda and not isinstance(self._ratio, torch.Tensor):
+            below = torch.rsub(p, 1.0, alpha=-self._ratio)  # 1 + ratio * p in one call
+        else:  # rounded twice, for the bits of ``learning.Rmax`` on a CPU
+            below = (self._ratio * p).add_(1.0)
         if self._hebbian:  # inf * 0 is not a number; the limit is 0
-            post = s - (p / below).masked_fill_(p == 0, 0.0)
+            expected = (p / below).masked_fill_(p == 0, 0.0)
+            post = torch.add(s, expected, alpha=-1.0)
         else:
             post = torch.addcdiv(s, p, below, value=-1.0)
 

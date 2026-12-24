@@ -3,8 +3,8 @@
   "torch": "2.14.1+cu130",
   "python": "3.11.9",
   "date": "2026-12-23",
-  "commit": "0ec72fae84b56e4153eb850e8c1563160da4c4d4+uncommitted bindsnet code changes",
-  "reason": "The step of the multicompartment Rmax: the expected spikes subtracted in one call, the factor of the reward inside the sum"
+  "commit": "d4875b04e6e3b597c0e7733a5c5c3afa3b578beb+uncommitted bindsnet code changes",
+  "reason": "The step of the multicompartment Rmax: the expected spikes subtracted in one call from spikes that are not made float first, the factor of the reward inside the sum"
  },
  "excluded": {},
  "totals": {
@@ -755,18 +755,17 @@
    "aten::unbind.int": 1
   },
   "mcc.Rmax.b1": {
-   "aten::_to_copy": 1,
    "aten::add_.Tensor": 3,
    "aten::addcdiv": 1,
    "aten::clamp_": 1,
    "aten::mul.Tensor": 4,
    "aten::mul_.Tensor": 1,
    "aten::select.int": 2,
-   "aten::unsqueeze": 2
+   "aten::unsqueeze": 2,
+   "aten::view": 1
   },
   "mcc.Rmax.b4": {
    "aten::_local_scalar_dense": 1,
-   "aten::_to_copy": 1,
    "aten::add_.Tensor": 2,
    "aten::addcdiv": 1,
    "aten::baddbmm_": 1,
@@ -774,7 +773,8 @@
    "aten::mul.Tensor": 2,
    "aten::select.int": 1,
    "aten::sum.dim_IntList": 1,
-   "aten::unsqueeze": 2
+   "aten::unsqueeze": 2,
+   "aten::view": 1
   },
   "mcc.WeightDependentPostPre.b1": {
    "aten::_local_scalar_dense": 2,
@@ -1566,6 +1566,13 @@
    "date": "2026-12-23",
    "commit": "0ec72fae84b56e4153eb850e8c1563160da4c4d4+uncommitted bindsnet code changes",
    "reason": "The step of the multicompartment Rmax: the expected spikes subtracted in one call, the factor of the reward inside the sum"
+  },
+  {
+   "torch": "2.14.1+cu130",
+   "python": "3.11.9",
+   "date": "2026-12-23",
+   "commit": "d4875b04e6e3b597c0e7733a5c5c3afa3b578beb+uncommitted bindsnet code changes",
+   "reason": "The step of the multicompartment Rmax: the expected spikes subtracted in one call from spikes that are not made float first, the factor of the reward inside the sum"
   }
  ]
 }
