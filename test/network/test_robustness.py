@@ -6,7 +6,10 @@ Each test failed on the code before the repair it belongs to.
 
 import io
 import math
+import re
+import warnings
 
+import numpy as np
 import pytest
 import torch
 
@@ -14,7 +17,14 @@ from bindsnet.learning import MCC_learning as M
 from bindsnet.network import Network, nodes
 from bindsnet.network import topology_features as tf
 from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
-from bindsnet.network.topology import MCC_Conv2dConnection, MulticompartmentConnection
+from bindsnet.network.shapes import Conv, Dense
+from bindsnet.network.topology import (
+    MCC_Connection,
+    MCC_Conv2dConnection,
+    MCC_LocalConnection2D,
+    MCC_SparseConnection,
+    MulticompartmentConnection,
+)
 
 N_IN, N_OUT = 6, 4
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -24,16 +34,29 @@ def _uniform(*shape, seed=0):
     return torch.rand(*shape, generator=torch.Generator().manual_seed(seed))
 
 
+def _layers(n=N_IN, m=N_OUT):
+    source = Input(n, traces=True, traces_additive=True)
+    return source, LIFNodes(m, traces=True, thresh=-60.0)
+
+
+def _connect(*pipeline, layers=None, **options):
+    layers = layers or _layers()
+    return MulticompartmentConnection(*layers, "cpu", list(pipeline), **options)
+
+
+def _in_network(conn):
+    net = Network()
+    net.add_layer(conn.source, "a")
+    net.add_layer(conn.target, "b")
+    net.add_connection(conn, "a", "b")
+    return net
+
+
 def _network(*pipeline, target=None):
     """A network whose one connection, ``a`` to ``b``, has this pipeline."""
-    net = Network()
-    net.add_layer(Input(N_IN, traces=True, traces_additive=True), "a")
-    net.add_layer(target or LIFNodes(N_OUT, traces=True, thresh=-60.0), "b")
-    conn = MulticompartmentConnection(
-        net.layers["a"], net.layers["b"], "cpu", list(pipeline)
-    )
-    net.add_connection(conn, "a", "b")
-    return net, conn
+    source, default = _layers()
+    conn = _connect(*pipeline, layers=(source, target or default))
+    return _in_network(conn), conn
 
 
 def _spikes(steps, batch=1, seed=1):
@@ -86,7 +109,342 @@ def test_a_refused_feature_can_be_used_elsewhere():
     torch.testing.assert_close(conn.compute(s) - 1.0, before * 0.5)
 
 
+def test_a_refused_connection_leaves_its_parts_free():
+    """The feature is refused again, not taken with one row of weights spread over all;
+    and what was refused for the wrong layers works between the right ones.
+    """
+    row = tf.Weight("w", _uniform(1, N_OUT))
+    for _ in range(2):
+        with pytest.raises(ValueError, match="needs"):
+            _connect(row)
+    weight = tf.Weight("w", _uniform(N_IN, N_OUT), **PAIR)
+    shape = Dense()
+    with pytest.raises(ValueError, match="needs"):
+        _connect(weight, layers=_layers(N_OUT, N_IN), topology=shape)
+    conn = _connect(weight, topology=shape)
+    before = conn.w.clone()
+    _run(_in_network(conn))
+    assert not torch.equal(conn.w, before)
+
+
+def test_a_feature_learns_in_one_connection():
+    """In a second one its rule would read the layers of the first."""
+    weight = tf.Weight("w", _uniform(N_IN, N_OUT), **PAIR)
+    _connect(weight)
+    with pytest.raises(ValueError, match="'w' learns in another connection"):
+        _connect(weight)
+    with pytest.raises(ValueError, match="'v' learns.* twice"):
+        _connect(*[tf.Weight("v", _uniform(N_IN, N_OUT), **PAIR)] * 2)
+    fixed = tf.Weight("w", _uniform(N_IN, N_OUT))
+    s = _spikes(1)[0]
+    assert torch.equal(_connect(fixed).compute(s), _connect(fixed).compute(s))
+    with pytest.raises(ValueError, match="needs"):
+        _connect(fixed, layers=_layers(N_IN, 1))
+
+
+def test_a_feature_taken_out_can_be_put_back():
+    weight, half = tf.Weight("w", _uniform(N_IN, N_OUT), **PAIR), tf.Intensity("w", 0.5)
+    conn = _connect(weight, half)
+    s = _spikes(1)[0]
+    both = conn.compute(s)
+    conn.remove_pipeline(half)  # the two have one name
+    assert conn.feature_index == {"w": weight}
+    torch.testing.assert_close(conn.compute(s), both * 2)
+    conn.remove_pipeline(weight)
+    assert conn.feature_index == {}
+    conn.append_pipeline(weight)
+    torch.testing.assert_close(conn.compute(s), both * 2)
+
+
 # --- Arguments ------------------------------------------------------------------------
+
+PAIR = dict(learning_rule=M.PostPre, nu=(0.1, 0.1))
+NAN, FULL = math.nan, _uniform(N_IN, N_OUT)
+
+
+def _weight(**options):
+    return _connect(tf.Weight("w", FULL.clone(), **options))
+
+
+def _rule(rule, **options):
+    return _weight(learning_rule=rule, nu=(0.1, 0.1), range=[0.0, 1.0], **options)
+
+
+def _old(function=MCC_Connection, **options):
+    return function(*_layers(), **options)
+
+
+def _later(name, value, **options):
+    conn = _weight(**options)
+    setattr(conn, name, value)
+    _run(_in_network(conn))
+
+
+def _in_run(rule=None, **options):
+    nu = None if rule is None else (0.1, 0.1)
+    _run(
+        _network(tf.Weight("w", FULL.clone(), learning_rule=rule, nu=nu))[0], **options
+    )
+
+
+def _masked(mask, sparse=False):
+    weight = tf.Weight("w", FULL.clone(), sparse=sparse)
+    _run(_network(weight)[0], masks={("a", "b"): mask})
+
+
+def _conv(value):
+    layers = Input(shape=(2, 5, 5)), LIFNodes(shape=(3, 4, 4))
+    MulticompartmentConnection(*layers, "cpu", [value], topology=Conv(2))
+
+
+# What is written -> words of the error. Without the check each gave a wrong number, NaN,
+# or an error of torch or Python that names no argument.
+REFUSED = {
+    "device left out": (
+        lambda: MulticompartmentConnection(*_layers(), [tf.Weight("w", FULL)]),
+        "device takes",
+    ),
+    "pipeline: no list": (
+        lambda: MulticompartmentConnection(*_layers(), "cpu", tf.Weight("w", FULL)),
+        "pipeline takes a list",
+    ),
+    "pipeline: a tensor": (lambda: _connect(FULL), "pipeline takes a list"),
+    "topology: a class": (
+        lambda: _connect(tf.Weight("w", FULL), topology=Dense),
+        "topology takes a shape",
+    ),
+    "norm_frequency": (
+        lambda: _weight(norm=1.0, norm_frequency="timestep"),
+        "norm_frequency takes 'sample' or 'time step', not 'timestep'",
+    ),
+    "enforce_polarity": (
+        lambda: _weight(enforce_polarity="yes"),
+        "enforce_polarity takes",
+    ),
+    "norm NaN": (lambda: _weight(norm=NAN), "norm takes"),
+    "norm below 0": (lambda: _weight(norm=-1.0), "norm takes"),
+    "norm later": (lambda: _later("norm", torch.ones(N_IN, N_IN)), "norm of shape"),
+    "norm later NaN": (lambda: _later("norm", NAN), "norm takes"),
+    "nu NaN": (
+        lambda: _rule(M.PostPre) and _weight(**{**PAIR, "nu": (NAN, 1.0)}),
+        "nu",
+    ),
+    "nu text": (lambda: _weight(**{**PAIR, "nu": ("a", "b")}), "nu takes"),
+    "decay above 1": (lambda: _weight(decay=2.0), "decay takes"),
+    "decay below 0": (lambda: _weight(decay=-1.0), "decay takes"),
+    "tc_plus": (lambda: _rule(M.MSTDP, tc_plus=-1.0), "tc_plus takes"),
+    "tc_minus": (lambda: _rule(M.MSTDPET, tc_minus=NAN), "tc_minus takes"),
+    "tc_plus None": (lambda: _rule(M.MSTDP, tc_plus=None), "tc_plus takes"),
+    "tc_e_trace": (lambda: _rule(M.MSTDPET, tc_e_trace=0.0), "tc_e_trace takes"),
+    "x_tar": (lambda: _rule(M.DiehlAndCook, x_tar=NAN), "x_tar takes"),
+    "mu": (lambda: _rule(M.DiehlAndCook, mu=-1.0), "mu takes"),
+    "average_update": (lambda: _rule(M.PostPre, average_update=2.5), "average_update"),
+    "average_update < 0": (lambda: _rule(M.MSTDP, average_update=-3), "average_update"),
+    "limits exchanged": (lambda: _later("wmax", -1.0, range=[0, 1], **PAIR), "limit"),
+    "limit NaN": (lambda: _later("wmax", NAN, **PAIR), "wmax takes"),
+    "limit size": (lambda: _later("wmax", torch.ones(9, 9)), "wmax of shape"),
+    "w None": (lambda: _later("w", None), "w takes"),
+    "b text": (
+        lambda: setattr(
+            _connect(tf.Weight("w", FULL), tf.Bias("b", FULL[0])), "b", "x"
+        ),
+        "b takes",
+    ),
+    "rule later": (lambda: _later("update_rule", M.PostPre), "when it is built"),
+    "one row on a convolution": (lambda: _conv(tf.Weight("w", _uniform(2))), "needs"),
+    "bias of a convolution": (lambda: _conv(tf.Bias("b", _uniform(2))), "needs"),
+    "reward left out": (lambda: _in_run(M.MSTDP), "learns from a reward"),
+    "reward left out, MSTDPET": (lambda: _in_run(M.MSTDPET), "learns from a reward"),
+    "reward text": (lambda: _in_run(M.MSTDP, reward="1"), "reward takes"),
+    "reward None": (lambda: _in_run(M.MSTDPET, reward=None), "reward takes"),
+    "mask of numbers": (lambda: _masked(torch.ones(N_IN, N_OUT)), "mask takes"),
+    "mask size": (lambda: _masked(torch.ones(9, 9).bool()), "mask of shape"),
+    "mask size, sparse": (
+        lambda: _masked(torch.ones(9, 9).bool(), sparse=True),
+        "mask of shape",
+    ),
+    "adaptation without values": (
+        lambda: tf.AdaptationBaseOtherSynaps("a"),
+        "needs value.* and ann_values",
+    ),
+    "MCC: a name for a layer": (lambda: MCC_Connection("a", _layers()[1]), "Source"),
+    "MCC: w text": (lambda: _old(w="x"), "w takes"),
+    "MCC: w one row": (lambda: _old(w=_uniform(N_OUT)), "w of shape"),
+    "MCC: wmin text": (lambda: _old(wmin="x"), "wmin takes"),
+    "MCC: wmax None": (lambda: _old(wmax=None), "wmax takes"),
+    "MCC: wmax size": (lambda: _old(w=FULL, wmax=torch.ones(9)), "wmax of shape"),
+    "MCC: b text": (lambda: _old(b="x"), "b takes"),
+    "MCC: Dales_rule text": (lambda: _old(Dales_rule="x"), "Dales_rule takes"),
+    "MCC: name of a Weight": (
+        lambda: _old(learning_rule=M.PostPre),
+        "learning_rule .* update_rule",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_a_wrong_argument_is_refused_by_name(name):
+    wrong, words = REFUSED[name]
+    with pytest.raises(
+        (TypeError, ValueError, AssertionError, AttributeError)
+    ) as error:
+        wrong()
+    assert re.search(words, str(error.value)), error.value
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: _rule(M.PostPre, tc_pluss=5.0),
+        lambda: _rule(M.PostPre, tc_pluss=5.0, tc_plus=5.0),  # PostPre takes neither
+        lambda: _weight(tc_pluss=5.0),
+        lambda: _connect(tf.Weight("w", FULL), tc_pluss=5.0),
+        lambda: _old(w=FULL, tc_pluss=5.0),
+    ],
+    ids=["rule", "two", "no rule", "connection", "MCC"],
+)
+def test_an_option_that_nothing_reads_gives_a_warning(build):
+    with pytest.warns(UserWarning, match="tc_pluss.* no effect"):
+        build()
+
+
+def test_an_option_that_is_read_gives_no_warning():
+    class Mine(M.PostPre):
+        def __init__(self, connection, **kwargs):
+            self.mine = kwargs.get("mine")
+            super().__init__(connection, **kwargs)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _rule(M.MSTDPET, tc_plus=5.0, tc_e_trace=5.0, average_update=2)
+        _rule(Mine, mine=1)
+        _weight(tc_plus=5.0)  # for the rule it may get
+        _connect(tf.Weight("w", FULL, **PAIR), tf.Bias("b", FULL[0]), average_update=2)
+
+
+def test_a_linked_feature_says_what_it_drops():
+    with pytest.warns(UserWarning, match="'v' takes its value from 'w'"):
+        weight = tf.Weight("w", FULL.clone())
+        _connect(weight, tf.Weight("v", FULL.clone(), parent_feature=weight))
+
+
+def test_values_in_other_forms():
+    """What stands for the same weights gives the same connection."""
+    s, want = _spikes(1)[0], _weight().compute(_spikes(1)[0])
+    same = [
+        _connect(tf.Weight("w", FULL.to_sparse(), sparse=True)),
+        _connect(tf.Weight("w", FULL.to_sparse())),
+        _weight(range=[np.zeros((N_IN, N_OUT)), [[1.0] * N_OUT] * N_IN]),
+        _old(w=FULL, weight_decay=None),
+    ]
+    for conn in same:
+        torch.testing.assert_close(conn.compute(s), want)
+    half = tf.Weight("w", torch.tensor(0.5), sparse=True)
+    torch.testing.assert_close(
+        _connect(half).compute(s), 0.5 * s.sum(1, keepdim=True).expand(1, N_OUT)
+    )
+    assert (
+        _weight(learning_rule=M.PostPre, nu=0.3).update_rule.nu.tolist()
+        == [pytest.approx(0.3)] * 2
+    )
+
+
+def test_a_batch_of_no_samples_on_a_local_connection():
+    source, target = Input(shape=(1, 4, 4)), LIFNodes(18)
+    conn = MCC_LocalConnection2D(source, target, 2, 1, 2)
+    assert conn.compute(torch.zeros(0, 1, 4, 4)).shape == (0, 18)
+
+
+# --- A step that fails ----------------------------------------------------------------
+
+
+def test_a_failed_step_keeps_the_signs():
+    """``Hebbian`` with signs works on the sizes of the weights and puts the signs back."""
+
+    def wrong(x, dim):
+        raise RuntimeError("wrong")
+
+    signs = torch.arange(N_IN).view(-1, 1) % 2 == 0
+    net, conn = _network(
+        tf.Weight(
+            "w",
+            FULL * (signs * 2.0 - 1),
+            learning_rule=M.Hebbian,
+            nu=(0.1, 0.1),
+            reduction=wrong,
+            enforce_polarity=signs,
+        )
+    )
+    before = conn.w.clone()
+    with pytest.raises(RuntimeError, match="wrong"):
+        _run(net)
+    assert torch.equal(conn.w, before)
+
+
+def test_a_step_without_its_reward_changes_nothing():
+    """The traces of ``MSTDP`` do not advance, and the next right step is the first."""
+
+    def build():
+        return _network(
+            tf.Weight(
+                "w", FULL.clone(), learning_rule=M.MSTDP, nu=(0.1, 0.1), zero_lag=1
+            )
+        )
+
+    (net, conn), (fresh, other) = build(), build()
+    with pytest.raises(ValueError, match="reward"):
+        _run(net, steps=1)
+    assert conn.update_rule.p_plus is None
+    net.reset_state_variables()
+    for n in (net, fresh):
+        _run(n, reward=1.0)
+    assert torch.equal(conn.w, other.w)
+
+
+# --- Names in a network ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "option, given",
+    [
+        ("inputs", {"c": torch.ones(1, 1, N_IN)}),
+        ("clamp", {"c": torch.ones(N_OUT).bool()}),
+        ("unclamp", {"c": torch.ones(N_OUT).bool()}),
+        ("injects_v", {"c": torch.ones(N_OUT)}),
+        ("masks", {("a", "c"): torch.ones(N_IN, N_OUT).bool()}),
+        ("a_plus", {("a", "c"): 1.0}),
+        ("a_minus", {("a", "c"): 1.0}),
+    ],
+)
+def test_a_name_the_network_does_not_have_gives_a_warning(option, given):
+    net, _ = _network(tf.Weight("w", FULL))
+    options = {"inputs": {"a": _spikes(1)}, "time": 1}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        net.run(**options)
+    options[option] = {**options.get(option, {}), **given}
+    with pytest.warns(UserWarning, match=f"{option}: the network has no .*'c'"):
+        net.run(**options)
+
+
+@pytest.mark.parametrize("wrong", ["name", "other layers", "exchanged"])
+def test_a_connection_between_other_layers_gives_a_warning(wrong):
+    """Its output stayed 0 with no message."""
+    net = Network()
+    layers = _layers(N_IN, N_IN)
+    for name, layer in zip("ab", layers, strict=True):
+        net.add_layer(layer, name)
+    if wrong == "other layers":
+        layers = _layers(N_IN, N_IN)
+        for layer in layers:
+            layer.set_batch_size(1)
+    conn = _connect(tf.Weight("w", 1.0), layers=layers)
+    net.add_connection(conn, *{"name": "aB", "exchanged": "ba"}.get(wrong, "ab"))
+    with pytest.warns(UserWarning, match="is not the layer that the connection"):
+        _run(net, steps=1)
+
+
+# --- Arguments of sizes ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", ["kernel_size", "stride", "padding", "dilation"])
@@ -176,6 +534,15 @@ def test_another_sparse_pattern_starts_the_rule_afresh(name):
 
 
 # --- Devices --------------------------------------------------------------------------
+
+
+@needs_gpu
+def test_a_feature_joins_a_connection_without_features_on_its_device():
+    conn = _connect()
+    conn.to("cuda")
+    conn.append_pipeline(tf.Weight("w", FULL.clone()))
+    assert conn.w.is_cuda
+
 
 LAYERS = [
     cls

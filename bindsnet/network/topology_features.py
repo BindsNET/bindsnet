@@ -12,7 +12,13 @@ from torch.nn import Parameter
 
 import bindsnet.learning
 from bindsnet.network.shapes import Dense, Mean
-from bindsnet.network.shapes.base import change_count, spread, unchanged
+from bindsnet.network.shapes.base import (
+    _check_fit,
+    _read_tensor,
+    change_count,
+    spread,
+    unchanged,
+)
 
 
 def read_polarity(how) -> Union[bool, torch.Tensor]:
@@ -23,6 +29,8 @@ def read_polarity(how) -> Union[bool, torch.Tensor]:
     """
     if isinstance(how, (np.ndarray, list, tuple)):
         how = torch.as_tensor(how)
+    if not isinstance(how, torch.Tensor) and how not in (None, False, True):
+        raise TypeError(f"enforce_polarity takes True, False or signs, not {how!r:.60}")
     if not isinstance(how, torch.Tensor) or how.dim() == 0:
         return bool(how)
     if how.dtype != torch.bool:
@@ -67,6 +75,7 @@ class AbstractFeature(ABC):
     # without ``enforce_polarity``. Broadcasts to ``value``.
     positive = None
     _bounds = None
+    _limits_seen = None  # see _check_limits
     _used = None  # see normalize
     _held = None  # see Weight.compute
     # The shape of its connection. A feature keeps it, so one that is copied, saved or
@@ -125,6 +134,16 @@ class AbstractFeature(ABC):
 
         #### Initialize class variables ####
         ## Args ##
+        if isinstance(range, (list, tuple)):
+            range = [
+                torch.as_tensor(r) if isinstance(r, (np.ndarray, list, tuple)) else r
+                for r in range
+            ]
+        if isinstance(value, torch.Tensor):
+            if value.is_sparse:
+                value = value.to_dense()
+            if sparse and value.dim() == 0:
+                value = value.item()  # the value of every weight
         self.name = name
         self.value = value
         self.range = [-1.0, 1.0] if range is None else range
@@ -165,8 +184,8 @@ class AbstractFeature(ABC):
         if learning_rule is not None:
             self.learning_rule = multicompartment_rule(learning_rule)
         assert nu is None or isinstance(
-            nu, (list, tuple)
-        ), "Feature {0}'s nu should be of type list or tuple, not {1}".format(
+            nu, (list, tuple, float, int)
+        ), "Feature {0}'s nu should be a number or a pair, not {1}".format(
             name, type(nu)
         )
         assert reduction is None or callable(
@@ -179,6 +198,11 @@ class AbstractFeature(ABC):
         ), "Feature {0}'s decay should be of type float, not {1}".format(
             name, type(decay)
         )
+        if decay and not 0 <= decay <= 1:
+            raise ValueError(
+                f"feature {name!r}: decay takes the fraction that a value loses at each "
+                f"step, from 0 to 1, not {decay}"
+            )
 
         self.assert_valid_range()
         if value is None:
@@ -239,7 +263,7 @@ class AbstractFeature(ABC):
     def __getstate__(self) -> dict:
         # A change count means nothing in a copy, and the copied connection ties its
         # features to itself.
-        skip = ("_used", "_bounds", "_held", "_connection")
+        skip = ("_used", "_bounds", "_limits_seen", "_held", "_connection")
         return {k: v for k, v in self.__dict__.items() if k not in skip}
 
     def __setstate__(self, state: dict) -> None:
@@ -312,8 +336,24 @@ class AbstractFeature(ABC):
             low, high = low.expand(shape)[stored], high.expand(shape)[stored]
         return low, high
 
+    def _check_limits(self, low, high) -> None:
+        # Looks again only when a limit was changed: a look makes a GPU wait.
+        kept = self._limits_seen
+        if kept and unchanged(low, *kept[0]) and unchanged(high, *kept[1]):
+            return
+        for r in (low, high):
+            _check_fit(f"feature {self.name!r}: a limit", r, self.value.shape)
+        right = (-np.inf if low is None else low) <= (np.inf if high is None else high)
+        if not (right.all() if isinstance(right, torch.Tensor) else right):
+            raise ValueError(
+                f"feature {self.name!r}: the lower limit of a weight is above its upper "
+                "limit, or one of them is not a number"
+            )
+        self._limits_seen = [(r, change_count(r)) for r in (low, high)]
+
     def _make_bounds(self) -> tuple:
         low, high = self.range
+        self._check_limits(low, high)
         numbers = not any(isinstance(r, torch.Tensor) for r in (low, high))
         if numbers and self.positive is None:
             unlimited = low in (None, -np.inf) and high in (None, np.inf)
@@ -364,7 +404,18 @@ class AbstractFeature(ABC):
         """
         Set the values where ``mask`` is :code:`True` to 0, in place.
         """
-        self.entries.masked_fill_(mask if self.stored is None else mask[self.stored], 0)
+        if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
+            kind = getattr(mask, "dtype", type(mask).__name__)
+            raise TypeError(f"feature {self.name!r}: a mask takes bools, not {kind}")
+        stored = self.stored
+        if stored is not None:
+            _check_fit(f"feature {self.name!r}: a mask", mask, self.value.shape[1:])
+            mask = spread(mask, self.value.shape[1:])[stored]
+        try:
+            self.entries.masked_fill_(mask, 0)
+        except RuntimeError:
+            _check_fit(f"feature {self.name!r}: a mask", mask, self.value.shape)
+            raise
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -398,6 +449,13 @@ class AbstractFeature(ABC):
 
         # Check if feature is already primed
         if self.is_primed:
+            if connection is not self.connection:
+                if self._learns:
+                    raise ValueError(
+                        f"feature {self.name!r} learns in another connection already: "
+                        "make a new feature for each"
+                    )
+                self._check_shape(connection.topology)
             return
         self.is_primed = True
         self.connection = connection
@@ -406,6 +464,12 @@ class AbstractFeature(ABC):
 
         # Check if feature is a child feature
         if self.parent_feature is not None:
+            if self.value is not None or self._learns:
+                warnings.warn(
+                    f"feature {self.name!r} takes its value from "
+                    f"{self.parent_feature.name!r}; the value and the learning rule of "
+                    "its own have no effect"
+                )
             self.link(self.parent_feature)
             return
 
@@ -440,22 +504,18 @@ class AbstractFeature(ABC):
         if signed:
             self.fix_signs(topology, polarity)
 
-        if isinstance(self.norm, torch.Tensor):
-            self.norm = self.norm.to(device)
-            # On the meta device: only the shape is worked out, nothing is allocated.
-            groups = topology.abs_sum(torch.empty(topology.param_shape, device="meta"))
-            try:
-                self.norm.expand(groups.shape)
-            except RuntimeError as e:
-                raise ValueError(
-                    f"feature {self.name!r}: norm of shape {tuple(self.norm.shape)} does "
-                    f"not give one number per normalized group, {tuple(groups.shape)}"
-                ) from e
+        self.norm = self._read_norm(self.norm, device)
 
         ##### Initialize learning rule #####
-        from ..learning.MCC_learning import multicompartment_rule
+        from ..learning.MCC_learning import _unread_options, multicompartment_rule
 
         rule = multicompartment_rule(self.learning_rule)
+        unread = _unread_options(rule, self.kwargs)
+        if unread:
+            warnings.warn(
+                f"feature {self.name!r}: {unread} is an option of neither the feature nor "
+                f"its learning rule, {rule.__name__}, and has no effect"
+            )
         # Rule-specific options given to the feature (e.g. ``x_tar``, ``mu``,
         # ``tc_plus``) are forwarded to the rule; connection-level kwargs win.
         self.learning_rule = rule(
@@ -473,6 +533,45 @@ class AbstractFeature(ABC):
 
         #### Recycle unnecessary variables ####
         del self.nu, self.reduction, self.decay
+
+    @property
+    def _learns(self) -> bool:
+        # language=rst
+        """
+        Whether this feature has a learning rule that changes its value.
+        """
+        from ..learning.MCC_learning import NoOp
+
+        rule = self.learning_rule
+        return not (rule is None or rule is NoOp or type(rule) is NoOp)
+
+    def _read_norm(self, norm, device):
+        # language=rst
+        """
+        ``norm`` as :meth:`normalize` takes it: None, a number, or a tensor on ``device``.
+        Raises for what is not a number of 0 or more for each normalized group.
+        """
+        if norm is None:
+            return None
+        given = _read_tensor("norm", norm, device=device)
+        if not (given.isfinite() & (given >= 0)).all():
+            raise ValueError(
+                f"feature {self.name!r}: norm takes finite numbers of 0 or more, the sum "
+                "of the absolute weights"
+            )
+        if not given.dim() and not isinstance(norm, torch.Tensor):
+            return norm
+        # On the meta device: only the shape is worked out, nothing is allocated.
+        topology = self._shape
+        groups = topology.abs_sum(torch.empty(topology.param_shape, device="meta"))
+        try:
+            given.expand(groups.shape)
+        except RuntimeError as e:
+            raise ValueError(
+                f"feature {self.name!r}: norm of shape {tuple(given.shape)} does not give "
+                f"one number per normalized group, {tuple(groups.shape)}"
+            ) from e
+        return given
 
     def initialize_value(self) -> torch.Tensor:
         # language=rst
@@ -521,18 +620,15 @@ class AbstractFeature(ABC):
 
     def _check_shape(self, topology) -> None:
         # One value per weight, or one set of them per sample; or, for a value that does
-        # not learn, fewer: a tensor of at most one dimension that broadcasts. What a
-        # class with its own ``compute`` keeps in ``value`` is its own affair.
+        # not learn, fewer: one number, or one per target neuron. What a class with its own
+        # ``compute`` keeps in ``value`` is its own affair.
         if not self.value_only:
             return
-        from ..learning.MCC_learning import NoOp
-
         shape, want = tuple(self.value.shape), topology.param_shape
-        few = len(shape) < 2 and all(
-            a in (1, b) for a, b in zip(shape[::-1], want[::-1])
+        few = not self._learns and (
+            len(shape) < 2
+            and (self.value.numel() == 1 or (len(want) == 2 and shape == want[1:]))
         )
-        if self.learning_rule not in (None, NoOp):
-            few = few and type(self.learning_rule) is NoOp
         exact = shape == want and not self.value.is_sparse
         if not (exact or few or shape[1:] == want):
             raise ValueError(
@@ -605,9 +701,10 @@ class AbstractFeature(ABC):
             parent_feature, valid_features
         ), f"A {parent_feature} cannot use feature linking"
         assert self.is_primed, f"Prime feature before linking: {self}"
-        assert (
-            parent_feature.is_primed
-        ), f"Prime parent feature before linking: {parent_feature}"
+        assert parent_feature.is_primed, (
+            f"Prime parent feature before linking: {parent_feature.name!r} must come "
+            f"before {self.name!r} in the pipeline"
+        )
 
         # Note: DO NOT move NoOp to global; cyclical dependency
         from ..learning.MCC_learning import NoOp
@@ -915,6 +1012,11 @@ class Weight(AbstractFeature):
         forwarded to the learning rule when it is instantiated.
         """
 
+        if norm_frequency not in ("sample", "time step"):
+            raise ValueError(
+                "norm_frequency takes 'sample' or 'time step', not "
+                f"{norm_frequency!r:.60}"
+            )
         self.norm_frequency = norm_frequency
         self.enforce_polarity = enforce_polarity
         if norm_frequency == "time step":
@@ -1244,6 +1346,11 @@ class _Adaptation(AbstractFeature):
         sparse: bool,
         batch_size: int,
     ) -> None:
+        if value is None or ann_values is None:
+            raise ValueError(
+                f"feature {name!r} needs value, the starting mask, and ann_values, the "
+                "two weight matrices of its small network"
+            )
         value = value.to(value_dtype)
         self.init_value = value.clone().detach()  # initial mask
         self.mask = value  # final decision of the ANN

@@ -1,6 +1,7 @@
 import warnings
 from abc import ABC, abstractmethod
-from typing import Optional, Sequence, Tuple, Union
+from contextlib import contextmanager
+from typing import Iterable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -27,7 +28,13 @@ from bindsnet.network.shapes import (
     MCC_SparseConnection,
     Topology,
 )
-from bindsnet.network.shapes.base import change_count, mean_per_sample, spread
+from bindsnet.network.shapes.base import (
+    _check_fit,
+    _read_tensor,
+    change_count,
+    mean_per_sample,
+    spread,
+)
 from bindsnet.network.shapes.dense import LARGEST_DENSE
 from bindsnet.utils import im2col_indices
 
@@ -206,6 +213,19 @@ class AbstractConnection(ABC, Module):
             return w
 
 
+@contextmanager
+def _or_as_before(*things):
+    # If what runs inside raises, the attributes of ``things`` are what they were.
+    before = [dict(vars(x)) for x in things]
+    try:
+        yield
+    except Exception:
+        for x, attributes in zip(things, before, strict=True):
+            vars(x).clear()
+            vars(x).update(attributes)
+        raise
+
+
 class AbstractMulticompartmentConnection(ABC, Module):
     # language=rst
     """
@@ -239,6 +259,24 @@ class AbstractMulticompartmentConnection(ABC, Module):
         assert isinstance(source, Nodes), "Source is not a Nodes object"
         assert isinstance(target, Nodes), "Target is not a Nodes object"
 
+        if not (device is None or isinstance(device, (str, int, torch.device))):
+            raise TypeError(
+                f"device takes a torch.device or its name, not a {type(device).__name__}; "
+                "the features are the next argument, pipeline"
+            )
+        if not (topology is None or isinstance(topology, Topology)):
+            raise TypeError(
+                "topology takes a shape of bindsnet.network.shapes, such as Dense(), "
+                f"not {topology!r:.60}"
+            )
+        # A tuple becomes a list, so that the pipeline can be changed later.
+        pipeline = [] if pipeline is None else pipeline
+        pipeline = list(pipeline) if isinstance(pipeline, tuple) else pipeline
+        if not isinstance(pipeline, Iterable) or not all(
+            hasattr(f, "prime_feature") for f in pipeline
+        ):
+            raise TypeError(f"pipeline takes a list of features, not {pipeline!r:.60}")
+
         #### Assign class variables ####
         self.source = source
         self.target = target
@@ -248,30 +286,50 @@ class AbstractMulticompartmentConnection(ABC, Module):
             raise ValueError(
                 "a shape belongs to one connection: make a new one for each"
             )
-        self.topology.bind(source, target)
-        self.pipeline = (
-            [] if pipeline is None else pipeline
-        )  # <- *Ordered* executables for features
+        self.pipeline = pipeline  # <- *Ordered* executables for features
 
         # Initialize feature index & prime
         self.feature_index = (
             {}
         )  # <- *Unordered* and named set of references for features
-        for feature in self.pipeline:
-            self.feature_index[feature.name] = feature
-            feature.prime_feature(connection=self, device=self.device, **kwargs)
-        self._check_pipeline()
-        self.topology.connected = True
+        with _or_as_before(self.topology, *self.pipeline):
+            self.topology.bind(source, target)
+            for feature in self.pipeline:
+                self.feature_index[feature.name] = feature
+                feature.prime_feature(connection=self, device=self.device, **kwargs)
+            self._check_pipeline()
+            self.topology.connected = True
+        self._warn_of_unread(kwargs)
+
+    def _warn_of_unread(self, options: dict) -> None:
+        # Options of the connection go to the rule of every feature.
+        from ..learning.MCC_learning import _unread_options
+
+        unread = set(options)
+        for f in self.pipeline:
+            rule = getattr(f, "learning_rule", None)
+            if rule is not None:  # a sub-feature has none
+                unread.intersection_update(_unread_options(type(rule), unread))
+        if unread:
+            warnings.warn(
+                f"{type(self).__name__}: {sorted(unread)} is an option of neither the "
+                "connection nor its learning rules, and has no effect"
+            )
 
     def _check_pipeline(self) -> None:
         # language=rst
         """
         A sub-feature (``Normalization``, ``Updating``) runs a method of its parent
         feature, which must be primed as an entry of the same pipeline. An offset given
-        once per target cannot be multiplied, because a factor differs per source.
+        once per target cannot be multiplied, because a factor differs per source. A
+        feature that learns has one place, or it would learn more than once per step.
         """
         per_target = None
-        for f in self.pipeline:
+        for i, f in enumerate(self.pipeline):
+            if any(f is g for g in self.pipeline[:i]) and getattr(f, "_learns", False):
+                raise ValueError(
+                    f"feature {f.name!r} learns, and is in a pipeline twice"
+                )
             if getattr(f, "per_target", False):
                 per_target = f
             elif per_target is not None and getattr(f, "op", None) == "mul":
@@ -331,17 +389,15 @@ class AbstractMulticompartmentConnection(ABC, Module):
 
         :param index: Index for where to insert the feature
         """
-        pipeline, before = self.pipeline[:], dict(vars(feature))
+        before = self.pipeline[:]
         self._fold_cache = None
         self.pipeline.insert(index, feature)
         try:
-            feature.prime_feature(connection=self, device=self.device)
-            self._check_pipeline()
+            with _or_as_before(self, feature):
+                feature.prime_feature(connection=self, device=self.device)
+                self._check_pipeline()
         except Exception:
-            # Refused: this connection and the feature are as they were.
-            self.pipeline[:] = pipeline
-            vars(feature).clear()
-            vars(feature).update(before)
+            self.pipeline[:] = before
             raise
         self.feature_index[feature.name] = feature
 
@@ -354,7 +410,9 @@ class AbstractMulticompartmentConnection(ABC, Module):
         """
         self._fold_cache = None
         self.pipeline.remove(feature)
-        del self.feature_index[feature.name]
+        self.feature_index.pop(feature.name, None)
+        # Another feature may have the same name.
+        self.feature_index.update((f.name, f) for f in self.pipeline)
 
     def _apply(self, fn, recurse=True):
         # language=rst
@@ -373,6 +431,8 @@ class AbstractMulticompartmentConnection(ABC, Module):
         layers in ``float32``, whatever the type of the weights.
         """
         super()._apply(fn, recurse)
+        # For a feature that is added later.
+        self.device = fn(torch.empty(0, device=self.device)).device
         for feature in self.pipeline:
             value = getattr(feature, "value", None)
             if isinstance(value, torch.Tensor):
@@ -816,6 +876,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         if new is value:  # ``conn.w -= x`` has already written in place
             weight.apply_mask()
             return
+        new = _read_tensor("w", new)
         if value.is_sparse:
             new = new if new.is_sparse else new.to_sparse()
             new = new.unsqueeze(0) if new.dim() < value.dim() else new
@@ -865,6 +926,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             raise AttributeError(
                 "this connection has no bias per target: build it with a Bias feature"
             )
+        new = _read_tensor("b", new)
         if new.shape != b.shape:
             raise ValueError(f"b has shape {tuple(b.shape)}, not {tuple(new.shape)}")
         with torch.no_grad():
@@ -888,9 +950,13 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         return (-np.inf, np.inf)[i] if r is None else r
 
     def _set_limit(self, i: int, new) -> None:
-        weight = self._get_weight()
-        if isinstance(new, (torch.Tensor, np.ndarray)):
-            new = torch.as_tensor(new, device=weight.value.device)
+        weight, name = self._get_weight(), ("wmin", "wmax")[i]
+        if new is not None:  # which stands for no limit
+            given = _read_tensor(name, new, device=weight.value.device)
+            if given.isnan().any():
+                raise ValueError(f"{name} takes numbers, not NaN")
+            _check_fit(name, given, weight.value.shape)
+            new = given if given.dim() or isinstance(new, torch.Tensor) else new
         weight.range = [new if j == i else r for j, r in enumerate(weight.range)]
 
     @property
@@ -915,7 +981,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
 
     @norm.setter
     def norm(self, norm) -> None:
-        self._get_weight().norm = norm
+        weight = self._get_weight()
+        weight.norm = weight._read_norm(norm, weight.value.device)
 
     @property
     def update_rule(self):
@@ -924,6 +991,13 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         The learning rule of the ``Weight`` feature.
         """
         return self._get_weight().learning_rule
+
+    @update_rule.setter
+    def update_rule(self, rule) -> None:
+        raise AttributeError(
+            "a connection gets its learning rule when it is built: Weight(..., "
+            "learning_rule=...), or update_rule=... in an MCC_ function"
+        )
 
     @property
     def sparse_compute(self) -> bool:

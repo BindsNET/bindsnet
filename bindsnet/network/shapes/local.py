@@ -70,7 +70,7 @@ class Local(Topology):
     def _windows(self, x: torch.Tensor) -> torch.Tensor:
         # What the kernels read at each location, ``[batch, in_channels, 1, locations,
         # kernel]``: the filters share it.
-        if x[0].numel() != self.source.n:
+        if x.shape[1:].numel() != self.source.n:
             # ``Network.run`` also takes ``[time, *source.shape]``, and then reads the
             # channels as the batch. For one channel that is one sample, which is right.
             raise ValueError(

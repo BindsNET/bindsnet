@@ -505,6 +505,8 @@ class Network(torch.nn.Module):
         masks = kwargs.get("masks", {})
         injects_v = kwargs.get("injects_v", {})
 
+        self._warn_of_unknown_names(inputs, kwargs)
+
         # Compute reward.
         if self.reward_fn is not None:
             kwargs["reward"] = self.reward_fn.compute(**kwargs)
@@ -649,6 +651,30 @@ class Network(torch.nn.Module):
         # Re-normalize connections.
         for c in self.connections:
             self.connections[c].normalize()
+
+    def _warn_of_unknown_names(self, inputs: dict, options: dict) -> None:
+        # What ``run`` is given under a name the network does not have is not used, and a
+        # connection to a layer that is not in the network passes on no spike.
+        given = [("inputs", inputs, self.layers)]
+        for name in ("clamp", "unclamp", "injects_v"):
+            given.append((name, options.get(name), self.layers))
+        for name in ("masks", "a_plus", "a_minus"):
+            given.append((name, options.get(name), self.connections))
+        for name, x, known in given:
+            unknown = isinstance(x, dict) and [k for k in x if k not in known]
+            if unknown:
+                kind = "layer" if known is self.layers else "connection"
+                warnings.warn(
+                    f"{name}: the network has no {kind} "
+                    f"{', '.join(map(repr, unknown))}; it is not used"
+                )
+        for names, c in self.connections.items():
+            for name, layer in zip(names, (c.source, c.target)):
+                if self.layers.get(name) is not layer:
+                    warnings.warn(
+                        f"connection {names}: {name!r} is not the layer that the "
+                        "connection was built with, whose spikes it reads"
+                    )
 
     def reset_state_variables(self) -> None:
         # language=rst

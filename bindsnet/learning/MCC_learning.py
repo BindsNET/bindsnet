@@ -1,8 +1,10 @@
 import inspect
+import math
 import warnings
 import weakref
 from abc import ABC, abstractmethod
-from typing import Optional, Sequence, Tuple, Union
+from numbers import Integral, Number
+from typing import Iterable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -10,6 +12,7 @@ import torch
 from ..network.nodes import SRM0Nodes
 from ..network.shapes.base import (
     DEFAULT_REDUCTIONS,
+    _read_tensor,
     change_count,
     one_per_sample,
     reduce_batch,
@@ -56,6 +59,51 @@ def multicompartment_rule(rule: Optional[type]) -> type:
     return twin
 
 
+def _unread_options(rule: type, options: Iterable[str]) -> list:
+    # language=rst
+    """
+    The names in ``options`` that ``rule`` does not take. A class of your own that takes
+    any name (``**kwargs``) may read them all. ``NoOp`` takes what any rule here takes: a
+    connection may be given its options before its rule.
+    """
+    if rule is NoOp:
+        rules = [
+            r for r in MCC_LearningRule.__subclasses__() if r.__module__ == __name__
+        ]
+        unread = [_unread_options(r, options) for r in rules if r is not NoOp]
+        return sorted(set(options).intersection(*unread))
+    known = set()
+    for cls in rule.__mro__:
+        if issubclass(cls, MCC_LearningRule) and "__init__" in vars(cls):
+            parameters = inspect.signature(cls.__init__).parameters.values()
+            if cls.__module__ != __name__:
+                if any(p.kind is p.VAR_KEYWORD for p in parameters):
+                    return []
+            known.update(p.name for p in parameters)
+    return sorted(set(options) - known)
+
+
+def _read_constant(name: str, value, zero: bool = False) -> torch.Tensor:
+    # A time constant as a tensor. ``zero``: 0 has a meaning too.
+    try:
+        tc = torch.tensor(value)
+    except (TypeError, ValueError, RuntimeError) as e:
+        raise TypeError(f"{name} takes a time constant, not {value!r:.60}") from e
+    if not ((tc >= 0) if zero else (tc > 0)).all():
+        least = "of 0 or more" if zero else "above 0"
+        raise ValueError(f"{name} takes a time constant {least}, not {value!r:.60}")
+    return tc
+
+
+def _read_average(average_update) -> int:
+    if not isinstance(average_update, Integral) or average_update < 0:
+        raise ValueError(
+            "average_update takes the number of updates to average over, 0 for no "
+            f"averaging, not {average_update!r:.60}"
+        )
+    return average_update
+
+
 class _BareValue:
     # The value of a rule that was built by hand, without a feature. It answers a rule
     # as a feature does.
@@ -63,8 +111,9 @@ class _BareValue:
     stored = AbstractFeature.stored
     bounds = AbstractFeature.bounds
     _make_bounds = AbstractFeature._make_bounds
+    _check_limits = AbstractFeature._check_limits
     fix_signs = AbstractFeature.fix_signs
-    positive = _bounds = None
+    positive = _bounds = _limits_seen = None
     name = "value"
 
     def __init__(self, value, range) -> None:
@@ -204,12 +253,14 @@ class MCC_LearningRule(ABC):
 
     def _read_rates(self, nu) -> torch.Tensor:
         nu = [nu, nu] if isinstance(nu, (float, int)) else nu
-        pair = [torch.as_tensor(n) for n in nu]
+        pair = [_read_tensor("nu", n) for n in nu]
         if len(pair) != 2:
             raise ValueError(
                 "nu takes one learning rate, or a pair for pre- and post-synaptic "
                 f"events, not {len(pair)}"
             )
+        if not all(n.to_dense().isfinite().all() for n in pair):
+            raise ValueError("nu takes finite learning rates")
         if all(n.numel() == 1 for n in pair):
             return torch.tensor([float(n) for n in pair], dtype=torch.float)
         shape, device = self.connection.topology.param_shape, self.feature.value.device
@@ -646,7 +697,7 @@ class PostPre(MCC_LearningRule):
             "Both pre- and post-synaptic nodes must record spike traces "
             "(use traces='True' on source/target layers)"
         )
-        self.average_update = average_update
+        self.average_update = _read_average(average_update)
         self.continues_update = continues_update
 
     def update(self, **kwargs) -> None:
@@ -778,10 +829,12 @@ class Hebbian(MCC_LearningRule):
         c, positive = self.connection, self.feature.positive
         if positive is not None:
             self.feature.entries.abs_()
-        self.add(c.pre("s"), c.post("x"), self.nu[0], 1.0)
-        self.add(c.pre("x"), c.post("s"), self.nu[1], 1.0)
-        if positive is not None:
-            self.feature.entries.mul_(positive * 2.0 - 1.0)
+        try:
+            self.add(c.pre("s"), c.post("x"), self.nu[0], 1.0)
+            self.add(c.pre("x"), c.post("s"), self.nu[1], 1.0)
+        finally:
+            if positive is not None:
+                self.feature.entries.mul_(positive * 2.0 - 1.0)
         super().update(**kwargs)
 
 
@@ -830,6 +883,10 @@ class DiehlAndCook(MCC_LearningRule):
 
         assert self.source.traces, "Pre-synaptic nodes must record spike traces."
         self._check_ends()
+        if not math.isfinite(x_tar):
+            raise ValueError(f"x_tar takes a finite trace value, not {x_tar}")
+        if not (math.isfinite(mu) and mu >= 0):
+            raise ValueError(f"mu takes a finite exponent of 0 or more, not {mu}")
         self.x_tar = float(x_tar)
         self.mu = float(mu)
 
@@ -855,6 +912,19 @@ class DiehlAndCook(MCC_LearningRule):
 
 
 ### Reward rules ###
+
+
+def _read_reward(rule, kwargs: dict, samples: int):
+    # The reward of this step, in the form that multiplies an eligibility.
+    if "reward" not in kwargs:
+        raise ValueError(
+            f"{type(rule).__name__} learns from a reward: give one with "
+            "Network.run(..., reward=...)"
+        )
+    reward = kwargs["reward"]
+    if not isinstance(reward, (float, int, torch.Tensor, Number)):
+        raise TypeError(f"reward takes a number or a tensor, not {reward!r:.60}")
+    return _fit_reward(reward, rule.connection.topology, rule.feature.stored, samples)
 
 
 def _fit_reward(reward, shape, stored, samples):
@@ -971,10 +1041,10 @@ class MSTDP(MCC_LearningRule):
         :param continues_update: If True, the update will be applied after every update, if False, only after the average_update buffer is full
         """
         super().__init__(connection, *args, **kwargs)
-        self.tc_plus = torch.tensor(tc_plus)
-        self.tc_minus = torch.tensor(tc_minus)
+        self.tc_plus = _read_constant("tc_plus", tc_plus, zero=True)
+        self.tc_minus = _read_constant("tc_minus", tc_minus, zero=True)
         self.zero_lag = zero_lag
-        self.average_update = average_update
+        self.average_update = _read_average(average_update)
         self.continues_update = continues_update
 
     def _past(self) -> tuple:
@@ -1010,6 +1080,7 @@ class MSTDP(MCC_LearningRule):
         """
         c, f = self.connection, self.feature
         s_pre, s_post = c.pre("s"), c.post("s")
+        reward = _read_reward(self, kwargs, len(s_pre))
         _update_decays(self)
         past = self._prev_source_s
         if past is not None and len(past) != len(s_pre):  # another batch size
@@ -1022,7 +1093,6 @@ class MSTDP(MCC_LearningRule):
         if self.zero_lag:
             self._remember(s_pre, s_post, kwargs)
 
-        reward = _fit_reward(kwargs["reward"], c.topology, f.stored, len(s_pre))
         rate = self.learning_rate(0)
         if self.average_update:
             if self._prev_target_s is None:
@@ -1120,11 +1190,11 @@ class MSTDPET(MCC_LearningRule):
         :param continues_update: If True, the update will be applied after every update, if False, only after the average_update buffer is full
         """
         super().__init__(connection, *args, **kwargs)
-        self.tc_plus = torch.tensor(tc_plus)
-        self.tc_minus = torch.tensor(tc_minus)
-        self.tc_e_trace = torch.tensor(tc_e_trace)
+        self.tc_plus = _read_constant("tc_plus", tc_plus, zero=True)
+        self.tc_minus = _read_constant("tc_minus", tc_minus, zero=True)
+        self.tc_e_trace = _read_constant("tc_e_trace", tc_e_trace)
         self.zero_lag = zero_lag
-        self.average_update = average_update
+        self.average_update = _read_average(average_update)
         self.continues_update = continues_update
 
     def update(self, **kwargs) -> None:
@@ -1147,7 +1217,7 @@ class MSTDPET(MCC_LearningRule):
         s_pre, s_post = c.pre("s"), c.post("s")
         _update_decays(self)
         form = shape.param_shape if f.stored is None else f.entries.shape
-        reward = _fit_reward(kwargs["reward"], shape, f.stored, len(s_pre))
+        reward = _read_reward(self, kwargs, len(s_pre))
         several = isinstance(reward, torch.Tensor) and reward.numel() > 1
         # One trace per sample, unless the shape may sum the batch first and nothing
         # treats the samples differently.
@@ -1287,8 +1357,8 @@ class Rmax(MCC_LearningRule):
         assert isinstance(
             self.target, SRM0Nodes
         ), "Rmax needs stochastically firing neurons, use SRM0Nodes."
-        self.tc_c = torch.tensor(tc_c)
-        self.tc_e_trace = torch.tensor(tc_e_trace)
+        self.tc_c = _read_constant("tc_c", tc_c, zero=True)
+        self.tc_e_trace = _read_constant("tc_e_trace", tc_e_trace)
         connection.keep_delivered_trace = True
         self._warn_of_unequal_kernels()
 
@@ -1353,7 +1423,7 @@ class Rmax(MCC_LearningRule):
         s = c.target.s.reshape(p.shape)  # not made float first: that costs a call
         stored = f.stored
         self._update_constants()
-        reward = _fit_reward(kwargs["reward"], shape, stored, len(x_pre))
+        reward = _read_reward(self, kwargs, len(x_pre))
 
         if p.is_cuda and not isinstance(self._ratio, torch.Tensor):
             below = torch.rsub(p, 1.0, alpha=-self._ratio)  # 1 + ratio * p in one call
