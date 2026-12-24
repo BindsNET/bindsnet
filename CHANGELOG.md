@@ -114,6 +114,13 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     The learning rate is no longer rounded to `float16` first.
   - After `network.double()` or `.half()` on a network that has already run: the last
     digit, on a GPU.
+- On a GPU the multicompartment `MSTDP` and `MSTDPET` now decay their traces with the factor
+  that the CPU works out, as the older rules do. A GPU gives another last bit for about a
+  third of the time constants from 1 to 200, and is less often the nearest number. The
+  default `tc_e_trace = 25` of `MSTDPET` is one of these, the default 20 of `tc_plus` and
+  `tc_minus` is not. So the weights differ in the last digits, and in a long run a spike
+  can then move. Affects networks that learn with these rules on a GPU. The old numbers
+  cannot be restored with an option. The time of a step is the same.
 - `value_dtype` now counts for a multicompartment feature that is built without a starting
   value: `Weight("w", value_dtype=torch.float16)` holds `float16`. Before, the option was
   ignored there without a message and the value was `float32`. Affects a `Weight`, `Bias`,

@@ -847,7 +847,8 @@ def _fit_reward(reward, shape, stored, samples):
 
 def _update_decays(rule) -> None:
     # exp(-dt / tc) of each trace, computed again only when dt, the device or a time
-    # constant changes.
+    # constant changes. Worked out on the CPU, as in the older rules, so that every device
+    # takes the same numbers.
     names = ("tc_plus", "tc_minus", "tc_e_trace")
     constants = [getattr(rule, n, None) for n in names]
     device = rule.feature_value.device
@@ -859,7 +860,11 @@ def _update_decays(rule) -> None:
     ):
         rule._decay_key = (key, [(tc, change_count(tc)) for tc in constants])
         rule._decay_plus, rule._decay_minus, rule._decay_e_trace = (
-            None if tc is None else torch.exp(-rule.dt / torch.as_tensor(tc).to(device))
+            (
+                None
+                if tc is None
+                else torch.exp(-rule.dt / torch.as_tensor(tc).cpu()).to(device)
+            )
             for tc in constants
         )
 

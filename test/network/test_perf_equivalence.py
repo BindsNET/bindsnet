@@ -465,6 +465,29 @@ class TestRewardRuleCaching:
             _cached_decay(rule, "tc_plus"), torch.exp(-2.0 / torch.tensor(7.0))
         )
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    @pytest.mark.parametrize("rule", ["MSTDP", "MSTDPET"])
+    def test_decay_on_a_gpu_is_the_number_of_the_cpu(self, rule):
+        """The multicompartment rules take the factor that the older rules take, on every
+        device. ``exp`` on a GPU gives another last bit for a third of these constants.
+
+        Caught: the factor worked out on the GPU.
+        """
+        weight = Weight(
+            "w", torch.rand(3, 2), learning_rule=getattr(MCC_learning, rule)
+        )
+        layers = Input(n=3, traces=True), LIFNodes(n=2, traces=True)
+        conn = MulticompartmentConnection(*layers, "cpu", [weight]).to("cuda")
+        rule = weight.learning_rule
+        for conn.dt in (1.0, 0.1):
+            for tc in torch.arange(1.0, 201.0):
+                rule.tc_plus = rule.tc_minus = rule.tc_e_trace = tc
+                MCC_learning._update_decays(rule)
+                for name in ("plus", "minus", "e_trace"):
+                    factor = getattr(rule, f"_decay_{name}")
+                    assert factor.is_cuda
+                    assert torch.equal(factor.cpu(), torch.exp(-conn.dt / tc)), tc
+
     def test_reward_rates_defaults_reused_and_overrides_honoured(self):
         net, conn = _dense_net(MSTDP, 1)
         rule = conn.update_rule
