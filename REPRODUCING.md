@@ -73,6 +73,10 @@ itself can be faster.
   `eth_mnist.py` with 300 training images: 0.30 on the CPU, 0.19 on the GPU):
   floating-point sums round differently on the two devices, and learning carries the
   difference forward. Report the device with a result.
+- `MSTDP` and `MSTDPET` on a 3D convolution do not repeat exactly on a GPU: the weights
+  of two equal runs differed by up to 3e-7, with the old and the multicompartment
+  connections. With `torch.backends.cudnn.deterministic = True` they repeat bit for bit.
+  1D and 2D convolutions repeat without it.
 - `test/repro/test_smoke_repro.py` runs a tiny network end-to-end on CPU and asserts an
   exact pre-measured output in CI. `test/repro/test_packaging_consistency.py` checks
   that every example with `--seed` seeds torch unconditionally.

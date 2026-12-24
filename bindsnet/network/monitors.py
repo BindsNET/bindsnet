@@ -251,14 +251,14 @@ class NetworkMonitor(AbstractMonitor):
                     if hasattr(self.network.layers[l], v):
                         data = getattr(self.network.layers[l], v).unsqueeze(0).float()
                         self.recording[l][v] = torch.cat(
-                            (self.recording[l][v], data), 0
+                            (self.recording[l][v].to(data.device), data), 0
                         )
 
                 for c in self.connections:
                     if v in self.recording[c]:
                         data = self._of_connection(c, v)
                         self.recording[c][v] = torch.cat(
-                            (self.recording[c][v], data), 0
+                            (self.recording[c][v].to(data.device), data), 0
                         )
 
         else:

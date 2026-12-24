@@ -569,6 +569,15 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `Network.run` names what is wrong with an input that is not a tensor or is shorter than
   the run, and with a `time` that is not a number. Rules that learn from a reward say so
   when it is missing. Before, these gave errors that named no argument.
+- Loading a `state_dict` no longer writes into the input of the last run. An `Input` layer
+  keeps the last step of the caller's tensor, and the file was read into that place: the
+  same data gave another result in the next run. Affects the old connections too.
+- Loading a `state_dict` that holds the signs of `enforce_polarity` into a connection built
+  without that option gives a warning. Before, the signs were dropped without a message.
+- A whole network read with `torch.load(..., map_location=...)` takes new features, and
+  keeps its two learning rates on the CPU, where reading them does not hold up a GPU.
+- `CSRMNodes` on a GPU takes another batch size, and a file that was read to the CPU, and a
+  `NetworkMonitor` without `time` works on a GPU. Before, these raised errors about devices.
 - `import bindsnet` no longer switches off the warnings of the whole program. The ALOV300
   data set, which `bindsnet.datasets` loads, did so in every release since 2019, so no
   warning of BindsNET, or of any other package, was shown after the import. Expect

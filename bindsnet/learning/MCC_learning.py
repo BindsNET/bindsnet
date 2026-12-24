@@ -585,6 +585,9 @@ class MCC_LearningRule(ABC):
         if "feature_value" in old:
             bounds = (old.get("min"), old.get("max"))
             self.feature = _BareValue(old["feature_value"], bounds)
+        nu = self.__dict__.get("_nu")
+        if isinstance(nu, torch.Tensor) and nu.dim() == 1:
+            self._nu = nu.cpu()  # from where ``map_location`` put it, see ``nu``
 
 
 class NoOp(MCC_LearningRule):

@@ -257,6 +257,10 @@ class Input(Nodes, AbstractInput):
         self.s = torch.zeros_like(self.s)
         super().reset_state_variables()
 
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        self.s = self.s.clone()  # likewise: loading writes in place
+        super()._load_from_state_dict(*args, **kwargs)
+
 
 class McCullochPitts(Nodes):
     # language=rst
@@ -1538,7 +1542,10 @@ class CSRMNodes(Nodes):
         """
         super().set_batch_size(batch_size=batch_size)
         self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
-        self.last_spikes = torch.zeros(batch_size, self.ref_window_size, *self.shape)
+        device = self.v.device
+        self.last_spikes = torch.zeros(
+            batch_size, self.ref_window_size, *self.shape, device=device
+        )
 
         resKernels = {
             "AlphaKernel": self.AlphaKernel,
@@ -1552,14 +1559,16 @@ class CSRMNodes(Nodes):
         if self.responseKernel not in resKernels.keys():
             raise Exception(" The given response Kernel is not implemented")
 
-        self.resKernel = resKernels[self.responseKernel](self.dt)
+        with device:
+            self.resKernel = resKernels[self.responseKernel](self.dt)
 
         refKernels = {"EtaKernel": self.EtaKernel}
 
         if self.refractoryKernel not in refKernels.keys():
             raise Exception(" The given refractory Kernel is not implemented")
 
-        self.refKernel = refKernels[self.refractoryKernel](self.dt)
+        with device:
+            self.refKernel = refKernels[self.refractoryKernel](self.dt)
 
     def AlphaKernel(self, dt):
         t = torch.arange(0, self.res_window_size, dt)

@@ -16,6 +16,7 @@ import torch
 from bindsnet.learning import MCC_learning as M
 from bindsnet.network import Network, nodes
 from bindsnet.network import topology_features as tf
+from bindsnet.network.monitors import NetworkMonitor
 from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
 from bindsnet.network.shapes import Conv, Dense
 from bindsnet.network.topology import (
@@ -558,6 +559,46 @@ def test_another_sparse_pattern_starts_the_rule_afresh(name):
     assert torch.equal(conn.w.to_dense(), conn2.w.to_dense())
 
 
+# --- Saving and loading ---------------------------------------------------------------
+
+
+def test_signs_of_a_file_that_are_not_used_give_a_warning():
+    signs = torch.ones(N_IN, 1).bool()
+    signed = _network(tf.Weight("w", FULL.clone(), enforce_polarity=signs))[0]
+    net, conn = _network(tf.Weight("w", FULL.clone()))
+    with pytest.warns(UserWarning, match="'w'.*enforce_polarity"):
+        net.load_state_dict(signed.state_dict())
+    assert conn.pipeline[0].positive is None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # a file without signs says nothing
+        net.load_state_dict(net.state_dict())
+
+
+def test_loading_leaves_the_input_of_the_caller_alone():
+    """The last step of the input is the state of its layer, and was written over."""
+    net, _ = _network(tf.Weight("w", FULL.clone()))
+    start = {k: v.clone() for k, v in net.state_dict().items()}
+    data = torch.ones(5, 1, N_IN).bool()
+    net.run({"a": data}, time=5)
+    net.load_state_dict(start)
+    assert data.all() and not net.layers["a"].s.any()
+
+
+@needs_gpu
+def test_a_network_loaded_to_the_gpu_takes_a_new_feature():
+    net, conn = _network(tf.Weight("w", FULL.clone(), **PAIR))
+    file = io.BytesIO()
+    torch.save(net, file)
+    file.seek(0)
+    loaded = torch.load(file, map_location="cuda", weights_only=False)
+    conn2 = loaded.connections["a", "b"]
+    assert conn2.update_rule.nu.device.type == "cpu"  # reading it there costs no sync
+    for n, c in ((net, conn), (loaded, conn2)):
+        c.append_pipeline(tf.Intensity("i", FULL.clone()))
+        _run(n)
+    torch.testing.assert_close(conn2.w.cpu(), conn.w)
+
+
 # --- Devices --------------------------------------------------------------------------
 
 
@@ -619,3 +660,39 @@ def test_adaptation_moves_with_the_network(cls):
 
     for on_cpu, on_gpu in zip(run("cpu"), run("cuda"), strict=True):
         torch.testing.assert_close(on_gpu, on_cpu)
+
+
+@needs_gpu
+def test_a_network_monitor_without_a_length_records_on_the_gpu():
+    def record(device):
+        net, _ = _network(tf.Weight("w", FULL.clone()))
+        net.to(device)
+        net.add_monitor(NetworkMonitor(net, state_vars=("s", "w")), "m")
+        _run(net)
+        got = net.monitors["m"].get()
+        return got["b"]["s"].cpu(), got["a", "b"]["w"].cpu()
+
+    for on_cpu, on_gpu in zip(record("cpu"), record("cuda"), strict=True):
+        assert len(on_cpu) == 10
+        assert torch.equal(on_cpu, on_gpu)
+
+
+@needs_gpu
+@pytest.mark.parametrize("how", ["batch", "file"])
+def test_a_csrm_layer_on_the_gpu(how):
+    """It takes another batch size, and a file that was read to the CPU."""
+
+    def build():
+        return _network(tf.Weight("w", FULL.clone()), target=nodes.CSRMNodes(N_OUT))[0]
+
+    net, moved = build(), build()
+    _run(net)
+    moved.to("cuda")
+    if how == "batch":
+        _run(net, batch=3, seed=2)
+        _run(moved, batch=3, seed=2)
+    else:
+        moved.load_state_dict(net.state_dict())
+        _run(net, seed=2)
+        _run(moved, seed=2)
+    torch.testing.assert_close(moved.layers["b"].v.cpu(), net.layers["b"].v)

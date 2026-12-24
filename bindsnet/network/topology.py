@@ -52,7 +52,8 @@ def _load_window(module, state_dict, prefix, name):
             getattr(module, name) is None
             or getattr(module, name).shape != state_dict[key].shape
         ):
-            setattr(module, name, torch.empty_like(state_dict[key]))
+            window = torch.empty_like(state_dict[key], device=module.source.s.device)
+            setattr(module, name, window)
     else:
         setattr(module, name, None)
 
@@ -1109,6 +1110,12 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 if positive is None:
                     positive = getattr(f, "enforce_polarity", True)
                 f.fix_signs(self.topology, positive)
+            elif positive is not None:
+                warnings.warn(
+                    f"feature {f.name!r}: the file holds the signs of its source neurons "
+                    "(enforce_polarity), and this connection was built without: its "
+                    "weights may change sign"
+                )
             start = f"{key}.rule."
             state = {k[len(start) :]: k for k in state_dict if k.startswith(start)}
             state = {name: take(k) for name, k in state.items()}
@@ -1225,6 +1232,9 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         super().__setstate__(state)
         self.__dict__["_fold_cache"] = None
         for f in self.pipeline:
+            value = getattr(f, "value", None)
+            if isinstance(value, torch.Tensor):  # ``map_location`` moves only tensors
+                self.device = value.device
             if getattr(f, "connection", f) is None:
                 f.connection = self
         if "topology" in self.__dict__:
