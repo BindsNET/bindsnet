@@ -7,7 +7,6 @@ from typing import Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch import device
 from torch.nn import Parameter
 
@@ -1210,11 +1209,108 @@ class Degradation(AbstractFeature):
         return self.value
 
 
-class _AdaptationState:
-    dense_only = True
+class _AdaptationANN(nn.Module):
+    # The small network that decides for each synapse, from its last spikes, whether it
+    # opens or closes.
+    def __init__(self, first: torch.Tensor, second: torch.Tensor) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(first.shape[0], first.shape[1], bias=False)
+        self.fc2 = nn.Linear(first.shape[1], 1, bias=False)
+        with torch.no_grad():
+            self.fc1.weight.data = first
+            self.fc2.weight.data = second
+        self.to(first.device)
 
-    # The adaptation features' state besides ``value``, saved in the state_dict by
-    # MulticompartmentConnection (``feature.<name>.<key>``).
+    def forward(self, x):
+        x = torch.relu(self.fc1(x))
+        return torch.tanh(self.fc2(x))  # MUST HAVE output between -1 and 1
+
+
+class _Adaptation(AbstractFeature):
+    # What the two adaptation features share.
+
+    dense_only = True
+    # Value evolves with the spike history every step; never cacheable.
+    is_static = False
+
+    def __init__(
+        self,
+        name: str,
+        value: torch.Tensor,
+        value_dtype: torch.dtype,
+        ann_values: Union[list, tuple],
+        const_update_rate: float,
+        const_decay: float,
+        sparse: bool,
+        batch_size: int,
+    ) -> None:
+        value = value.to(value_dtype)
+        self.init_value = value.clone().detach()  # initial mask
+        self.mask = value  # final decision of the ANN
+        self.ann = _AdaptationANN(*ann_values)
+        self.spike_buffer = torch.zeros(
+            (value.numel(), ann_values[0].shape[1]),
+            device=ann_values[0].device,
+            dtype=torch.bool,
+        )
+        self.counter = 0
+        self.start_counter = False
+        self.const_update_rate = const_update_rate
+        self.const_decay = const_decay
+
+        super().__init__(
+            name=name,
+            value=torch.zeros_like(value),
+            value_dtype=value_dtype,
+            sparse=sparse,
+            batch_size=batch_size,
+        )
+
+    def compute(self, s) -> Union[torch.Tensor, float, int]:
+        # This feature needs the per-synapse spikes, so build them from s. The
+        # mask is connectivity, shared by the batch: a synapse is active when its
+        # pre-synaptic neuron spiked in any sample.
+        conn_spikes = (
+            s.view(s.size(0), -1, 1)
+            .expand(s.size(0), s.size(1), self.value.size(-1))
+            .any(0)
+        )
+
+        # Update the spike buffer
+        if self.start_counter == False or conn_spikes.sum() > 0:
+            self.start_counter = True
+            self.spike_buffer[:, self.counter % self.spike_buffer.shape[1]] = (
+                conn_spikes.flatten()
+            )
+            self.counter += 1
+
+        # Update the masks
+        if self.counter % self.spike_buffer.shape[1] == 0:
+            with torch.no_grad():
+                ann_decision = self.ann(self.spike_buffer.to(self.value_dtype))
+            self.mask += (
+                ann_decision.view(self.mask.shape) * self.const_update_rate
+            )  # update mask with learning rate fraction
+            self.mask += self.const_decay  # spontaneous activate synapses
+            self.mask = torch.clamp(self.mask, -1, 1)  # cap the mask
+
+            self.value = (self.mask > 0).to(self.value_dtype)
+            if self.sparse:
+                self.value = self.value.to_sparse()
+
+        return self.value
+
+    def reset_state_variables(
+        self,
+    ):
+        super().reset_state_variables()
+        self.spike_buffer = torch.zeros_like(self.spike_buffer)
+        self.counter = 0
+        self.start_counter = False
+        self.value = self.init_value.clone().detach()  # initial mask
+
+    # The state besides ``value``, saved in the state_dict by MulticompartmentConnection
+    # (``feature.<name>.<key>``).
     def extra_state_tensors(self) -> dict:
         return {
             "mask": self.mask,
@@ -1235,10 +1331,7 @@ class _AdaptationState:
             self.start_counter = bool(tensors["start_counter"])
 
 
-class AdaptationBaseSynapsHistory(_AdaptationState, AbstractFeature):
-    # Value evolves with the spike history every step; never cacheable.
-    is_static = False
-
+class AdaptationBaseSynapsHistory(_Adaptation):
     def __init__(
         self,
         name: str,
@@ -1255,111 +1348,27 @@ class AdaptationBaseSynapsHistory(_AdaptationState, AbstractFeature):
         The ANN will be use on each synaps to messure the previous activity of the neuron and descide to close or open connection.
 
         :param name: Name of the feature
-        :param ann_values: Values to be use to build an ANN that will adapt the connectivity of the layer.
         :param value: Values to be use to build an initial mask for the synapses.
+        :param value_dtype: Data type for :code:`value` tensor
+        :param ann_values: Values to be use to build an ANN that will adapt the connectivity of the layer.
         :param const_update_rate: The mask upatate rate of the ANN decision.
         :param const_decay: The spontaneous activation of the synapses.
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
         """
-
-        self.value_dtype = value_dtype
-        value = value.to(self.value_dtype)
-
-        # Define the ANN
-        class ANN(nn.Module):
-            def __init__(self, input_size, hidden_size, output_size):
-                super(ANN, self).__init__()
-                self.fc1 = nn.Linear(input_size, hidden_size, bias=False)
-                self.fc2 = nn.Linear(hidden_size, output_size, bias=False)
-
-            def forward(self, x):
-                x = torch.relu(self.fc1(x))
-                x = torch.tanh(self.fc2(x))  # MUST HAVE output between -1 and 1
-                return x
-
-        self.init_value = value.clone().detach()  # initial mask
-        self.mask = value  # final decision of the ANN
-        value = torch.zeros_like(value)  # initial mask
-        self.ann = ANN(ann_values[0].shape[0], ann_values[0].shape[1], 1)
-
-        # load weights from ann_values
-        with torch.no_grad():
-            self.ann.fc1.weight.data = ann_values[0]
-            self.ann.fc2.weight.data = ann_values[1]
-        self.ann.to(ann_values[0].device)
-
-        self.spike_buffer = torch.zeros(
-            (value.numel(), ann_values[0].shape[1]),
-            device=ann_values[0].device,
-            dtype=torch.bool,
-        )
-        self.counter = 0
-        self.start_counter = False
-        self.const_update_rate = const_update_rate
-        self.const_decay = const_decay
-
         super().__init__(
-            name=name,
-            value=value,
-            value_dtype=self.value_dtype,
-            sparse=sparse,
-            batch_size=batch_size,
+            name,
+            value,
+            value_dtype,
+            ann_values,
+            const_update_rate,
+            const_decay,
+            sparse,
+            batch_size,
         )
 
-    def compute(self, s) -> Union[torch.Tensor, float, int]:
-        # This feature needs the per-synapse spikes, so build them from s. The
-        # mask is connectivity, shared by the batch: a synapse is active when its
-        # pre-synaptic neuron spiked in any sample.
-        conn_spikes = (
-            s.view(s.size(0), -1, 1)
-            .expand(s.size(0), s.size(1), self.value.size(-1))
-            .any(0)
-        )
 
-        # Update the spike buffer
-        if self.start_counter == False or conn_spikes.sum() > 0:
-            self.start_counter = True
-            if self.sparse:
-                flat_conn_spikes = conn_spikes.to_dense().flatten()
-            else:
-                flat_conn_spikes = conn_spikes.flatten()
-            self.spike_buffer[:, self.counter % self.spike_buffer.shape[1]] = (
-                flat_conn_spikes
-            )
-            self.counter += 1
-
-        # Update the masks
-        if self.counter % self.spike_buffer.shape[1] == 0:
-            with torch.no_grad():
-                ann_decision = self.ann(self.spike_buffer.to(self.value_dtype))
-            self.mask += (
-                ann_decision.view(self.mask.shape) * self.const_update_rate
-            )  # update mask with learning rate fraction
-            self.mask += self.const_decay  # spontaneous activate synapses
-            self.mask = torch.clamp(self.mask, -1, 1)  # cap the mask
-
-            # self.mask = torch.clamp(self.mask, -1, 1)
-            self.value = (self.mask > 0).to(self.value_dtype)
-            if self.sparse:
-                self.value = self.value.to_sparse()
-
-        return self.value
-
-    def reset_state_variables(
-        self,
-    ):
-        super().reset_state_variables()
-        self.spike_buffer = torch.zeros_like(self.spike_buffer)
-        self.counter = 0
-        self.start_counter = False
-        self.value = self.init_value.clone().detach()  # initial mask
-
-
-class AdaptationBaseOtherSynaps(_AdaptationState, AbstractFeature):
-    # Value evolves with the spike history every step; never cacheable.
-    is_static = False
-
+class AdaptationBaseOtherSynaps(_Adaptation):
     def __init__(
         self,
         name: str,
@@ -1376,105 +1385,24 @@ class AdaptationBaseOtherSynaps(_AdaptationState, AbstractFeature):
         The ANN will be use on each synaps to messure the previous activity of the neuron and descide to close or open connection.
 
         :param name: Name of the feature
-        :param ann_values: Values to be use to build an ANN that will adapt the connectivity of the layer.
         :param value: Values to be use to build an initial mask for the synapses.
         :param value_dtype: Data type for :code:`value` tensor
+        :param ann_values: Values to be use to build an ANN that will adapt the connectivity of the layer.
         :param const_update_rate: The mask upatate rate of the ANN decision.
         :param const_decay: The spontaneous activation of the synapses.
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
         """
-        self.value_dtype = value_dtype
-        value = value.to(self.value_dtype)
-
-        # Define the ANN
-        class ANN(nn.Module):
-            def __init__(self, input_size, hidden_size, output_size):
-                super(ANN, self).__init__()
-                self.fc1 = nn.Linear(input_size, hidden_size, bias=False)
-                self.fc2 = nn.Linear(hidden_size, output_size, bias=False)
-
-            def forward(self, x):
-                x = torch.relu(self.fc1(x))
-                x = torch.tanh(self.fc2(x))  # MUST HAVE output between -1 and 1
-                return x
-
-        self.init_value = value.clone().detach()  # initial mask
-        self.mask = value  # final decision of the ANN
-        value = torch.zeros_like(value)  # initial mask
-        self.ann = ANN(ann_values[0].shape[0], ann_values[0].shape[1], 1)
-
-        # load weights from ann_values
-        with torch.no_grad():
-            self.ann.fc1.weight.data = ann_values[0]
-            self.ann.fc2.weight.data = ann_values[1]
-        self.ann.to(ann_values[0].device)
-
-        self.spike_buffer = torch.zeros(
-            (value.numel(), ann_values[0].shape[1]),
-            device=ann_values[0].device,
-            dtype=torch.bool,
-        )
-        self.counter = 0
-        self.start_counter = False
-        self.const_update_rate = const_update_rate
-        self.const_decay = const_decay
-
         super().__init__(
-            name=name,
-            value=value,
-            value_dtype=self.value_dtype,
-            sparse=sparse,
-            batch_size=batch_size,
+            name,
+            value,
+            value_dtype,
+            ann_values,
+            const_update_rate,
+            const_decay,
+            sparse,
+            batch_size,
         )
-
-    def compute(self, s) -> Union[torch.Tensor, float, int]:
-        # This feature needs the per-synapse spikes, so build them from s. The
-        # mask is connectivity, shared by the batch: a synapse is active when its
-        # pre-synaptic neuron spiked in any sample.
-        conn_spikes = (
-            s.view(s.size(0), -1, 1)
-            .expand(s.size(0), s.size(1), self.value.size(-1))
-            .any(0)
-        )
-
-        # Update the spike buffer
-        if self.start_counter == False or conn_spikes.sum() > 0:
-            self.start_counter = True
-            if self.sparse:
-                flat_conn_spikes = conn_spikes.to_dense().flatten()
-            else:
-                flat_conn_spikes = conn_spikes.flatten()
-            self.spike_buffer[:, self.counter % self.spike_buffer.shape[1]] = (
-                flat_conn_spikes
-            )
-            self.counter += 1
-
-        # Update the masks
-        if self.counter % self.spike_buffer.shape[1] == 0:
-            with torch.no_grad():
-                ann_decision = self.ann(self.spike_buffer.to(self.value_dtype))
-            self.mask += (
-                ann_decision.view(self.mask.shape) * self.const_update_rate
-            )  # update mask with learning rate fraction
-            self.mask += self.const_decay  # spontaneous activate synapses
-            self.mask = torch.clamp(self.mask, -1, 1)  # cap the mask
-
-            # self.mask = torch.clamp(self.mask, -1, 1)
-            self.value = (self.mask > 0).to(self.value_dtype)
-            if self.sparse:
-                self.value = self.value.to_sparse()
-
-        return self.value
-
-    def reset_state_variables(
-        self,
-    ):
-        super().reset_state_variables()
-        self.spike_buffer = torch.zeros_like(self.spike_buffer)
-        self.counter = 0
-        self.start_counter = False
-        self.value = self.init_value.clone().detach()  # initial mask
 
 
 ### Sub Features ###
