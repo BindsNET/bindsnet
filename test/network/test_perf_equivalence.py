@@ -1250,3 +1250,70 @@ class TestMccMstdpBatched:
         assert run.returncode == 0, run.stderr
         ratio = float(run.stdout)
         assert ratio <= 1.2, f"rounding error {ratio:.2f} times the old rule's"
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="needs a GPU"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("tc_c", [0.0, 5.0, float("inf"), "per target neuron"])
+@pytest.mark.parametrize("reward", ["number", "0-d", "0-d, there", "sample", "target"])
+def test_mcc_rmax_step_is_the_plain_formula(reward, tc_c, batch, device):
+    """The step of ``MCC_learning.Rmax`` puts the factor ``nu * reward`` into the sum and
+    works out the spikes minus their expected number in one call. Here against the plain
+    formula, up to rounding; ``test_same_as_the_old_rule`` in ``test_rule_rmax.py`` pins
+    the bits for one sample on a CPU.
+
+    Caught: the reward left out of the sum; the first sample counted for all; the
+    expected number of spikes added instead of subtracted; every neuron treated as one
+    with an infinite ``tc_c`` as soon as one has it.
+    """
+    g = torch.Generator().manual_seed(8)
+    if tc_c == "per target neuron":
+        tc_c = torch.tensor([0.0, 5.0, float("inf"), 5.0, 0.0, float("inf"), 2.0])
+    net = Network(dt=1.0, batch_size=batch)
+    net.add_layer(Input(n=12, traces=True, traces_additive=True), "in")
+    net.add_layer(SRM0Nodes(n=7), "out")
+    w = torch.rand(12, 7, generator=g)
+    rates, tc_e = (1e-2, 1e-2), 25.0
+    rule = dict(learning_rule=MCC_learning.Rmax, nu=rates, tc_c=tc_c, tc_e_trace=tc_e)
+    conn = MulticompartmentConnection(
+        net.layers["in"], net.layers["out"], "cpu", [Weight("w", w.clone(), **rule)]
+    )
+    net.add_connection(conn, "in", "out")
+    net.to(device)
+    given = {
+        "number": 0.7,
+        "0-d": torch.tensor(0.7),
+        "0-d, there": torch.tensor(0.7, device=device),
+        "sample": torch.rand(batch, 1, 1, generator=g).to(device),
+        "target": torch.rand(7, generator=g).to(device),
+    }[reward]
+    w, start = w.to(device), w.to(device)
+    trace = torch.zeros(batch, 12, 7, device=device)
+    for _ in range(20):
+        x = torch.rand(batch, 12, generator=g).to(device)
+        p = torch.rand(batch, 7, generator=g).to(device) * (torch.arange(7) > 0).to(
+            device
+        )
+        s = torch.rand(batch, 7, generator=g).to(device) < p
+        conn.source.x, conn.target.s_prob, conn.target.s = x, p, s
+        conn.compute(torch.zeros(batch, 12, dtype=torch.bool, device=device))
+        conn.update(learning=True, reward=given)
+
+        expected = p / (1.0 + torch.as_tensor(tc_c, device=device) * p)
+        expected[p == 0] = 0.0
+        post = s.float() - expected
+        trace = trace * (1 - 1.0 / tc_e) + x.unsqueeze(2) * post.unsqueeze(1)
+        w = w + (rates[0] * given * trace).sum(0)
+        assert torch.allclose(conn.pipeline[0].value, w, rtol=1e-6, atol=2e-7)
+    assert (w - start).abs().max() > 1e-3

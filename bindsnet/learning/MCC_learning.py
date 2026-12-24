@@ -1294,16 +1294,18 @@ class Rmax(MCC_LearningRule):
             neuron by itself.
         """
         c, shape, f = self.connection, self.connection.topology, self.feature
-        x_pre, p = c.delivered_trace(), c.post("s_prob")
+        x_pre, s, p = c.delivered_trace(), c.post("s"), c.post("s_prob")
+        stored = f.stored
         self._update_constants()
-        reward = _fit_reward(kwargs["reward"], shape, f.stored, len(x_pre))
+        reward = _fit_reward(kwargs["reward"], shape, stored, len(x_pre))
 
-        expected = p / (1.0 + self._ratio * p)
+        below = (self._ratio * p).add_(1.0)
         if self._hebbian:  # inf * 0 is not a number; the limit is 0
-            expected.masked_fill_(p == 0, 0.0)
-        post = c.post("s") - expected
+            post = s - (p / below).masked_fill_(p == 0, 0.0)
+        else:
+            post = torch.addcdiv(s, p, below, value=-1.0)
 
-        form = shape.param_shape if f.stored is None else f.entries.shape
+        form = shape.param_shape if stored is None else f.entries.shape
         size, trace = (len(x_pre), *form), self.eligibility_trace
         if trace is None or trace.shape != size:
             # The first step, another batch size, or other stored weights.
@@ -1314,23 +1316,32 @@ class Rmax(MCC_LearningRule):
         if isinstance(decay, torch.Tensor):  # one per target neuron
             trace.mul_(decay)
             decay = 1.0
-        shape.add_to_trace_(trace, decay, x_pre, post, f.stored)
+        shape.add_to_trace_(trace, decay, x_pre, post, stored)
 
-        f.entries.add_(self._change(reward, len(form)))
+        self._add_rewarded(reward, len(form))
         super().update(**kwargs)
 
-    def _change(self, reward, n_dims: int) -> torch.Tensor:
-        # ``nu[0] * reward * trace``, reduced over the batch.
-        trace, rate = self.eligibility_trace, self.learning_rate(0)
+    def _add_rewarded(self, reward, n_dims: int) -> None:
+        # ``w += nu[0] * reward * trace``, reduced over the batch.
+        w, trace = self.feature.entries, self.eligibility_trace
+        rate = self.learning_rate(0)
         batched = isinstance(reward, torch.Tensor) and reward.dim() > n_dims
         several = batched and len(reward) > 1
-        if len(trace) > 1 and self.reduction in DEFAULT_REDUCTIONS:
-            # The batch first, so that only one tensor of the size of the weights is made.
+        # The batch first and the factor inside the sum, so that at most one tensor of the
+        # size of the weights is made. One sample on a CPU takes the plain order at the
+        # end, which gives ``learning.Rmax`` bit for bit.
+        if self.reduction in DEFAULT_REDUCTIONS and (len(trace) > 1 or trace.is_cuda):
             if not several:
-                reward = reward[0] if batched else reward
-                return trace.sum(0).mul_(rate * reward)
+                factor = rate * (reward[0] if batched else reward)
+                total = trace[0] if len(trace) == 1 else trace.sum(0)
+                if factor.dim() == 0 and factor.device.type == "cpu":
+                    w.add_(total, alpha=factor.item())
+                else:
+                    w.add_(total * factor)
+                return
             if one_per_sample(reward, n_dims):
                 change = reward.view(1, -1).to(trace) @ trace.flatten(1)
-                return change.view(trace.shape[1:]).mul_(rate)
+                w.add_(change.view(trace.shape[1:]).mul_(rate))
+                return
         change = self.connection.topology.rewarded(rate, reward, trace)
-        return reduce_batch(self.reduction, change)
+        w.add_(reduce_batch(self.reduction, change))
