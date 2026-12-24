@@ -10,7 +10,7 @@ import torch
 
 from bindsnet.learning import MCC_learning as M
 from bindsnet.learning import learning
-from bindsnet.network import Network
+from bindsnet.network import Network, topology
 from bindsnet.network import topology_features as tf
 from bindsnet.network.nodes import CSRMNodes, Input, LIFNodes, SRM0Nodes
 from bindsnet.network.shapes import Conv
@@ -97,19 +97,21 @@ def test_assigning_the_value_of_a_rule_writes_into_the_weights():
     assert conn.w is held and torch.equal(conn.w, new * 2)
 
 
-def test_a_rule_of_your_own_may_give_a_plain_number_as_rate():
+@pytest.mark.parametrize("sparse", [False, True])
+def test_a_rule_of_your_own_may_give_a_plain_number_as_rate(sparse):
     class PreOnly(M.MCC_LearningRule):
         def update(self, **kwargs):
             c = self.connection
             self.add(c.pre("s"), c.post("x"), 0.5, -1.0)
             super().update(**kwargs)
 
-    conn = _connect(tf.Weight("w", torch.ones(FORM), learning_rule=PreOnly, nu=0.1))
+    rule = dict(learning_rule=PreOnly, nu=0.1)
+    conn = _connect(tf.Weight("w", torch.ones(FORM), sparse=sparse, **rule))
     _activity(conn)
     conn.update(learning=True)
     change = 0.5 * conn.source.s[0].float()[:, None] * conn.target.x[0]
     assert change.any()
-    torch.testing.assert_close(conn.w, 1 - change)
+    torch.testing.assert_close(conn.w.to_dense(), 1 - change)
 
 
 @pytest.mark.parametrize("signs", [False, True])
@@ -308,6 +310,19 @@ def test_the_rates_of_a_rule_built_without_any():
     conn, value = _connect(tf.Weight("w", torch.ones(FORM))), torch.ones(FORM)
     rule = M.PostPre(conn, feature_value=value)
     torch.testing.assert_close(torch.as_tensor(rule.nu), torch.tensor([0.2, 0.1]))
+
+
+def test_a_rule_of_your_own_need_not_pass_its_feature_on():
+    class Own(M.MCC_LearningRule):
+        def __init__(self, connection, feature_value, feature=None, **kwargs):
+            super().__init__(connection, feature_value, **kwargs)
+
+        def update(self, **kwargs):
+            pass
+
+    weight = tf.Weight("w", torch.ones(FORM), learning_rule=Own, nu=0.1)
+    conn = _connect(weight)
+    assert conn.update_rule.feature is weight
 
 
 def test_one_factor_in_a_list_scales_both_rates():
@@ -550,6 +565,17 @@ def test_one_number_for_all_weights():
             build(0.5, update_rule=M.PostPre, nu=0.1)
 
 
+@pytest.mark.parametrize("limits", [{}, dict(wmin=0.0, wmax=1.0)])
+@pytest.mark.parametrize("build", [Connection, MCC_Connection])
+def test_weights_without_limits_are_those_of_the_caller(build, limits):
+    """As in ``Connection``: only limits make a copy."""
+    w = _uniform(*FORM)
+    conn = build(*_layers(), w=w, **limits)
+    with torch.no_grad():
+        conn.w.fill_(0.5)
+    assert bool((w == 0.5).all()) == (not limits)
+
+
 def test_a_numpy_array_as_norm():
     want = 1.0 + np.arange(N_OUT)
     conn = MCC_Connection(*_layers(), w=_uniform(*FORM), norm=want)
@@ -670,6 +696,42 @@ def test_a_sparse_matrix_with_a_place_twice_is_added_up():
     assert conn.w._nnz() == 2  # one number per weight, which learns once
     s = torch.ones(1, N_IN, dtype=torch.bool)
     assert torch.equal(conn.compute(s)[0], want.sum(0))
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+def test_a_sparse_weight_too_large_for_a_full_matrix(monkeypatch, batch):
+    """``test_shape_dense.py`` measures its memory, with several samples."""
+    monkeypatch.setattr(topology, "LARGEST_DENSE", 0)
+    w = _uniform(*FORM) * (_uniform(*FORM, seed=1) < 0.5)
+    conn = _connect(tf.Weight("w", w.clone(), sparse=True))
+    s = _uniform(batch, N_IN, seed=2) < 0.5
+    torch.testing.assert_close(conn.compute(s), s.float() @ w)
+
+
+@pytest.mark.parametrize("rule", ["MSTDPET", "Rmax"])
+def test_a_full_matrix_in_place_of_a_sparse_value(rule):
+    """The rule starts afresh with it. (The first change of ``MSTDPET`` is 0.)"""
+    options = dict(learning_rule=getattr(M, rule), nu=0.1, sparse=True)
+    weight = tf.Weight("w", _uniform(*FORM), **options)
+    source = Input(N_IN, traces=True, traces_additive=True, tc_trace=10.0)
+    conn = _connect(weight, layers=(source, SRM0Nodes(N_OUT, traces=True)))
+    for step in range(6):
+        if step == 2:
+            before = weight.value = weight.value.to_dense()
+            before = before.clone()
+        _activity(conn, seed=step)
+        conn.target.s_prob = _uniform(1, N_OUT, seed=step + 50)
+        conn.compute(conn.source.s)
+        conn.update(learning=True, reward=1.0)
+    assert weight.value.isfinite().all() and not torch.equal(weight.value, before)
+
+
+def test_the_places_of_sparse_weights_can_be_read():
+    """Torch gives them only of a matrix that is marked as sorted, without doubles."""
+    w = _uniform(*FORM) * (_uniform(*FORM, seed=1) < 0.5)
+    conn = _connect(tf.Weight("w", w.clone(), sparse=True))
+    assert torch.equal(conn.w.indices(), w.nonzero().t())
+    assert torch.equal(conn.w.values(), w[w != 0])
 
 
 def test_a_connection_of_0_3_5_with_a_linked_feature():
@@ -835,6 +897,27 @@ def test_an_old_file_without_limits_leaves_the_present_ones():
     assert (float(new.wmin), float(new.wmax)) == (-3.0, 3.0)
 
 
+def test_a_linked_feature_of_0_3_5_learns_with_its_parent():
+    """There each of the two rules held the value; only the parent's may learn."""
+
+    def build():
+        weight = tf.Weight("w", _uniform(*FORM), range=[0.0, 1.0], **PAIR)
+        return _connect(weight, tf.Weight("v", parent_feature=weight))
+
+    conn, before = build(), build()
+    for f in before.pipeline:
+        f.learning_rule.feature = M._BareValue(f.value, (0.0, 1.0))
+    state = {k: v for k, v in vars(before).items() if k != "topology"}
+    old = MulticompartmentConnection.__new__(MulticompartmentConnection)
+    old.__setstate__({**state, "sparse_compute": False})
+    for c in (conn, old):
+        _activity(c)
+        c.update(learning=True)
+    assert not torch.equal(conn.w, _uniform(*FORM))
+    assert torch.equal(old.w, conn.w)
+    assert old.pipeline[1].learning_rule.feature is None
+
+
 def test_a_connection_of_0_3_5_without_a_rule_has_no_limits():
     conn = _connect(tf.Weight("w", _uniform(*FORM)))
     del conn.pipeline[0].range
@@ -989,6 +1072,25 @@ def test_weights_are_normalized_when_asked(frequency):
     conn.w = w
     conn.normalize()
     assert is_normal() == (frequency == "sample")
+
+
+def test_a_reset_reads_the_features_again():
+    """A function of your own may give something else after it."""
+    factor, d = [1.0], _uniform(*FORM)
+    feature = tf.Degradation("d", d, degrade_function=lambda x: x * factor[0])
+    conn, s = _connect(feature), _spikes(1)[0]
+    first = conn.compute(s).clone()
+    factor[0] = 2.0
+    conn.reset_state_variables()
+    torch.testing.assert_close(conn.compute(s), first - d.sum(0))
+
+
+def test_parts_without_a_connection():
+    """A shape without layers says so, and a feature may be reset."""
+    assert Conv(3).source is None and Conv(3).target is None
+    weight = tf.Weight("w", _uniform(*FORM))
+    weight.reset_state_variables()
+    assert torch.equal(weight.value, _uniform(*FORM))
 
 
 def test_a_sub_feature_runs_at_every_step():
