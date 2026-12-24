@@ -1330,8 +1330,7 @@ def test_mcc_weight_dependent_step_is_the_plain_formula(dtype, limits, rates):
     one sample and for several, in turns.
 
     Caught: one memory for both terms; the difference to a limit in double precision
-    rounded to the type of the weights; a limit rounded to single precision for weights in
-    double; memory of the first type or size kept for another.
+    rounded to the type of the weights; the sign of the term that raises a weight.
     """
     g = torch.Generator().manual_seed(4)
     n_in, n_out = 30, 20

@@ -801,24 +801,26 @@ class WeightDependentPostPre(MCC_LearningRule):
                 for x in (low, high)
             )
         rate_pre, rate_post = self.learning_rate(0), self.learning_rate(1)
+        # Both terms are subtracted: the one that raises a weight has the sign of
+        # ``w - w_max``. So the room to either end is made in one operation.
         down = up = None
         if self._on(0, rate_pre):
-            down = self._term("down", c.pre("s"), c.post("x"), rate_pre, w, low)
+            down = self._term("down", c.pre("s"), c.post("x"), rate_pre, low)
         if self._on(1, rate_post):
-            up = self._term("up", c.pre("x"), c.post("s"), rate_post, high, w)
+            up = self._term("up", c.pre("x"), c.post("s"), rate_post, high)
         if up is not None and down is not None:
-            w.add_(up.sub_(down))
+            w.sub_(up.add_(down))
         elif up is not None:
-            w.add_(up)
+            w.sub_(up)
         elif down is not None:
             w.sub_(down)
         super().update(**kwargs)
 
-    def _term(self, name: str, pre, post, rate, a, b) -> torch.Tensor:
-        # ``rate * corr(pre, post) * (a - b)``, summed over the batch.
+    def _term(self, name: str, pre, post, rate, end) -> torch.Tensor:
+        # ``rate * corr(pre, post) * (w - end)``, summed over the batch.
         shape, f = self.connection.topology, self.feature
         w, stored, for_corr, for_term = f.entries, f.stored, None, None
-        given = [x for x in (pre, post, rate, a, b) if isinstance(x, torch.Tensor)]
+        given = [x for x in (w, end, rate, pre, post) if isinstance(x, torch.Tensor)]
         # A GPU keeps freed memory by itself, and autograd needs the results it saw.
         if w.device.type == "cpu" and not (
             torch.is_grad_enabled() and any(x.requires_grad for x in given)
@@ -826,16 +828,12 @@ class WeightDependentPostPre(MCC_LearningRule):
             sums = stored is None and self.reduction in DEFAULT_REDUCTIONS
             if shape.fills_out and sums:
                 for_corr = self._memory("corr", shape.param_shape, pre.dtype)
-            if torch.result_type(a, b) == w.dtype:
+            if torch.result_type(w, end) == w.dtype:
                 for_term = self._memory(name, w.shape, w.dtype)
         else:
             self._kept = None
         corr = shape.corr_sum(pre, post, self.reduction, stored, for_corr)
-        if for_term is None:
-            return _times(corr.mul_(rate), a - b)
-        # A number as a tensor without dimensions, which leaves the type to the weights.
-        a = a if isinstance(a, torch.Tensor) else torch.tensor(a, dtype=torch.float64)
-        return _times(corr.mul_(rate), torch.sub(a, b, out=for_term))
+        return _times(corr.mul_(rate), torch.sub(w, end, out=for_term))
 
     _kept = None  # see _memory
 
