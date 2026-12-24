@@ -67,8 +67,8 @@ of the rate of decay of synapse weights to zero. By default, parameter updates a
 the batch dimension, and there is no weight decay.
 
 Other supported learning rules include :code:`Hebbian`, :code:`WeightDependentPostPre`,
-:code:`MSTDP` (reward-modulated STDP), and :code:`MSTDPET` (reward-modulated STDP with
-eligibility traces).
+:code:`MSTDP` (reward-modulated STDP), :code:`MSTDPET` (reward-modulated STDP with
+eligibility traces), :code:`Rmax` (a reward rule for stochastic neurons), and :code:`DiehlAndCook`.
 
 Custom learning rules can be implemented by subclassing :code:`bindsnet.learning.LearningRule`
 and providing implementations for the types of :code:`AbstractConnection` objects intended to be used.
@@ -77,8 +77,10 @@ of a private method, :code:`_connection_update`, whereas the :code:`Conv2dConnec
 uses the :code:`_conv2d_connection_update` version.
 
 If using a MulticompartmentConnection, you can add a learning rule to a specific feature. The rules
-:code:`NoOp`, :code:`PostPre`, :code:`Hebbian`, :code:`DiehlAndCook`, :code:`MSTDP` and :code:`MSTDPET` are in
-bindsnet.learning.MCC_learning. To write your own, subclass :code:`MCC_LearningRule` in that module; the end of
+:code:`NoOp`, :code:`PostPre`, :code:`WeightDependentPostPre`, :code:`Hebbian`, :code:`DiehlAndCook`, :code:`MSTDP`,
+:code:`MSTDPET` and :code:`Rmax` are in bindsnet.learning.MCC_learning. Each of the two rates in :code:`nu` may be a
+tensor with one rate per weight, and :code:`network.scale_learning_rates(0.99)` lowers the rates of all these rules
+during training. To write your own, subclass :code:`MCC_LearningRule` in that module; the end of
 :code:`bindsnet/learning/README.md` shows how. Below is an example of how to apply a PostPre learning rule to a weight function.
 Note that the bias does not have a learning rule, so it will remain static.
 

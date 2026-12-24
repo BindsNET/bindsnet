@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "Rmax for MulticompartmentConnection",
+  "reason": "scale_nu renamed to scale_learning_rates, on a rule and on the network",
   "date": "2026-12-23",
-  "commit": "ac2089b",
+  "commit": "45aa4a3",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -111,6 +111,11 @@
    "date": "2026-12-23",
    "commit": "ac2089b",
    "reason": "Rmax for MulticompartmentConnection"
+  },
+  {
+   "date": "2026-12-23",
+   "commit": "45aa4a3",
+   "reason": "scale_nu renamed to scale_learning_rates, on a rule and on the network"
   }
  ],
  "surface": {
@@ -280,7 +285,7 @@
   "bindsnet.learning.MCC_learning.MCC_LearningRule.learning_rate": "(self, i)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.load_state_tensors": "(self, tensors)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.reset_state_variables": "(self)",
-  "bindsnet.learning.MCC_learning.MCC_LearningRule.scale_nu": "(self, factor)",
+  "bindsnet.learning.MCC_learning.MCC_LearningRule.scale_learning_rates": "(self, factor)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.state_tensors": "(self)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.MSTDP": "(connection, *args, tc_plus=20.0, tc_minus=20.0, zero_lag=False, average_update=0, continues_update=False, **kwargs)",
@@ -289,7 +294,7 @@
   "bindsnet.learning.MCC_learning.MSTDPET": "(connection, *args, tc_plus=20.0, tc_minus=20.0, tc_e_trace=25.0, zero_lag=False, average_update=0, continues_update=False, **kwargs)",
   "bindsnet.learning.MCC_learning.MSTDPET.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.NoOp": "(connection=None, feature_value=None, decay=0.0, feature=None, **kwargs)",
-  "bindsnet.learning.MCC_learning.NoOp.scale_nu": "(self, factor)",
+  "bindsnet.learning.MCC_learning.NoOp.scale_learning_rates": "(self, factor)",
   "bindsnet.learning.MCC_learning.NoOp.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.PostPre": "(connection, *args, average_update=0, continues_update=False, **kwargs)",
   "bindsnet.learning.MCC_learning.PostPre.update": "(self, **kwargs)",
@@ -339,7 +344,7 @@
   "bindsnet.network.network.Network.reset_state_variables": "(self)",
   "bindsnet.network.network.Network.run": "(self, inputs, time, one_step=False, **kwargs)",
   "bindsnet.network.network.Network.save": "(self, file_name)",
-  "bindsnet.network.network.Network.scale_nu": "(self, factor)",
+  "bindsnet.network.network.Network.scale_learning_rates": "(self, factor)",
   "bindsnet.network.network.Network.train": "(self, mode=True)",
   "bindsnet.network.network.load": "(file_name, map_location='cpu', learning=None, weights_only=False)",
   "bindsnet.network.nodes.AbstractInput": "()",

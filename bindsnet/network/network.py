@@ -526,13 +526,13 @@ class Network(torch.nn.Module):
         for monitor in self.monitors:
             self.monitors[monitor].reset_state_variables()
 
-    def scale_nu(self, factor: Union[float, Sequence[float]]) -> None:
+    def scale_learning_rates(self, factor: Union[float, Sequence[float]]) -> None:
         # language=rst
         """
         Multiply the learning rates of the network by ``factor``: those of every learning
-        rule on a ``MulticompartmentConnection``, see ``MCC_LearningRule.scale_nu``.
-        Connections of the older classes, such as ``Connection``, are not scaled; a
-        warning names those that learn.
+        rule on a ``MulticompartmentConnection``, see
+        ``MCC_LearningRule.scale_learning_rates``. Connections of the older classes, such
+        as ``Connection``, are not scaled; a warning names those that learn.
 
         :param factor: One number, or a pair for the pre- and the post-synaptic rate.
         """
@@ -544,12 +544,12 @@ class Network(torch.nn.Module):
                 for feature in connection.pipeline:
                     rule = getattr(feature, "learning_rule", None)
                     if rule is not None:  # a sub-feature has none
-                        rule.scale_nu(factor)
+                        rule.scale_learning_rates(factor)
             elif not isinstance(connection.update_rule, NoOp):
                 left_out.append(name)
         if left_out:
             warnings.warn(
-                f"scale_nu does not change the learning rates of {left_out}: only a "
+                f"scale_learning_rates does not change the rates of {left_out}: only a "
                 "MulticompartmentConnection has them scaled"
             )
 

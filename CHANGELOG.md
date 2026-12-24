@@ -400,9 +400,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `[1, target]`. `PostPre` with one rate per weight works on dense, sparse and
   `MCC_LocalConnection` connections, where the old classes raise an error. A `nu` with
   another number of elements than two is now an error; the third was ignored before.
-- `scale_nu(factor)` on a multicompartment learning rule multiplies its learning rates, by
-  one number or by a pair `(pre, post)`. `Network.scale_nu(factor)` does so for all rules
-  on `MulticompartmentConnection`s; older connections keep their rates, with a warning.
+- `scale_learning_rates(factor)` on a multicompartment learning rule multiplies its
+  learning rates, by one number or by a pair `(pre, post)`.
+  `Network.scale_learning_rates(factor)` does so for all rules on
+  `MulticompartmentConnection`s; older connections keep their rates, with a warning.
   A reset does not undo it, and a `state_dict` holds the rates once they were scaled. See
   `bindsnet/learning/README.md` (#291).
 - A `Bias` may hold one value per target neuron.

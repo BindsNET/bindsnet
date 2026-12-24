@@ -124,7 +124,7 @@ class MCC_LearningRule(ABC):
             of the two is a number or a tensor of rates in the form of the weights, with
             1 for a dimension that shares its rates: on a dense connection ``[source,
             target]``, ``[source, 1]`` or ``[1, target]``. A tensor is copied. See
-            :meth:`scale_nu` to change the rates later.
+            :meth:`scale_learning_rates` to change the rates later.
         :param reduction: Method for reducing parameter updates along the batch
             dimension.
         :param decay: Coefficient controlling rate of decay of the weights each iteration.
@@ -183,7 +183,8 @@ class MCC_LearningRule(ABC):
 
     ### Learning rates ###
 
-    _nu_given = None  # ``nu`` from before the first ``scale_nu``; None if never scaled
+    # ``nu`` from before the first ``scale_learning_rates``; None if never scaled.
+    _nu_given = None
     _nu_used = None  # see _on
 
     @property
@@ -251,7 +252,7 @@ class MCC_LearningRule(ABC):
             kept = self._nu_used = nu, change_count(nu), nu.flatten(1).any(1).tolist()
         return kept[2][i]
 
-    def scale_nu(self, factor: Union[float, Sequence[float]]) -> None:
+    def scale_learning_rates(self, factor: Union[float, Sequence[float]]) -> None:
         # language=rst
         """
         Multiply the learning rates by ``factor``, from the next learning step on. Called
@@ -267,7 +268,8 @@ class MCC_LearningRule(ABC):
         factor = torch.as_tensor(factor, dtype=torch.float)
         if factor.shape not in ((), (1,), (2,)) or not factor.isfinite().all():
             raise ValueError(
-                f"scale_nu takes one number, or a pair (pre, post), not {factor.tolist()}"
+                "scale_learning_rates takes one number, or a pair (pre, post), not "
+                f"{factor.tolist()}"
             )
         nu = self._nu
         if self._nu_given is None:
@@ -418,8 +420,8 @@ class MCC_LearningRule(ABC):
         # language=rst
         """
         :attr:`state` as tensors, without what does not exist yet: a tensor that is
-        None, a counter that is 0. With them the learning rates, if ``scale_nu`` has
-        changed them.
+        None, a counter that is 0. With them the learning rates, if
+        ``scale_learning_rates`` has changed them.
         """
         values = {name: getattr(self, name, None) for name in self.state}
         if self._nu_given is not None:
@@ -436,7 +438,7 @@ class MCC_LearningRule(ABC):
         # language=rst
         """
         Take over a saved :attr:`state`. What was not saved starts afresh: learning rates
-        go back to what they were before ``scale_nu``.
+        go back to what they were before ``scale_learning_rates``.
         """
         # Copies first: a ``state_dict`` of this very network holds the tensors that the
         # reset clears.
@@ -552,7 +554,7 @@ class NoOp(MCC_LearningRule):
         weak = isinstance(self._feature, weakref.ref)
         return {k: v for k, v in self.__dict__.items() if k != "_feature" or not weak}
 
-    def scale_nu(self, factor) -> None:
+    def scale_learning_rates(self, factor) -> None:
         # language=rst
         """
         Nothing: this rule has no learning rate, and ``decay`` is not one.

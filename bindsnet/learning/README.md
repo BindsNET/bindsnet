@@ -131,27 +131,28 @@ nu = (1e-4, torch.linspace(0, 1e-2, target.n).view(1, -1))  # one post rate per 
 weight = Weight("w", w, range=[0, 1], learning_rule=PostPre, nu=nu)
 ```
 
-`scale_nu` multiplies the rates, from the next learning step on. To lower them a little
-after every sample:
+`scale_learning_rates` multiplies the rates, from the next learning step on. To lower them
+a little after every sample:
 
 ```python
 for sample in samples:
     network.run({"X": sample}, time=250)
     network.reset_state_variables()
-    network.scale_nu(0.99)  # or (0.99, 1.0): only the pre-synaptic rate
+    network.scale_learning_rates(0.99)  # or (0.99, 1.0): only the pre-synaptic rate
 ```
 
 - This is a tool for training. It is not a claim about what synapses do.
 - After `n` calls the rate is `0.99 ** n` times the first: about 0.37 after 100 samples
   and 0.00004 after 1,000. Choose the factor for the number of samples.
-- `network.scale_nu` changes every learning rule on a `MulticompartmentConnection`. For
-  one connection, use `conn.update_rule.scale_nu(0.99)`. Connections of the older
-  classes, such as `Connection`, are not changed, and a warning names those that learn.
+- `network.scale_learning_rates` changes every learning rule on a
+  `MulticompartmentConnection`. For one connection, use
+  `conn.update_rule.scale_learning_rates(0.99)`. Connections of the older classes, such as
+  `Connection`, are not changed, and a warning names those that learn.
 - `reset_state_variables()` does not bring the first rates back. To set a rate, assign
   it: `conn.update_rule.nu = (1e-4, 1e-2)`.
-- `state_dict()` holds the rates once `scale_nu` has changed them, so a network that
-  loads it goes on with them. A file without rates brings back those from before the first
-  `scale_nu`. Rates that were only assigned are not in the file.
+- `state_dict()` holds the rates once `scale_learning_rates` has changed them, so a network
+  that loads it goes on with them. A file without rates brings back those from before the
+  first `scale_learning_rates`. Rates that were only assigned are not in the file.
 
 ## A rule of your own on a `MulticompartmentConnection`
 
@@ -179,8 +180,9 @@ weight = Weight("w", w, range=[0, 1], learning_rule=SignedPostPre, nu=(1e-4, 1e-
   for spikes, `"x"` for the trace) in the form the shape needs.
 - `self.add(pre, post, rate, sign)` adds `sign * rate * pre * post` at every weight,
   reduced over the batch. Give it `self.nu[0]` or `self.nu[1]` as `rate`, and your rule
-  works with one rate per weight and with `scale_nu`. If your rule writes into
-  `self.feature.entries` itself, multiply by `self.learning_rate(i)`, which has their form.
+  works with one rate per weight and with `scale_learning_rates`. If your rule writes into
+  `self.feature.entries` itself, multiply by `self.learning_rate(i)`, which has their
+  form.
 - Name what your rule carries from step to step in the class attribute `state`: tensors
   and numbers. They are then set to 0 by a reset, moved with the network and saved in
   `state_dict()`. Give a number its start as a class attribute (`strength = 0.0`).

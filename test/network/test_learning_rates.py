@@ -1,4 +1,4 @@
-"""Learning rates of the multicompartment rules: one per weight, and ``scale_nu``.
+"""Learning rates of the multicompartment rules: one per weight, scale_learning_rates.
 
 Rates per weight are compared with ``shape_reference.py``, a loop over all synapses in
 double precision. Each docstring names the deliberate errors that its test was seen to
@@ -423,7 +423,7 @@ def test_rates_per_weight_match_the_old_classes(shape, rule, batch):
     assert (conns[0].w - start).abs().max() > 2e-4
 
 
-# --- scale_nu -------------------------------------------------------------------------
+# --- scale_learning_rates -------------------------------------------------------------
 
 FACTORS = {"half": 0.5, "pair": (0.5, 0.25), "off": 0.0}
 
@@ -463,7 +463,7 @@ def test_half_the_rate_is_half_the_change(
             _learn(conn, activity, reward=0.0)
             conn.w = w if stored != "sparse" else w.to_sparse()
         if factor is not None:
-            conn.update_rule.scale_nu(factor)
+            conn.update_rule.scale_learning_rates(factor)
         return _changes(conn, steps[2])
 
     # In double precision the sums are exact to about 1e-16; in float32 to 6e-8.
@@ -489,7 +489,7 @@ def test_noop_is_untouched():
     """``decay`` is not a learning rate. Caught: the decay scaled."""
     conn = _connect("dense", None, None, decay=0.1)
     w = conn.w.clone()
-    conn.update_rule.scale_nu(0.5)
+    conn.update_rule.scale_learning_rates(0.5)
     _learn(conn, next(_activity("dense", 1)))
     torch.testing.assert_close(conn.w, w * 0.9)
 
@@ -497,11 +497,13 @@ def test_noop_is_untouched():
 @pytest.mark.parametrize(
     "factor", [(1.0, 2.0, 3.0), (), float("nan"), (0.5, float("inf")), [[0.5, 0.5]]]
 )
-def test_what_scale_nu_refuses(factor):
+def test_what_scale_learning_rates_refuses(factor):
     """Before a rate changes. Caught: no check."""
     rule = _connect("dense", "PostPre", NU["PostPre"]).update_rule
-    with pytest.raises(ValueError, match="scale_nu takes one number, or a pair"):
-        rule.scale_nu(factor)
+    with pytest.raises(
+        ValueError, match="scale_learning_rates takes one number, or a pair"
+    ):
+        rule.scale_learning_rates(factor)
     torch.testing.assert_close(rule.nu, torch.tensor(NU["PostPre"]))
 
 
@@ -509,7 +511,7 @@ def test_scaling_many_times():
     """0.99 after each of 500 samples. Caught: every call starting from the first rate."""
     rule = _connect("dense", "PostPre", NU["PostPre"]).update_rule
     for _ in range(500):
-        rule.scale_nu(0.99)
+        rule.scale_learning_rates(0.99)
     want = torch.tensor(NU["PostPre"]) * 0.99**500
     torch.testing.assert_close(rule.nu, want, rtol=5e-5, atol=0)
 
@@ -559,7 +561,7 @@ def test_network_scales_every_multicompartment_rule():
     net.add_connection(learns, "b", "b")
     net.add_connection(T.Connection(b, a), "b", "a")
     with pytest.warns(UserWarning, match=r"rates of \[\('b', 'b'\)\]"):
-        net.scale_nu((0.5, 0.25))
+        net.scale_learning_rates((0.5, 0.25))
     for f in conn.pipeline:
         torch.testing.assert_close(f.learning_rule.nu, torch.tensor([0.005, 0.005]))
     assert learns.update_rule.nu.tolist() == [0.5, 0.5]
@@ -568,7 +570,7 @@ def test_network_scales_every_multicompartment_rule():
     net.add_connection(T.Connection(net.layers["b"], net.layers["a"]), "b", "a")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        net.scale_nu(0.5)
+        net.scale_learning_rates(0.5)
 
 
 def test_a_rule_that_two_features_use_is_scaled_once():
@@ -581,14 +583,14 @@ def test_a_rule_that_two_features_use_is_scaled_once():
     conn.append_pipeline(tf.Intensity("i"))
     conn.pipeline[1].link(weight)
     conn.append_pipeline(tf.Updating("u", parent_feature=weight))
-    net.scale_nu(0.5)
+    net.scale_learning_rates(0.5)
     torch.testing.assert_close(conn.update_rule.nu, torch.tensor([0.005, 0.01]))
 
 
 def test_a_reset_keeps_the_scaled_rates():
     """Caught: a reset that brings the first rates back."""
     net, conn = _network()
-    net.scale_nu(0.5)
+    net.scale_learning_rates(0.5)
     net.reset_state_variables()
     torch.testing.assert_close(conn.update_rule.nu, torch.tensor([0.005, 0.01]))
 
@@ -607,7 +609,7 @@ def test_saving_keeps_the_scaled_rates(rule, nu):
     net, conn = _network(rule, nu)
     assert not any("nu" in key.split(".") for key in net.state_dict())
     _run(net)
-    net.scale_nu((0.5, 0.25))
+    net.scale_learning_rates((0.5, 0.25))
     loaded, twin = _network(rule, nu)
     loaded.load_state_dict(net.state_dict())
     assert torch.equal(twin.update_rule.nu, conn.update_rule.nu)
@@ -634,8 +636,8 @@ def test_a_file_without_rates_brings_the_first_ones_back(nu):
     """
     net, conn = _network(nu=nu)
     first, unscaled = conn.update_rule.nu.clone(), copy.deepcopy(net.state_dict())
-    net.scale_nu(0.5)
-    net.scale_nu(0.5)
+    net.scale_learning_rates(0.5)
+    net.scale_learning_rates(0.5)
     scaled = copy.deepcopy(net.state_dict())
     net.load_state_dict(unscaled)
     assert torch.equal(conn.update_rule.nu, first)
@@ -650,7 +652,7 @@ def test_rates_of_another_rule_are_not_taken():
     """A network with another rule, or none, takes only the weights of a file. Caught: a
     key that does not name the rule."""
     net, conn = _network("PostPre")
-    net.scale_nu(0.5)
+    net.scale_learning_rates(0.5)
     for rule in ("Hebbian", "MSTDP", M.NoOp):
         other, twin = _network(rule, (0.3, 0.4))
         other.load_state_dict(net.state_dict())
@@ -672,12 +674,12 @@ def test_scaled_rates_move_with_the_network(rule, nu):
     net, conn = _network(rule, nu)
     first = conn.update_rule.nu.clone()
     unscaled = copy.deepcopy(net.state_dict())
-    net.scale_nu(0.5)
+    net.scale_learning_rates(0.5)
     net.to("cuda")
     home = "cpu" if nu is None else "cuda"
     assert conn.update_rule.nu.device.type == home
     _run(net)
-    net.scale_nu(0.5)
+    net.scale_learning_rates(0.5)
     buffer = io.BytesIO()
     torch.save(net.state_dict(), buffer)
     buffer.seek(0)
@@ -697,7 +699,7 @@ def test_rates_keep_their_type(nu):
     """``net.double()`` changes the weights only, as for every tensor of a rule. Caught:
     rates in the type of the weights."""
     net, conn = _network(nu=nu)
-    net.scale_nu(0.5)
+    net.scale_learning_rates(0.5)
     net.double()
     assert conn.w.dtype == torch.float64
     assert conn.update_rule.nu.dtype == torch.float32
@@ -705,7 +707,7 @@ def test_rates_keep_their_type(nu):
 
 def test_a_rule_of_the_users_own():
     """A rule that hands ``self.nu`` to ``add`` works with rates per weight and
-    ``scale_nu`` without a change, also on a sparse weight.
+    ``scale_learning_rates`` without a change, also on a sparse weight.
 
     Caught: ``add`` that takes only numbers.
     """
@@ -722,7 +724,7 @@ def test_a_rule_of_the_users_own():
         b = _connect("dense", "PostPre", (0.0, nu[1]), stored)
         start = a.w.to_dense().clone()
         for conn, activity in itertools.product((a, b), _activity("dense", 3)):
-            conn.update_rule.scale_nu(0.5)
+            conn.update_rule.scale_learning_rates(0.5)
             _learn(conn, activity)
         assert torch.equal(a.w.to_dense(), b.w.to_dense())
         assert not torch.equal(a.w.to_dense(), start)
@@ -731,8 +733,8 @@ def test_a_rule_of_the_users_own():
 def test_scaling_is_seen_through_numpy_factors():
     """``np.float64`` and a tensor. Caught: only numbers of Python."""
     rule = _connect("dense", "PostPre", (0.5, 0.5)).update_rule
-    rule.scale_nu(np.float64(0.5))
-    rule.scale_nu(torch.tensor([0.5, 0.25]))
-    rule.scale_nu(np.array([1.0, 0.5]))
+    rule.scale_learning_rates(np.float64(0.5))
+    rule.scale_learning_rates(torch.tensor([0.5, 0.25]))
+    rule.scale_learning_rates(np.array([1.0, 0.5]))
     assert rule.nu.tolist() == [0.125, 0.03125]
     assert math.isclose(rule.learning_rate(1), 0.03125)
