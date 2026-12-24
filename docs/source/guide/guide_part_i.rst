@@ -569,9 +569,11 @@ Convolutions on newer GPUs
 
 On NVIDIA GPUs from the Ampere generation on, for example an A100, PyTorch computes convolutions faster but less exactly
 by default: it rounds the inputs to about three decimal digits (TF32, 10 bits of mantissa). This also applies to the
-convolutional connections of BindsNET. In our tests on an A100 and an L40S, outputs of 3D convolutions were off by up to
-0.00085. The same network can therefore give slightly different voltages, and in time different spikes, on another GPU or
-on the CPU. If you need full :code:`float32` precision, switch it off at the start of your program:
+convolutional connections of BindsNET. Whether it matters depends on the GPU and on the sizes. In our tests most sizes
+gave the same error as in full precision, about 0.000001. But a small 3D convolution with outputs up to 4.4 was off by up
+to 0.0012 on an A100 and an L40S, and a 2D convolution with a 16 by 16 kernel and outputs up to 26 was off by up to 0.0026
+on the L40S only. The voltages of a network can therefore differ slightly between GPUs, and a small difference can move a
+spike. If you need full :code:`float32` precision, switch it off at the start of your program:
 
 .. code-block:: python
 

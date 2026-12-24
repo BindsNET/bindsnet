@@ -60,9 +60,8 @@ DEVICES = [
 @pytest.fixture(autouse=True)
 def _convolutions_in_full_precision(monkeypatch):
     """PyTorch computes convolutions with rounded inputs (TF32) by default on newer GPUs.
-    There ``test_apply`` in 3D was off by up to 8.5e-4, on an A100 and an L40S, which has
-    nothing to do with the code that is tested here. See "Convolutions on newer GPUs" in
-    the first part of the guide.
+    There ``test_apply`` in 3D is off by up to 1.2e-3 (A100 and L40S), 4.4e-7 without the
+    rounding. See "Convolutions on newer GPUs" in the first part of the guide.
     """
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
 
