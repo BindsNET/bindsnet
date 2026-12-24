@@ -304,7 +304,8 @@ Known deviations from the papers
   Vasilaki et al. (2009), where both have the same kernel at the same time.
   ``MCC_learning.Rmax`` reads the trace of the delivered spikes, as eq. (8) asks.
 * In both ``Rmax`` rules the kernels are equal only if ``tc_trace`` of the source layer
-  equals ``tc_decay`` of the target layer; their defaults are 20 and 10. See
+  equals ``tc_decay`` of the target layer; their defaults are 20 and 10.
+  ``MCC_learning.Rmax`` warns when it is built with different ones. See
   ``bindsnet/learning/README.md`` for the size of both effects.
 * Until September 2026 the multicompartment ``MCC_learning.PostPre`` multiplied each
   update by the simulation step ``dt`` (the classic ``PostPre`` and Morrison et al.

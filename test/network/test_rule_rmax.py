@@ -14,6 +14,8 @@ import functools
 import io
 import math
 import pickle
+import re
+import warnings
 
 import numpy as np
 import pytest
@@ -29,6 +31,9 @@ from bindsnet.network import topology_features as tf
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
 from bindsnet.network.shapes import Conv, Dense, Local
+
+# Most layers here keep their default time constants, of which the rule warns.
+pytestmark = pytest.mark.filterwarnings("ignore:Rmax. tc_trace")
 
 INF = float("inf")
 NU = (0.01, 5.0)  # only the first is used
@@ -964,6 +969,69 @@ def test_what_the_rule_needs():
     conn.dt = None
     with pytest.raises(RuntimeError, match="Rmax needs the time step"):
         _learn(conn, next(FORMS["dense"].activity(1)))
+
+
+def _time_constants(kind):
+    """``tc_trace`` of 7 source neurons, ``tc_decay`` of 5 target neurons, and what the
+    warning says of them; None: no warning."""
+    one_other = torch.tensor([10.0, 10.0, 12.0, 10.0, 10.0])
+    return {
+        "defaults": ({}, {}, r"is 20 and .* is 10\. "),
+        "equal": ({"tc_trace": 10.0}, {}, None),
+        "equal, set on the target": ({}, {"tc_decay": 20.0}, None),
+        "equal, whole number": ({"tc_trace": 10}, {}, None),
+        "equal, per neuron": (
+            {"tc_trace": torch.full((7,), 5.0)},
+            {"tc_decay": torch.full((5,), 5.0)},
+            None,
+        ),
+        "one target neuron differs": (
+            {"tc_trace": 10.0},
+            {"tc_decay": one_other},
+            r"is 10 and .* is 10 to 12\. ",
+        ),
+        "the same spread on both sides": (
+            {"tc_trace": torch.tensor([10.0, 12.0] * 3 + [10.0])},
+            {"tc_decay": one_other},
+            r"is 10 to 12 and .* is 10 to 12\. ",
+        ),
+    }[kind]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "defaults",
+        "equal",
+        "equal, set on the target",
+        "equal, whole number",
+        "equal, per neuron",
+        "one target neuron differs",
+        "the same spread on both sides",
+    ],
+)
+def test_warns_of_unequal_time_constants(kind):
+    """The paper has one kernel for the voltage and for the rule. A source neuron with
+    another time constant than a target neuron it reaches gets weight changes of another
+    size; the message names both numbers and the way out. The old rule says nothing.
+
+    Caught: no warning; a warning for equal constants; only the first neuron looked at;
+    smallest compared with smallest and largest with largest.
+    """
+    trace, voltage, says = _time_constants(kind)
+    source = Input(n=7, traces=True, traces_additive=True, **trace)
+    target = SRM0Nodes(n=5, **voltage)
+    f = tf.Weight("w", _uniform(7, 5), learning_rule=M.Rmax, nu=NU)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        T.Connection(source, target, w=_uniform(7, 5), update_rule=L.Rmax, nu=NU)
+        assert not [w for w in caught if "tc_trace" in str(w.message)]
+        T.MulticompartmentConnection(source, target, "cpu", [f])
+    texts = [str(w.message) for w in caught if "tc_trace" in str(w.message)]
+    assert len(texts) == (says is not None), texts
+    if says is not None:
+        assert re.search(says, texts[0]), texts[0]
+        assert "Set tc_trace of the source layer equal to tc_decay" in texts[0]
 
 
 def test_rule_built_by_hand():

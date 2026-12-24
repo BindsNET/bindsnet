@@ -25,6 +25,9 @@ from bindsnet.network import topology_features as tf
 from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
 from bindsnet.network.shapes import Conv, Dense, Local
 
+# Most layers here keep their default time constants, of which the rule warns.
+pytestmark = pytest.mark.filterwarnings("ignore:Rmax. tc_trace")
+
 DEVICES = [
     "cpu",
     pytest.param(

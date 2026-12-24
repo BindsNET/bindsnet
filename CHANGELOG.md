@@ -396,6 +396,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     also for a network that moves from `Connection` to `MCC_Connection` with
     `update_rule=Rmax`. With `one_step=True`, and the source layer added before the target,
     the two are equal: bit for bit on the CPU with one sample, else up to rounding.
+  - Building the rule warns if `tc_trace` of the source layer is not equal to `tc_decay` of
+    the target layer. The paper has one time constant for both; the defaults are 20 and 10,
+    so layers with default values give the warning. The old rule says nothing.
   - With `tc_c = inf` and a spike probability of exactly 0 (strong inhibition) the weights
     of the old rule become NaN. The new rule takes the limit of the paper's equation.
   - The trace starts afresh when the number of samples changes, where the old rule raises

@@ -37,7 +37,8 @@ rate per weight.
 - **`Rmax` needs `tc_trace` of the source equal to `tc_decay` of the target.** The paper
   uses one kernel for the voltage and for the learning rule. The defaults are 20 for the
   trace and 10 for the voltage of `SRM0Nodes`; in a test network this made the weight
-  changes 1.5 to 1.9 times as large. This holds for the old rule and the new one.
+  changes 1.5 to 1.9 times as large. This holds for the old rule and the new one; only
+  `MCC_learning.Rmax` warns of it, when the rule is built.
 - **The two `Rmax` rules read the source trace at different times.** `Network.run` delivers
   a spike to the next layer one step after it was fired. `MCC_learning.Rmax` reads the
   trace of the spikes that were delivered, so with equal time constants its changes are

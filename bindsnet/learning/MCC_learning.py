@@ -1209,7 +1209,8 @@ class Rmax(MCC_LearningRule):
     The paper has one kernel :math:`\\epsilon` for the voltage and for the rule. The rule
     therefore reads the source trace as it was when the spikes were delivered that the
     present voltage holds. For equal kernels, set ``tc_trace`` of the source layer equal to
-    ``tc_decay`` of the target layer; their defaults are 20 and 10.
+    ``tc_decay`` of the target layer; their defaults are 20 and 10. Building the rule warns
+    if they differ.
 
     Multicompartment version of ``bindsnet.learning.Rmax``, which reads the source trace
     after this step's spikes. In ``Network.run`` that is one step too early, unless
@@ -1256,6 +1257,27 @@ class Rmax(MCC_LearningRule):
         self.tc_c = torch.tensor(tc_c)
         self.tc_e_trace = torch.tensor(tc_e_trace)
         connection.keep_delivered_trace = True
+        self._warn_of_unequal_kernels()
+
+    def _warn_of_unequal_kernels(self) -> None:
+        # Every source neuron may reach every target neuron, so all must have one value.
+        trace, voltage = (
+            tc.detach().float().cpu()
+            for tc in (self.source.tc_trace, self.target.tc_decay)
+        )
+        if min(trace.min(), voltage.min()) == max(trace.max(), voltage.max()):
+            return
+
+        def show(tc):
+            few, many = f"{tc.min().item():g}", f"{tc.max().item():g}"
+            return few if few == many else f"{few} to {many}"
+
+        warnings.warn(
+            f"Rmax: tc_trace of the source layer is {show(trace)} and tc_decay of the "
+            f"target layer is {show(voltage)}. The rule of Vasilaki et al. (2009) has one "
+            "time constant for both, and with two the weight changes are not those of the "
+            "paper. Set tc_trace of the source layer equal to tc_decay of the target layer."
+        )
 
     def _update_constants(self) -> None:
         # What follows from dt and the time constants, computed again only when one of
