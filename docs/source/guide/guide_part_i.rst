@@ -562,3 +562,20 @@ The data was obtained by running examples/benchmark/lowering_precision.py
 
 As you can see, reducing from float32 to float16 does not provide a significant advantage in terms of time or memory.
 The float16 option only reduces memory usage by 6%.
+
+
+Convolutions on newer GPUs
+--------------------------
+
+On NVIDIA GPUs from the Ampere generation on, for example an A100, PyTorch computes convolutions faster but less exactly
+by default: it rounds the inputs to about three decimal digits (TF32, 10 bits of mantissa). This also applies to the
+convolutional connections of BindsNET. In our tests on an A100 and an L40S, outputs of 3D convolutions were off by up to
+0.00085. The same network can therefore give slightly different voltages, and in time different spikes, on another GPU or
+on the CPU. If you need full :code:`float32` precision, switch it off at the start of your program:
+
+.. code-block:: python
+
+    torch.backends.cudnn.allow_tf32 = False
+
+The setting holds for the whole program, so for all other PyTorch code in it too. BindsNET does not change it. Dense
+connections use matrix products, which PyTorch computes in full precision by default.
