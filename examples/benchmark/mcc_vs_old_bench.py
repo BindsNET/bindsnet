@@ -5,17 +5,17 @@ networks.
 Each side of a comparison is a code root (a checkout or worktree). The driver
 starts one long-lived worker process per side with ``PYTHONPATH`` set to that root;
 the worker prints the ``bindsnet`` it loaded and its commit, and the driver stops
-if the path is not inside the root (PLAN.md, rules 4 and 9). Timed runs then
-alternate between the sides, one run at a time, in alternating order.
+if the path is not inside the root. Timed runs then alternate between the sides,
+one run at a time, in alternating order.
 
     # one side (baseline):
     python examples/benchmark/mcc_vs_old_bench.py --root A --out results.json
     # before and after (the speed rule), or the same code twice (noise):
     python examples/benchmark/mcc_vs_old_bench.py --root A --root B --out cmp.json
 
-Take timings under the lock: ``--lock /mnt/exDisk0/git_repo/bindsnet/.work/bench.lock``
-holds it exclusively for each workload in turn, so test suites (``flock -s``) can run
-between workloads; for a short run, ``flock -x <lock> python ...`` does the same.
+Take timings under a lock file: ``--lock <file>`` holds it exclusively for each
+workload in turn, so test suites (``flock -s``) can run between workloads; for a short
+run, ``flock -x <file> python ...`` does the same.
 
 Measured per workload and side:
 * ``time``: seconds per simulated step, the median of ``--rounds`` timed runs. A run is
@@ -51,6 +51,7 @@ def workloads(devices, batches):
         for b in batches:
             for shape in ("dense", "sparse"):
                 rules = ["none", "PostPre", "MSTDP", "WeightDependentPostPre", "Rmax"]
+                rules.append("DiehlAndCook")
                 for rule in rules:
                     impls = ["old", "mcc"]
                     if shape == "sparse" and b > 1:
@@ -75,6 +76,11 @@ def workloads(devices, batches):
                 for rule in rules:
                     for impl in ("old", "mcc"):
                         out.append(dict(shape=shape, rule=rule, impl=impl, batch=b))
+                # The old rule takes no other shape than ``local``.
+                for impl in ("old", "mcc") if shape == "local" else ("mcc",):
+                    out.append(
+                        dict(shape=shape, rule="DiehlAndCook", impl=impl, batch=b)
+                    )
             for shape in ("maxpool1d", "maxpool2d", "maxpool3d"):
                 for rule in ("none", "decay"):  # no rule: a decay of the counts
                     for impl in ("old", "mcc"):
@@ -134,7 +140,8 @@ def build(w):
     old_rule = None if rule == "none" else getattr(L, rule)
     # Only for the twin: a root from before a rule was added can still time the old class.
     new_rule = None if rule == "none" or w["impl"] == "old" else getattr(M, rule)
-    nu = (1e-4, 1e-2) if rule.endswith("PostPre") else (1e-3, 1e-3)
+    pairs = rule.endswith("PostPre") or rule == "DiehlAndCook"
+    nu = (1e-4, 1e-2) if pairs else (1e-3, 1e-3)
     learn = {} if rule == "none" else {"update_rule": old_rule, "nu": nu}
     bounds = dict(wmin=0.0, wmax=1.0)
 

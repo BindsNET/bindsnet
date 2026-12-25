@@ -7,8 +7,8 @@ replaces it: a ``MulticompartmentConnection`` with a ``Weight`` ("twin"), or the
 copy of the same input in three chunks. The reward changes sign between chunks, and
 the network is reset before the last one. The output spikes and voltages of every
 step and the weights after each chunk must be equal with ``torch.equal`` at batch
-size 1 (PLAN.md, rule 3). Where the two sides run different arithmetic for the same
-formula, spikes must be equal and the rest within a stated tolerance.
+size 1. Where the two sides run different arithmetic for the same formula, spikes
+must be equal and the rest within a stated tolerance.
 
 Caught (44 deliberate wrong changes, one at a time, 2026-12-22; 43 fail a test here):
 
