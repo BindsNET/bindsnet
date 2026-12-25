@@ -50,6 +50,32 @@ def _read_tensor(name: str, value, **options) -> torch.Tensor:
         raise TypeError(f"{name} takes a number or a tensor, not {value!r:.60}") from e
 
 
+class _BuildOption(property):
+    """
+    An option that is read once, when a connection is built. Setting it later warns, and
+    says what to do instead. ``depth`` is that of the caller, for the warning.
+    """
+
+    def __init__(self, name: str, is_built, remedy: str, depth: int) -> None:
+        def get(owner):
+            if name in vars(owner):
+                return vars(owner)[name]
+            raise AttributeError(
+                f"{type(owner).__name__!r} object has no attribute {name!r}"
+            )
+
+        def put(owner, value):
+            if is_built(owner):
+                warnings.warn(
+                    f"{type(owner).__name__}: {name} was read when the connection was "
+                    f"built, and setting it now has no effect: {remedy}",
+                    stacklevel=depth,
+                )
+            vars(owner)[name] = value
+
+        super().__init__(get, put, lambda owner: vars(owner).pop(name))
+
+
 def _check_fit(name: str, x, shape: tuple) -> None:
     # language=rst
     """

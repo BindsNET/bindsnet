@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "Stage merge: robustness checks and input streams together",
+  "reason": "time_steps counts the steps of a run without losing one to rounding; Updating.compute asks whether the network learns",
   "date": "2026-12-25",
-  "commit": "0f575ca",
+  "commit": "327e837",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -151,6 +151,11 @@
    "date": "2026-12-25",
    "commit": "0f575ca",
    "reason": "Stage merge: robustness checks and input streams together"
+  },
+  {
+   "date": "2026-12-25",
+   "commit": "327e837",
+   "reason": "time_steps counts the steps of a run without losing one to rounding; Updating.compute asks whether the network learns"
   }
  ],
  "surface": {
@@ -668,6 +673,7 @@
   "bindsnet.network.topology_features.Probability.initialize_value": "(self)",
   "bindsnet.network.topology_features.Probability.sparse_bernoulli": "(self)",
   "bindsnet.network.topology_features.Updating": "(name, parent_feature)",
+  "bindsnet.network.topology_features.Updating.compute": "(self, s)",
   "bindsnet.network.topology_features.Weight": "(name, value=None, value_dtype=torch.float32, range=None, norm=None, norm_frequency='sample', learning_rule=None, nu=None, reduction=None, enforce_polarity=False, decay=0.0, sparse=False, batch_size=1, mask=None, **kwargs)",
   "bindsnet.network.topology_features.Weight.apply_mask": "(self)",
   "bindsnet.network.topology_features.Weight.compute": "(self, s)",
@@ -715,6 +721,7 @@
   "bindsnet.utils.im2col_indices": "(x, kernel_height, kernel_width, padding=(0, 0), stride=(1, 1))",
   "bindsnet.utils.reshape_conv2d_weights": "(weights)",
   "bindsnet.utils.reshape_local_connection_2d_weights": "(w, n_filters, kernel_size, conv_size, input_sqrt)",
-  "bindsnet.utils.reshape_locally_connected_weights": "(w, n_filters, kernel_size, conv_size, locations, input_sqrt)"
+  "bindsnet.utils.reshape_locally_connected_weights": "(w, n_filters, kernel_size, conv_size, locations, input_sqrt)",
+  "bindsnet.utils.time_steps": "(time, dt)"
  }
 }

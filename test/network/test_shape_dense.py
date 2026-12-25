@@ -1530,12 +1530,18 @@ def test_number_that_the_type_cannot_hold(dtype):
         _connection(tf.Weight("w", 0.5, value_dtype=dtype))
 
 
-def test_rule_without_state_saves_the_weights_only():
-    """So a file from before 0.4.0 holds every key, and the other way round."""
+def test_rule_without_state_saves_the_weights_and_their_limits():
+    """A file from before 0.4.0, which holds no limits, loads without an error.
+
+    Caught: limits that a file must have.
+    """
     conn = _connection(*_pair())
     _learn(conn, _activity(1)[0])
     keys = [k for k in conn.state_dict() if not k.startswith(("source.", "target."))]
-    assert keys == ["feature.w", "feature.m"]
+    limits = ["feature.w.low", "feature.w.high"]
+    assert keys == ["feature.w", *limits, "feature.m"]
+    older = {k: v for k, v in conn.state_dict().items() if k not in limits}
+    conn.load_state_dict(older, strict=True)
 
 
 def test_file_without_rule_state_starts_the_rule_afresh():

@@ -5,6 +5,8 @@ from typing import Optional
 
 import torch
 
+from bindsnet.utils import time_steps
+
 _ENCODING_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -132,7 +134,7 @@ def single(
     :return: Tensor of shape ``[time, n_1, ..., n_k]``.
     """
     spike_dtype = _spike_dtype(spike_dtype, "single")
-    time = int(time / dt)
+    time = time_steps(time, dt)
     shape = list(datum.shape)
     datum = torch.tensor(datum, device=device)
     s = torch.zeros([time, *shape], device=device)
@@ -144,13 +146,13 @@ def repeat(datum: torch.Tensor, time: int, dt: float = 1.0, **kwargs) -> torch.T
     # language=rst
     """
     :param datum: Repeats a tensor along a new dimension in the 0th position for
-        ``int(time / dt)`` timesteps.
+        ``time / dt`` timesteps.
     :param time: Tensor of shape ``[n_1, ..., n_k]``.
     :param dt: Simulation time step.
     :return: Tensor of shape ``[time, n_1, ..., n_k]`` of repeated data along the 0-th
         dimension.
     """
-    time = int(time / dt)
+    time = time_steps(time, dt)
     return datum.repeat([time, *([1] * len(datum.shape))])
 
 
@@ -187,7 +189,7 @@ def bernoulli(
     )
 
     if time is not None:
-        time = int(time / dt)
+        time = time_steps(time, dt)
 
     # Make spike data from Bernoulli sampling.
     if time is None:
@@ -253,7 +255,7 @@ def poisson(
     # Get shape and size of data.
     shape, size = datum.shape, datum.numel()
     datum = datum.flatten().to(device)
-    time = int(time / dt)
+    time = time_steps(time, dt)
 
     if approx:
         # random normal power awful approximation
@@ -309,7 +311,7 @@ def rank_order(
     """
     spike_dtype = _spike_dtype(spike_dtype, "rank_order")
     shape, size = datum.shape, datum.numel()
-    time = int(time / dt)
+    time = time_steps(time, dt)
     times = _rank_order_times(datum.flatten().to(device), time)
 
     # Create spike times tensor (at most one spike per neuron; vectorised form of the

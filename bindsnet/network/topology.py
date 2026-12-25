@@ -29,6 +29,7 @@ from bindsnet.network.shapes import (
     Topology,
 )
 from bindsnet.network.shapes.base import (
+    _BuildOption,
     _check_fit,
     _read_tensor,
     change_count,
@@ -232,6 +233,9 @@ class AbstractMulticompartmentConnection(ABC, Module):
     """
     Abstract base method for connections between ``Nodes``.
     """
+
+    # Whether the network learns in the present run, for an ``Updating`` sub-feature.
+    _learning = True
 
     def __init__(
         self,
@@ -740,6 +744,22 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
     # Set by the ``MCC_`` functions, see ``shapes.base.from_old_arguments``.
     _old_habits = False
 
+    # Options of the older classes that go to the learning rule when a connection is built.
+    # A subclass may use the names for something of its own.
+    nu, reduction, weight_decay = (
+        _BuildOption(
+            name,
+            lambda connection: type(connection) is MulticompartmentConnection,
+            remedy,
+            3,  # past ``__setattr__``
+        )
+        for name, remedy in (
+            ("nu", "set update_rule.nu of the connection"),
+            ("reduction", "set update_rule.reduction of the connection"),
+            ("weight_decay", "build the connection with it"),
+        )
+    )
+
     # Whether ``compute`` keeps a copy of the source trace. A learning rule sets it that
     # reads :meth:`delivered_trace`.
     keep_delivered_trace = False
@@ -1018,8 +1038,9 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
 
     # Pipeline features are not submodules, so their values are saved and loaded here,
     # under "<prefix>feature.<feature name>". Behind a dot follow the feature's other
-    # state, its sign per source neuron ("positive") and the state of its learning rule
-    # ("rule.<x>"). The shape's own state is under "<prefix>topology.<x>".
+    # state, its sign per source neuron ("positive") and, if it learns, its limits ("low",
+    # "high") and the state of its learning rule ("rule.<x>"). The shape's own state is
+    # under "<prefix>topology.<x>".
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         super()._save_to_state_dict(destination, prefix, keep_vars)
@@ -1042,6 +1063,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 saved[f"{key}.positive"] = f.positive
             if hasattr(f, "load_mask") and f.mask is not None:
                 saved[f"{key}.mask"] = f.mask
+            if getattr(f, "_learns", False):
+                saved.update({f"{key}.{k}": v for k, v in f._limits_to_save().items()})
             rule = getattr(f, "learning_rule", None)
             if hasattr(rule, "state_tensors"):
                 state = rule.state_tensors()
@@ -1116,6 +1139,9 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                     "(enforce_polarity), and this connection was built without: its "
                     "weights may change sign"
                 )
+            limits = [take(f"{key}.{end}", missing=False) for end in ("low", "high")]
+            if None not in limits and getattr(f, "_learns", False):
+                f._load_limits(limits)
             start = f"{key}.rule."
             state = {k[len(start) :]: k for k in state_dict if k.startswith(start)}
             state = {name: take(k) for name, k in state.items()}

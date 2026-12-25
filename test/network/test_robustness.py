@@ -689,6 +689,46 @@ def test_a_rule_with_a_reward_is_refused_in_the_pipeline(rule):
 # --- Saving and loading ---------------------------------------------------------------
 
 
+@pytest.mark.parametrize("high", [0.5, torch.full((N_IN, N_OUT), 0.5)])
+def test_a_file_holds_the_limits(high):
+    """A network built with other limits goes on with those of the file, as the older
+    classes do, and says so.
+    """
+    start = FULL.clamp(max=0.4)
+
+    def build(high):
+        weight = tf.Weight("w", start.clone(), range=[0.0, high], **PAIR)
+        weight.nu = (0.0, 0.1)  # the weights rise
+        return _network(weight)
+
+    net, conn = build(high)
+    _run(net)
+    other, conn2 = build(1.0)
+    with pytest.warns(UserWarning, match="'w'.* limits"):
+        other.load_state_dict(net.state_dict())
+    for n in (net, other):
+        _run(n, steps=30, seed=2)
+    assert conn.w.max() == 0.5
+    assert torch.equal(conn.w, conn2.w)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        other.load_state_dict(net.state_dict())  # the same limits: nothing to say
+
+
+def test_a_file_without_limits_leaves_them():
+    """One of an earlier version, and one of a network that does not learn."""
+    net, _ = _network(tf.Weight("w", FULL.clone(), range=[0.0, 0.99999], **PAIR))
+    state = net.state_dict()
+    fixed = _network(tf.Weight("w", FULL.clone()))[0].state_dict()
+    learns, conn = _network(tf.Weight("w", FULL.clone(), range=[0.0, 1.0], **PAIR))
+    older = {k: v for k, v in state.items() if not k.endswith((".low", ".high"))}
+    assert len(older) == len(state) - 2
+    learns.load_state_dict(older)
+    assert (conn.wmin, conn.wmax) == (0.0, 1.0)
+    learns.load_state_dict(fixed)
+    assert (conn.wmin, conn.wmax) == (0.0, 1.0)
+
+
 def test_signs_of_a_file_that_are_not_used_give_a_warning():
     signs = torch.ones(N_IN, 1).bool()
     signed = _network(tf.Weight("w", FULL.clone(), enforce_polarity=signs))[0]

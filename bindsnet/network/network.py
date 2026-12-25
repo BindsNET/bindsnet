@@ -8,11 +8,12 @@ import torch
 from bindsnet.encoding.streams import Stream
 from bindsnet.learning.reward import AbstractReward
 from bindsnet.network.monitors import AbstractMonitor
-from bindsnet.network.nodes import AbstractInput, CSRMNodes, Nodes
+from bindsnet.network.nodes import AbstractInput, CSRMNodes, Input, Nodes
 from bindsnet.network.topology import (
     AbstractConnection,
     AbstractMulticompartmentConnection,
 )
+from bindsnet.utils import time_steps
 
 
 def load(
@@ -46,8 +47,8 @@ def load(
 
     :param file_name: Path to serialized network object on disk.
     :param map_location: One of ``"cpu"`` or ``"cuda"``. Defaults to ``"cpu"``.
-    :param learning: Whether to load with learning enabled. Default loads value from
-        disk.
+    :param learning: Whether to load with learning enabled, in the connections and in
+        the layers, as ``Network.train`` sets it. Default loads value from disk.
     :param weights_only: Passed through to :func:`torch.load`. Defaults to
         ``False``, which permits code execution and is required to load files
         written by :py:meth:`Network.save`. Set to ``True`` to refuse code
@@ -57,7 +58,7 @@ def load(
         open(file_name, "rb"), map_location=map_location, weights_only=weights_only
     )
     if learning is not None and "learning" in vars(network):
-        network.learning = learning
+        network.train(learning)  # its layers too, whose thresholds may adapt
 
     return network
 
@@ -601,7 +602,7 @@ class Network(torch.nn.Module):
         # Effective number of timesteps.
         if not isinstance(time, (int, float, Number, torch.Tensor)):
             raise TypeError(f"time takes a number, not {time!r:.60}")
-        timesteps = int(time / self.dt)
+        timesteps = time_steps(time, self.dt)
         for key, x in inputs.items():
             if isinstance(x, Stream) or key not in self.layers:
                 continue  # a stream makes its steps as they are asked for
@@ -630,6 +631,11 @@ class Network(torch.nn.Module):
                 A_PD = False
         else:
             A_Plus = None
+
+        for c in self.connections.values():
+            if hasattr(c, "_learning"):
+                # For an ``Updating`` sub-feature, which learns inside ``compute``.
+                c.__dict__["_learning"] = self.learning
 
         # Simulate network activity for `time` timesteps.
         for t in range(timesteps):
@@ -716,6 +722,12 @@ class Network(torch.nn.Module):
             # Record state variables of interest.
             for m in self.monitors:
                 self.monitors[m].record()
+
+        # An input layer holds the last step of the caller's tensor, which the caller may
+        # fill again before the next run, where these spikes are delivered.
+        for layer in self.layers.values():
+            if isinstance(layer, Input):
+                layer.s = layer.s.clone()
 
         # Re-normalize connections.
         for c in self.connections:

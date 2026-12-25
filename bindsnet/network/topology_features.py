@@ -13,6 +13,7 @@ from torch.nn import Parameter
 import bindsnet.learning
 from bindsnet.network.shapes import Dense, Mean
 from bindsnet.network.shapes.base import (
+    _BuildOption,
     _check_fit,
     _read_tensor,
     change_count,
@@ -41,6 +42,10 @@ def read_polarity(how) -> Union[bool, torch.Tensor]:
     return how
 
 
+def _is_primed(feature) -> bool:
+    return vars(feature).get("is_primed", False)
+
+
 class AbstractFeature(ABC):
     # language=rst
     """
@@ -52,6 +57,13 @@ class AbstractFeature(ABC):
     # the default), ``"add"`` or ``"sub"`` (elementwise add/subtract of the value
     # returned by :meth:`compute`).
     op = "mul"
+
+    # Read once, by :meth:`prime_feature`, which hands them to the learning rule.
+    nu = _BuildOption("nu", _is_primed, "set learning_rule.nu of the feature", 2)
+    reduction = _BuildOption(
+        "reduction", _is_primed, "set learning_rule.reduction of the feature", 2
+    )
+    decay = _BuildOption("decay", _is_primed, "build the connection with it", 2)
 
     # Whether :meth:`compute` returns the same value every step until the feature is
     # changed through the connection (learning step, normalize, reset, move) or its
@@ -350,6 +362,34 @@ class AbstractFeature(ABC):
                 "limit, or one of them is not a number"
             )
         self._limits_seen = [(r, change_count(r)) for r in (low, high)]
+
+    def _limits_to_save(self) -> dict:
+        ends = zip(("low", "high"), self.range, (-np.inf, np.inf), strict=True)
+        # A number keeps the digits it has in Python.
+        return {
+            name: (
+                r
+                if isinstance(r, torch.Tensor)
+                else torch.tensor(end if r is None else r, dtype=torch.float64)
+            )
+            for name, r, end in ends
+        }
+
+    def _load_limits(self, limits: list) -> None:
+        # The limits of a file go with its learning rule, as in the older classes.
+        for r in limits:
+            _check_fit(
+                f"feature {self.name!r}: a limit in the file", r, self.value.shape
+            )
+        device = self.value.device
+        now = self._limits_to_save().values()
+        if all((a.to(device) == b.to(device)).all() for a, b in zip(limits, now)):
+            return
+        warnings.warn(
+            f"feature {self.name!r}: the file holds other limits than this connection. "
+            "The file's limits are used."
+        )
+        self.range = [r.clone().to(device) if r.dim() else r.item() for r in limits]
 
     def _make_bounds(self) -> tuple:
         low, high = self.range
@@ -1625,8 +1665,8 @@ class Updating(AbstractSubFeature):
     """
     Update parent features values using the assigned update rule, at this entry's
     place in the pipeline. The connection's own update then skips the parent, so it
-    learns once per step. It learns at every step, also while learning is switched off
-    (``Network.train(False)``), and a rule that learns from a reward cannot be used.
+    learns once per step. It does not learn while the learning of the network is switched
+    off (``Network.train(False)``). A rule that learns from a reward cannot be used.
     """
 
     drives_update = True
@@ -1639,3 +1679,8 @@ class Updating(AbstractSubFeature):
         super().__init__(name, parent_feature)
 
         self.sub_feature = self.parent.update
+
+    def compute(self, s) -> None:
+        connection = self.parent.connection
+        if connection is None or connection._learning:
+            self.sub_feature()

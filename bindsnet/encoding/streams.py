@@ -9,6 +9,7 @@ from bindsnet.encoding.encodings import (
     _rank_order_times,
     _single_spikes,
 )
+from bindsnet.utils import time_steps
 
 
 class Stream:
@@ -208,7 +209,7 @@ class RankOrderStream(_DatumStream):
         :param device: Device of the spikes; that of ``datum`` if left out.
         """
         super().__init__(datum, device, dt)
-        self.steps = int(time / dt)
+        self.steps = time_steps(time, dt)
         self._times = self._per_sample(_rank_order_times, datum, self.steps)
 
     def step(self, t: int) -> torch.Tensor:

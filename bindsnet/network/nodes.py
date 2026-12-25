@@ -268,9 +268,12 @@ class Input(Nodes, AbstractInput):
         self.s = torch.zeros_like(self.s)
         super().reset_state_variables()
 
-    def _load_from_state_dict(self, *args, **kwargs) -> None:
-        self.s = self.s.clone()  # likewise: loading writes in place
-        super()._load_from_state_dict(*args, **kwargs)
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
+        # Loading writes in place, so not into the caller's input; and in the type of the
+        # file, because an input need not be 0 or 1.
+        saved = state_dict.get(prefix + "s")
+        self.s = self.s.clone() if saved is None else self.s.to(saved.dtype, copy=True)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 class McCullochPitts(Nodes):

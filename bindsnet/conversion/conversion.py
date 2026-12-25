@@ -1,5 +1,5 @@
 from copy import deepcopy
-from typing import Dict, Optional, Sequence, Union
+from typing import Dict, Iterable, Iterator, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -85,6 +85,53 @@ def _largest(activations: torch.Tensor, percentile: float) -> float:
     return np.percentile(activations.cpu(), percentile) or 1.0
 
 
+def _in_order(module: nn.Module, repeats: bool) -> Iterator[nn.Module]:
+    # language=rst
+    """
+    The modules in ``module`` in the order in which they are applied. Those in a
+    ``Sequential``, at any depth, come in its place.
+
+    :param module: The network, or a list of modules in it.
+    :param repeats: Whether a module that a list holds twice comes twice.
+    """
+    for child in module._modules.values() if repeats else module.children():
+        if isinstance(child, nn.Sequential):
+            yield from _in_order(child, repeats)
+        elif child is not None:
+            yield child
+
+
+def _normalize_list(
+    modules: Iterable[nn.Module], x: torch.Tensor, percentile: float
+) -> None:
+    # language=rst
+    """
+    Scale a list of modules, each applied to the output of the one before: every
+    layer is divided by its own largest output and multiplied by that of the layer before,
+    so the list computes what it did, divided by the largest output of its last layer.
+
+    Outputs below 0 count as 0, also if a module applies its ReLU in ``forward``, where it
+    is not seen: the neurons that replace a layer do not pass them on.
+
+    :param modules: The modules in order.
+    :param x: Data that the first one takes.
+    :param percentile: Which of the outputs of a layer counts as its largest.
+    """
+    before = 1.0
+    for module in modules:
+        layer = isinstance(module, (nn.Linear, nn.Conv2d))
+        if isinstance(module, nn.Linear):
+            x = x.view(-1, module.in_features)
+        x = module(x)
+        if layer:
+            x = x.clamp(min=0)
+            largest = _largest(x, percentile)
+            module.weight *= before / largest
+            if module.bias is not None:
+                module.bias /= largest
+            before = largest
+
+
 def data_based_normalization(
     ann: Union[nn.Module, str], data: torch.Tensor, percentile: float = 99.9
 ):
@@ -121,51 +168,7 @@ def data_based_normalization(
             param.requires_grad = value
 
     set_requires_grad(ann, value=False)
-    extractor = FeatureExtractor(ann)
-    all_activations = extractor.forward(data)
-
-    prev_module = None
-    prev_factor = 1
-    for name, module in ann._modules.items():
-        if isinstance(module, nn.Sequential):
-            extractor2 = FeatureExtractor(module)
-            all_activations2 = extractor2.forward(data)
-            for name2, module in module.named_children():
-                activations = all_activations2[name2]
-
-                if isinstance(module, nn.ReLU):
-                    if prev_module is not None:
-                        scale_factor = _largest(activations, percentile)
-
-                        prev_module.weight *= prev_factor / scale_factor
-                        prev_module.bias /= scale_factor
-
-                        prev_factor = scale_factor
-
-                elif isinstance(module, nn.Linear) or isinstance(module, nn.Conv2d):
-                    prev_module = module
-
-        if isinstance(module, nn.Linear):
-            if prev_module is not None:
-                scale_factor = _largest(activations, percentile)
-                prev_module.weight *= prev_factor / scale_factor
-                prev_module.bias /= scale_factor
-                prev_factor = scale_factor
-
-        else:
-            activations = all_activations[name]
-            if isinstance(module, nn.ReLU):
-                if prev_module is not None:
-                    scale_factor = _largest(activations, percentile)
-
-                    prev_module.weight *= prev_factor / scale_factor
-                    prev_module.bias /= scale_factor
-
-                    prev_factor = scale_factor
-
-            elif isinstance(module, nn.Linear) or isinstance(module, nn.Conv2d):
-                prev_module = module
-
+    _normalize_list(_in_order(ann, repeats=True), data, percentile)
     return ann
 
 
@@ -331,13 +334,7 @@ def ann_to_snn(
     input_layer = nodes.Input(shape=input_shape)
     snn.add_layer(input_layer, name="Input")
 
-    children = []
-    for c in ann.children():
-        if isinstance(c, nn.Sequential):
-            for c2 in list(c.children()):
-                children.append(c2)
-        else:
-            children.append(c)
+    children = list(_in_order(ann, repeats=False))
 
     i = 0
     prev = input_layer

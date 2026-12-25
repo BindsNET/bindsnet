@@ -71,6 +71,43 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   of your own learned wrong weights without a message. Affects networks that train on a
   GPU in batches and then go on learning with single samples. The old numbers cannot be
   restored with an option.
+- `Network.run` no longer loses a step to rounding: `int(0.3 / 0.1)` is 2, and a run of 0.3
+  ms with `dt=0.1` had 2 steps, now 3. The encoders and streams count alike. Affects old
+  and new networks with a time step such as 0.1 or 0.2 and a time that is not a whole
+  number of ms; `dt` of 0.25, 0.5 or 1 and whole times are unchanged. Input that your own
+  code cuts to `int(time / dt)` steps can now be one step short, which raises an error:
+  use `bindsnet.utils.time_steps(time, dt)`. To get the old numbers, pass
+  `time=int(time / dt) * dt + dt / 2`.
+- An `Input` layer no longer shares the last step of its input with the caller. Before,
+  filling the same tensor again for the next run changed the spikes of the last step,
+  which are delivered in the first step of that run. Affects old and new networks in
+  programs that reuse one tensor for their input. A saved `state_dict` held the whole input
+  of the last run, and now holds one step. Input other than 0 and 1 is loaded as it was
+  saved; before, a new network read it as 0 or 1. The old numbers cannot be restored with
+  an option.
+- `bindsnet.network.load(file, learning=False)` also switches learning off in the layers.
+  Before, the thresholds of layers such as `DiehlAndCookNodes` went on adapting.
+  `learning=True` switches it on there too. Affects old and new networks. To get the old
+  numbers, load without `learning` and set `network.learning` yourself.
+- `data_based_normalization`, and `ann_to_snn` with `data`, normalize every layer once,
+  however its lists are nested, so the output is the old network's divided by one number.
+  Before, a network that is one `Sequential` inside another and ends without a ReLU came
+  out right, and most others did not. `Linear` layers that are direct children, such
+  as `Sequential(Linear, ReLU, Linear)` or a module with its layers as attributes, stayed
+  as they were. With a ReLU at the end of an inner list, or a layer after it, a bias was
+  divided twice, without a message. Two inner lists stopped with an error. A layer may now
+  have no bias. The old numbers cannot be restored with an option.
+- `ann_to_snn` converts the layers in a `Sequential` at any depth. Before, it left out
+  those more than one level down, without a message.
+- An `Updating` sub-feature no longer learns while the learning of its network is switched
+  off (`Network.train(False)`). Before, its parent feature learned at every step. The old
+  numbers cannot be restored with an option.
+- A `state_dict` holds the limits of a multicompartment feature that learns, as those of
+  the older classes do (`<feature>.low` and `<feature>.high`). A network that was built with
+  other limits goes on with those of the file, and says so in a warning. Before, it kept
+  its own without a message. Files without limits load as before. To keep other limits,
+  set `wmin` and `wmax` of the connection after loading. Version 0.3.5 loads such a file
+  only with `strict=False`.
 - `MSTDP` and `MSTDPET` on the older connection classes now stop with an error that names
   the remedy when the batch size changes between two learning runs without
   `network.reset_state_variables()`. Before, this raised an error of torch, except on a
@@ -197,8 +234,7 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   values shrink by that fraction at every learning step, as `weight_decay` does on the
   old connections. Before, it was ignored. Affects features that set `decay` and no
   `learning_rule`; a feature linked to a parent still ignores its own `decay`. Nothing
-  changes while learning is off, except with an `Updating` sub-feature, which runs any
-  rule at every step. A network pickled whole by an older version does not decay after
+  changes while learning is off. A network pickled whole by an older version does not decay after
   loading. To get the old numbers, leave out `decay`.
 - A sparse multicompartment feature given a `[source, target]` value stores it once,
   whatever the batch size, instead of once per sample. The copies were equal up to
@@ -521,6 +557,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `decay` too small to change numbers of the weights' type gives one (1e-4 with
   `torch.float16`), and `MCC_SparseConnection` with `wmin` above 0, which stores every
   synapse. Before, all of these were silent. Results do not change.
+- Setting `nu`, `reduction` or `decay` of a feature, or `nu`, `reduction` or `weight_decay`
+  of a `MulticompartmentConnection`, gives a warning once the connection is built. They
+  are read at that moment, so setting them later never had an effect, and nothing said so.
+  To change the learning rate, set `connection.update_rule.nu`. Results do not change.
 - A layer gives a warning for an option it does not use, such as `tresh=-50` or a `name`.
   Before, every layer class took any keyword and dropped it without a message. Results do
   not change.

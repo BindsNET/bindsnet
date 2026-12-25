@@ -8,6 +8,20 @@ from torch import Tensor
 from torch.nn.modules.utils import _pair
 
 
+def time_steps(time: Union[float, Tensor], dt: Union[float, Tensor]) -> int:
+    # language=rst
+    """
+    Number of steps of length ``dt`` that fit into ``time``. ``int(time / dt)`` can be one
+    too few: ``0.3 / 0.1`` is 2.9999999999999996.
+
+    :param time: Simulation time.
+    :param dt: Simulation time step.
+    :return: Number of whole steps.
+    """
+    # Far above the rounding of the division (1e-7 for 1e9 steps), far below a step.
+    return int(time / dt + 1e-6)
+
+
 def im2col_indices(
     x: Tensor,
     kernel_height: int,
