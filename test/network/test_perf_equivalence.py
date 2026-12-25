@@ -1124,9 +1124,22 @@ class TestLocalWindows:
         shape.bind(source, LIFNodes(n=self.FILTERS * locations))
         return shape
 
-    @pytest.mark.parametrize("batch", [1, 4])
-    def test_same_bits(self, batch):
-        """Caught: the last two sizes of the kernel exchanged in the index."""
+    @pytest.mark.parametrize("threads", [1, 2])
+    @pytest.mark.parametrize("batch", [1, 4, 100])
+    def test_same_bits(self, batch, threads):
+        """On both ways to read, which the number of threads and of samples decides.
+
+        Caught: the last two sizes of the kernel exchanged in the index; the places of one
+        way moved by one.
+        """
+        before = torch.get_num_threads()
+        torch.set_num_threads(threads)
+        try:
+            self._compare(batch)
+        finally:
+            torch.set_num_threads(before)
+
+    def _compare(self, batch):
         shape, g = self._shape(), torch.Generator().manual_seed(0)
         pre = torch.rand(batch, shape.source.n, generator=g)
         post = torch.rand(batch, shape.target.n, generator=g)
