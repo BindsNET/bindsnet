@@ -1001,15 +1001,8 @@ class DiehlAndCook(MCC_LearningRule):
     def _add_change(self, rate) -> None:
         c, f, w = self.connection, self.feature, self.feature.entries
         pre, post, high = c.pre("x") - self.x_tar, c.post("s"), self.max
-        large = self._large_dense(w)
-        # A GPU is not asked who spiked, because it would have to wait for the answer.
-        ask = len(post) == 1 and w.is_cpu and self.reduction in DEFAULT_REDUCTIONS
-        if (large or ask) and self._plain(w, high, rate, pre, post):
-            spikes = int(torch.count_nonzero(post)) if ask else post.numel()
-            if not spikes:
-                return
-            if large:
-                return self._step_of_large(w, high, rate, pre, post, spikes)
+        if self._large_dense(w) and self._plain(w, high, rate, pre, post):
+            return self._step_of_large(w, high, rate, pre, post)
         self._kept = None
         if f.stored is not None and isinstance(high, torch.Tensor):
             high = high.expand(f.value.shape[1:])[f.stored]
@@ -1023,7 +1016,12 @@ class DiehlAndCook(MCC_LearningRule):
             room = room.clamp(min=0.0) ** self.mu
         w.add_(rate * corr * room)
 
-    def _step_of_large(self, w, high, rate, pre, post, spikes: int) -> None:
+    def _step_of_large(self, w, high, rate, pre, post) -> None:
+        # In a batch some neuron nearly always spikes. For small weights and other shapes
+        # the question costs up to 4% of a step, unless most steps are silent.
+        spikes = int(torch.count_nonzero(post)) if len(post) == 1 else post.numel()
+        if not spikes:
+            return
         # With one thread it is faster to take the weights of a few neurons out and to put
         # them back than to go through all of them. With several threads it is slower.
         few = 10 * spikes <= post.size(1) and w.dim() == 2

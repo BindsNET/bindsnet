@@ -239,7 +239,7 @@ def test_other_weights_with_few_and_many_spikes(threads, name, spikes, mu):
     change = 0.05 * synapses.corr(source.x, s).view(w.shape)
     change = change * (1.0 - w.double()).clamp(min=0.0) ** mu
     want = (w + change).clamp(0.0, 1.0) * (w != 0)
-    if spikes == 0:  # then nothing is computed for the weights
+    if spikes == 0 and name == "batch dimension":  # nothing is computed for the weights
         c.topology.corr_sum = None
     c.update(learning=True)
     torch.testing.assert_close(
