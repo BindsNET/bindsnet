@@ -143,14 +143,6 @@ class Local(Topology):
         out = post.reshape(-1, 1, filters, locations, 1) * self._windows(pre)
         return out.reshape(-1, *self.param_shape)
 
-    _writes_corr = True
-
-    def _corr_into(self, out, pre, post, stored) -> torch.Tensor:
-        _, filters, locations, _ = self._split
-        post = post.reshape(-1, 1, filters, locations, 1)
-        torch.mul(post, self._windows(pre), out=out.view(-1, *self._split))
-        return out
-
     def add_to_trace_(self, trace, decay: float, pre, post, stored=None) -> None:
         _check_samples(pre, post)
         _, filters, locations, _ = self._split

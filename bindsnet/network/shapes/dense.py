@@ -104,15 +104,6 @@ class Dense(Topology):
             return pre.index_select(1, stored[0]).mul_(post.index_select(1, stored[1]))
         return torch.bmm(pre.unsqueeze(2), post.unsqueeze(1))
 
-    _writes_corr = True
-
-    def _corr_into(self, out, pre, post, stored) -> torch.Tensor:
-        if stored is None:
-            return torch.bmm(pre.unsqueeze(2), post.unsqueeze(1), out=out)
-        side = self._memory("side", out.shape, post.dtype)
-        torch.index_select(pre, 1, stored[0], out=out)
-        return out.mul_(torch.index_select(post, 1, stored[1], out=side))
-
     def add_to_trace_(self, trace, decay: float, pre, post, stored=None) -> None:
         if stored is not None:
             super().add_to_trace_(trace, decay, pre, post, stored)
@@ -173,7 +164,7 @@ class Dense(Topology):
         if stored is not None:
             many = 2 * len(stored[0]) > self.source.n * self.target.n
             if len(p_plus) == 1 or not many or p_plus.is_cuda:
-                return super().eligibility(*past, per_sample, stored, out)
+                return super().eligibility(*past, per_sample, stored)
             # One read from the full matrices is faster on a CPU than four from the sides.
             e = self.eligibility(*past, per_sample).flatten(1)
             return e.index_select(1, stored[0] * self.target.n + stored[1])
