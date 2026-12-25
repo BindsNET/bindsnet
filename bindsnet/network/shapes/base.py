@@ -17,7 +17,12 @@ def reduce_batch(reduction: callable, x: torch.Tensor) -> torch.Tensor:
     sample both are exact.
     """
     if reduction not in DEFAULT_REDUCTIONS:
-        return reduction(x, dim=0)
+        try:
+            return reduction(x, dim=0)
+        except TypeError as e:
+            raise TypeError(
+                "a reduction is called as reduction(x, dim=0); dimension 0 is the batch"
+            ) from e
     return x[0] if len(x) == 1 else x.sum(0)
 
 
@@ -32,6 +37,32 @@ def one_per_sample(reward, n_dims: int) -> bool:
         and reward.dim() == n_dims + 1
         and reward.numel() == len(reward)
     )
+
+
+def _read_tensor(name: str, value, **options) -> torch.Tensor:
+    # language=rst
+    """
+    ``torch.as_tensor`` with an error that names the argument.
+    """
+    try:
+        return torch.as_tensor(value, **options)
+    except (TypeError, ValueError, RuntimeError) as e:
+        raise TypeError(f"{name} takes a number or a tensor, not {value!r:.60}") from e
+
+
+def _check_fit(name: str, x, shape: tuple) -> None:
+    # language=rst
+    """
+    Raise if ``x``, one of the limits of a weight, is not a number and does not broadcast
+    to ``shape``, that of the weights.
+    """
+    form = tuple(getattr(x, "shape", ()))
+    if len(form) > len(shape) or any(
+        a not in (1, b) for a, b in zip(form[::-1], tuple(shape)[::-1])
+    ):
+        raise ValueError(
+            f"{name} of shape {form} does not fit weights of shape {tuple(shape)}"
+        )
 
 
 def change_count(x) -> Optional[int]:
@@ -100,6 +131,8 @@ class Topology(ABC):
     bias_shape: Tuple[int, ...] = ()
     # False: a rule may sum the batch before it keeps a trace of the correlation.
     keeps_samples = True
+    # True: :meth:`corr_sum` over the default reductions writes into ``out``.
+    fills_out = False
     # False: the shape has no correlation, so no learning rule works on it.
     learns = True
     # Names of the tensors, ``[batch, ...]``, that are saved, moved and reset with the
@@ -207,10 +240,14 @@ class Topology(ABC):
         shape = self.target.shape
         return x if len(shape) == 1 else x.view(*x.shape[:-1], *shape)
 
-    def corr_sum(self, pre, post, reduction, stored=None) -> torch.Tensor:
+    def corr_sum(self, pre, post, reduction, stored=None, out=None) -> torch.Tensor:
         # language=rst
         """
         :meth:`corr`, reduced over the batch.
+
+        :param out: Memory of the form of the result. Only a shape with
+            ``fills_out = True`` writes into it, and only for all pairs of neurons
+            (``stored`` is None) and the default reductions. Others ignore it.
         """
         return reduce_batch(reduction, self.corr(pre, post, stored))
 
@@ -267,6 +304,16 @@ class Topology(ABC):
         w.add_(self.rewarded_sum(past, reward, reduction, stored).mul_(rate))
 
 
+# Arguments of a ``Weight``, and their names in ``from_old_arguments``.
+_NAMES_OF_WEIGHT = {
+    "learning_rule": "update_rule",
+    "value": "w",
+    "value_dtype": "w_dtype",
+    "range": "wmin and wmax",
+    "enforce_polarity": "Dales_rule",
+}
+
+
 def from_old_arguments(
     source,
     target,
@@ -321,9 +368,17 @@ def from_old_arguments(
     :param traces: Set to :code:`True` to record the connection's activity.
     :param rule_options: Options of the learning rule, such as ``tc_plus``.
     """
+    from bindsnet.network.nodes import Nodes
     from bindsnet.network.topology import MulticompartmentConnection
     from bindsnet.network.topology_features import Bias, Weight
 
+    assert isinstance(source, Nodes), "Source is not a Nodes object"
+    assert isinstance(target, Nodes), "Target is not a Nodes object"
+    for theirs, ours in _NAMES_OF_WEIGHT.items():
+        if theirs in rule_options:
+            raise TypeError(
+                f"{theirs} is an argument of a Weight feature; here its name is {ours}"
+            )
     if decay is not None:
         warnings.warn(
             "decay has no effect on the weights; use weight_decay", stacklevel=3
@@ -332,7 +387,7 @@ def from_old_arguments(
         device = w.device if isinstance(w, torch.Tensor) else "cpu"
     topology.bind(source, target)
     if b is not None:
-        b = torch.as_tensor(b)
+        b = _read_tensor("b", b)
         if b.shape != topology.bias_shape:
             try:  # one number for all targets, or one row of them
                 b = b.expand(1, *topology.bias_shape)[0].clone()
@@ -347,8 +402,11 @@ def from_old_arguments(
     if isinstance(norm, (np.generic, np.ndarray)):
         norm = norm.item() if norm.size == 1 else torch.as_tensor(norm)
     low, high = (
-        torch.as_tensor(v, dtype=torch.float32, device=device) for v in (wmin, wmax)
+        _read_tensor(name, v, dtype=torch.float32, device=device)
+        for name, v in (("wmin", wmin), ("wmax", wmax))
     )
+    for name, r in (("wmin", low), ("wmax", high)):
+        _check_fit(name, r, topology.param_shape)
     bounded = bool((low != -torch.inf).any() or (high != torch.inf).any())
     if w is None:
         draw = torch.rand(topology.param_shape, device="cpu").to(device)
@@ -358,9 +416,21 @@ def from_old_arguments(
             w = low + draw * (high - low)
         w = w.to(w_dtype)
     else:
-        w = torch.as_tensor(w)
+        w = _read_tensor("w", w, device=device)
         w = w.to_dense() if w.is_sparse else w
-        w = torch.clamp(w, low, high) if bounded else w
+        if w.numel() != 1 and w.dim() < len(topology.param_shape):
+            raise ValueError(
+                f"w of shape {tuple(w.shape)}: this connection needs "
+                f"{tuple(topology.param_shape)}"
+            )
+        if bounded:
+            given, w = w, torch.clamp(w, low, high)
+            if sparse and ((given == 0) & (w != 0)).any():
+                warnings.warn(
+                    "wmin above 0, or wmax below 0, fills in the synapses that w lacks: "
+                    "they are stored and learn too. SparseConnection does the same",
+                    stacklevel=3,
+                )
     weight = Weight(
         "w",
         w,
@@ -374,11 +444,11 @@ def from_old_arguments(
             else [nu] * 2 if isinstance(nu, (float, int)) else nu
         ),
         reduction=reduction,
-        decay=float(weight_decay),
+        decay=float(weight_decay or 0.0),
         enforce_polarity=(
             False
             if Dales_rule is None
-            else torch.as_tensor(Dales_rule, dtype=torch.bool)
+            else _read_tensor("Dales_rule", Dales_rule, dtype=torch.bool)
         ),
         sparse=sparse,
         **rule_options,

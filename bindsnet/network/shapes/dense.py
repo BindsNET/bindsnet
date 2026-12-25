@@ -23,6 +23,8 @@ class Dense(Topology):
     The default shape of a ``MulticompartmentConnection``.
     """
 
+    fills_out = True
+
     def __init__(self, sparse_compute: bool = False) -> None:
         # language=rst
         """
@@ -115,11 +117,11 @@ class Dense(Topology):
         else:
             trace.baddbmm_(pre, post, beta=decay)
 
-    def corr_sum(self, pre, post, reduction, stored=None) -> torch.Tensor:
+    def corr_sum(self, pre, post, reduction, stored=None, out=None) -> torch.Tensor:
         if reduction not in DEFAULT_REDUCTIONS:
             return super().corr_sum(pre, post, reduction, stored)
         if stored is None:
-            return pre.t() @ post
+            return torch.mm(pre.t(), post, out=out)
         if not self._by_product(pre, stored):
             return super().corr_sum(pre, post, reduction, stored)
         return (pre.t() @ post)[stored]
@@ -237,16 +239,25 @@ class Dense(Topology):
         alpha = float(rate) * reward
         if alpha == 0.0:
             return
-        if len(p_plus) == 1:
+        large = abs(alpha) > 1.0
+        if len(p_plus) == 1 and not large:
             w.addmm_(p_plus.t(), s_post, alpha=alpha)
             w.addmm_(s_pre.t(), p_minus, alpha=alpha)
+            return
+        # Both products in one call, so the weights are rounded once per step. Two
+        # calls round twice: over a batch of 64 the error grew to 1.5 times that of
+        # ``learning.MSTDP``. With one sample it stays within 1.15 times, and two
+        # calls are faster. (Measured on CUDA and on MKL's normal paths. With
+        # MKL_CBWR=COMPATIBLE one call can round as badly as two. For fewer than about 16
+        # target neurons MKL rounds once per sample: 3.5 times the error of
+        # ``learning.MSTDP`` for a batch of 64, 1.6e-6 after 1,000 steps. Adding up the
+        # change first would avoid it, and takes up to twice the time.)
+        pre, post = torch.cat((p_plus, s_pre)), torch.cat((s_post, p_minus))
+        if large:
+            # Parts far larger than the weights, which may cancel: added up first, or the
+            # weights would lose their digits on the way.
+            w.add_(pre.t() @ post, alpha=alpha)
         else:
-            # Both products in one call, so the weights are rounded once per step. Two
-            # calls round twice: over a batch of 64 the error grew to 1.5 times that of
-            # ``learning.MSTDP``. With one sample it stays within 1.15 times, and two
-            # calls are faster. (Measured on CUDA and on MKL's normal paths. With
-            # MKL_CBWR=COMPATIBLE one call can round as badly as two.)
-            pre, post = torch.cat((p_plus, s_pre)), torch.cat((s_post, p_minus))
             w.addmm_(pre.t(), post, alpha=alpha)
 
 

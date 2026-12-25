@@ -1,8 +1,10 @@
 import inspect
+import math
 import warnings
 import weakref
 from abc import ABC, abstractmethod
-from typing import Optional, Sequence, Tuple, Union
+from numbers import Integral, Number
+from typing import Iterable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -10,6 +12,7 @@ import torch
 from ..network.nodes import SRM0Nodes
 from ..network.shapes.base import (
     DEFAULT_REDUCTIONS,
+    _read_tensor,
     change_count,
     one_per_sample,
     reduce_batch,
@@ -56,6 +59,65 @@ def multicompartment_rule(rule: Optional[type]) -> type:
     return twin
 
 
+def _unread_options(rule: type, options: Iterable[str]) -> list:
+    # language=rst
+    """
+    The names in ``options`` that ``rule`` does not take. A class of your own that takes
+    any name (``**kwargs``) may read them all. ``NoOp`` takes what any rule here takes: a
+    connection may be given its options before its rule.
+    """
+    if rule is NoOp:
+        rules = [
+            r for r in MCC_LearningRule.__subclasses__() if r.__module__ == __name__
+        ]
+        unread = [_unread_options(r, options) for r in rules if r is not NoOp]
+        return sorted(set(options).intersection(*unread))
+    known = set()
+    for cls in rule.__mro__:
+        if issubclass(cls, MCC_LearningRule) and "__init__" in vars(cls):
+            parameters = inspect.signature(cls.__init__).parameters.values()
+            if cls.__module__ != __name__:
+                if any(p.kind is p.VAR_KEYWORD for p in parameters):
+                    return []
+            known.update(p.name for p in parameters)
+    return sorted(set(options) - known)
+
+
+def _kept_fraction(decay: float, feature) -> float:
+    # What a step of ``decay`` leaves of each value, 1 for none.
+    if not decay:
+        return 1.0
+    value = None if feature is None else feature.entries
+    if isinstance(value, torch.Tensor) and value.is_floating_point():
+        if decay < torch.finfo(value.dtype).eps / 4:
+            warnings.warn(
+                f"decay {decay:g} does nothing to values of {value.dtype}: the change of "
+                "each step is rounded away"
+            )
+    return 1.0 - decay
+
+
+def _read_constant(name: str, value, zero: bool = False) -> torch.Tensor:
+    # A time constant as a tensor. ``zero``: 0 has a meaning too.
+    try:
+        tc = torch.as_tensor(value).detach().clone()
+    except (TypeError, ValueError, RuntimeError) as e:
+        raise TypeError(f"{name} takes a time constant, not {value!r:.60}") from e
+    if not ((tc >= 0) if zero else (tc > 0)).all():
+        least = "of 0 or more" if zero else "above 0"
+        raise ValueError(f"{name} takes a time constant {least}, not {value!r:.60}")
+    return tc
+
+
+def _read_average(average_update) -> int:
+    if not isinstance(average_update, Integral) or average_update < 0:
+        raise ValueError(
+            "average_update takes the number of updates to average over, 0 for no "
+            f"averaging, not {average_update!r:.60}"
+        )
+    return average_update
+
+
 class _BareValue:
     # The value of a rule that was built by hand, without a feature. It answers a rule
     # as a feature does.
@@ -63,8 +125,9 @@ class _BareValue:
     stored = AbstractFeature.stored
     bounds = AbstractFeature.bounds
     _make_bounds = AbstractFeature._make_bounds
+    _check_limits = AbstractFeature._check_limits
     fix_signs = AbstractFeature.fix_signs
-    positive = _bounds = None
+    positive = _bounds = _limits_seen = None
     name = "value"
 
     def __init__(self, value, range) -> None:
@@ -176,7 +239,7 @@ class MCC_LearningRule(ABC):
             self.reduction = reduction
 
         # Weight decay.
-        self.decay = 1.0 - decay if decay else 1.0
+        self.decay = _kept_fraction(decay, self.feature)
 
     # Bounds of a rule that was built without a feature and without a range.
     _default_range = (-1, +1)
@@ -204,12 +267,14 @@ class MCC_LearningRule(ABC):
 
     def _read_rates(self, nu) -> torch.Tensor:
         nu = [nu, nu] if isinstance(nu, (float, int)) else nu
-        pair = [torch.as_tensor(n) for n in nu]
+        pair = [_read_tensor("nu", n) for n in nu]
         if len(pair) != 2:
             raise ValueError(
                 "nu takes one learning rate, or a pair for pre- and post-synaptic "
                 f"events, not {len(pair)}"
             )
+        if not all(n.to_dense().isfinite().all() for n in pair):
+            raise ValueError("nu takes finite learning rates")
         if all(n.numel() == 1 for n in pair):
             return torch.tensor([float(n) for n in pair], dtype=torch.float)
         shape, device = self.connection.topology.param_shape, self.feature.value.device
@@ -246,7 +311,7 @@ class MCC_LearningRule(ABC):
         # Whether ``rate``, which is ``nu[i]``, is other than 0 somewhere. For rates per
         # weight the answer is kept until they change: asking makes a GPU wait.
         if not rate.dim():
-            return bool(rate)
+            return self._nu.tolist()[i] != 0  # no tensor operation
         nu, kept = self._nu, self._nu_used
         if kept is None or not unchanged(nu, *kept[:2]):
             kept = self._nu_used = nu, change_count(nu), nu.flatten(1).any(1).tolist()
@@ -353,7 +418,7 @@ class MCC_LearningRule(ABC):
         buffer = getattr(self, "average_buffer" + slot)
         i = getattr(self, "average_buffer_index" + slot)
         size = (self.average_update, *change.shape)
-        if buffer is None or buffer.shape != size:
+        if not self._same_entries(slot) or buffer is None or buffer.shape != size:
             # The first step; or a file from a network with another ``average_update``,
             # or with other stored weights.
             with torch.inference_mode(False):  # it may outlive that mode
@@ -368,6 +433,89 @@ class MCC_LearningRule(ABC):
             if rate is not None:
                 change = rate * change
             self.feature.entries.add_(change, alpha=sign)
+
+    _kept_for = None  # see _same_entries
+
+    def _same_entries(self, slot: str = "") -> bool:
+        # Whether what the rule keeps, one number per stored weight, still fits the
+        # weights. It does not if ``feature.value`` was given a sparse matrix with other
+        # stored weights since the last call.
+        value = self.feature.value
+        if self._kept_for is None:
+            self._kept_for = {}
+        (kept,) = self._kept_for.get(slot, (value,))
+        self._kept_for[slot] = (value,)
+        if kept is value or not (kept.is_sparse and value.is_sparse):
+            return True
+        old, new = kept._indices(), value._indices()
+        return torch.equal(old.to(new.device), new)
+
+    _kept = None  # see _memory
+
+    def _memory(self, name: str, shape: tuple, dtype: torch.dtype) -> torch.Tensor:
+        # Room on the CPU for a result as large as the weights, the same at every step. The
+        # system may take a large matrix back as soon as it is freed, and then fills a new
+        # one with fresh pages at every step: that took two thirds of the time of a step
+        # with 784 by 400 weights, in some runs and not in others.
+        self._kept = {} if self._kept is None else self._kept
+        kept = self._kept.get(name)
+        if kept is None or kept.shape != shape or kept.dtype != dtype:
+            with torch.inference_mode(False):  # it may outlive that mode
+                kept = torch.empty(tuple(shape), dtype=dtype, device="cpu")
+            self._kept[name] = kept
+        return kept
+
+    # Bytes. The memory of a smaller matrix never goes back to the system (glibc: 128 KiB),
+    # so there is nothing to win, and the questions cost up to 11% of a step.
+    _large_from = 2**17
+
+    def _large_dense(self, w: torch.Tensor) -> bool:
+        # Whether kept memory helps.
+        return (
+            w.is_cpu
+            and self.connection.topology.fills_out
+            and self.feature.stored is None
+            and self.reduction in DEFAULT_REDUCTIONS
+            and w.numel() * w.element_size() >= self._large_from
+        )
+
+    @staticmethod
+    def _plain(w: torch.Tensor, *others) -> bool:
+        # Whether a result can go into kept memory: the type of ``w`` holds a product with
+        # every tensor, and autograd, which needs the results it saw, is not at work. Asked
+        # at every step, so in the cheapest way: ``torch.result_type`` and ``isinstance``
+        # took several times as long, 5% of the step of a small network.
+        dtype, grad = w.dtype, torch.is_grad_enabled()
+        for x in (w, *others):
+            kind = getattr(x, "dtype", dtype)
+            if kind is not dtype and torch.promote_types(kind, dtype) != dtype:
+                return False
+            if grad and getattr(x, "requires_grad", False):
+                return False
+        return True
+
+    def __getstate__(self) -> dict:
+        # Neither a file nor a copy needs what is overwritten at every step.
+        return {k: v for k, v in self.__dict__.items() if k != "_kept"}
+
+    # Which ends of the range have to be finite: 0 for the lower, 1 for the upper.
+    _finite_ends: Tuple[int, ...] = ()
+    _checked_ends = None
+
+    def _check_ends(self) -> None:
+        # Looks again only when an end was changed.
+        low, high = self.feature.range
+        kept = self._checked_ends
+        if kept is not None and unchanged(low, *kept[0]) and unchanged(high, *kept[1]):
+            return
+        for r in [(low, high)[i] for i in self._finite_ends]:
+            if r is None or not torch.isfinite(torch.as_tensor(r)).all():
+                which = " and ".join(("lower", "upper")[i] for i in self._finite_ends)
+                raise ValueError(
+                    f"{type(self).__name__} needs a finite {which} bound for every "
+                    "weight (range = [w_min, w_max])."
+                )
+        self._checked_ends = [(r, change_count(r)) for r in (low, high)]
 
     ### Called by the feature ###
 
@@ -490,7 +638,7 @@ class MCC_LearningRule(ABC):
         state = dict(state)
         if getattr(state.get("update"), "__name__", None) == "_connection_update":
             del state["update"]
-        for name in ("_decay_key", "_nu_used"):
+        for name in ("_decay_key", "_nu_used", "_checked_ends", "_kept_for"):
             state.pop(name, None)  # a change count means nothing in a copy
         if "nu" in state:  # of 0.3.5
             state["_nu"] = state.pop("nu")
@@ -499,6 +647,9 @@ class MCC_LearningRule(ABC):
         if "feature_value" in old:
             bounds = (old.get("min"), old.get("max"))
             self.feature = _BareValue(old["feature_value"], bounds)
+        nu = self.__dict__.get("_nu")
+        if isinstance(nu, torch.Tensor) and nu.dim() == 1:
+            self._nu = nu.cpu()  # from where ``map_location`` put it, see ``nu``
 
 
 class NoOp(MCC_LearningRule):
@@ -530,7 +681,7 @@ class NoOp(MCC_LearningRule):
             feature = _BareValue(feature_value, (None, None))
         self.feature = feature
         if decay:
-            self.decay = 1.0 - decay
+            self.decay = _kept_fraction(decay, feature)
 
     @property
     def feature(self):
@@ -563,7 +714,8 @@ class NoOp(MCC_LearningRule):
     def update(self, **kwargs) -> None:
         # language=rst
         """
-        Apply the decay. Without one nothing is done, and nothing is written.
+        Apply the decay. Without one nothing is done, and nothing is written. The bounds
+        are for learning: a value that only decays goes on towards 0 below its lower one.
         """
         if self.decay != 1.0:
             self.feature.entries.mul_(self.decay)
@@ -611,7 +763,7 @@ class PostPre(MCC_LearningRule):
             "Both pre- and post-synaptic nodes must record spike traces "
             "(use traces='True' on source/target layers)"
         )
-        self.average_update = average_update
+        self.average_update = _read_average(average_update)
         self.continues_update = continues_update
 
     def update(self, **kwargs) -> None:
@@ -654,7 +806,13 @@ class WeightDependentPostPre(MCC_LearningRule):
     clamp that ends every learning step. The change belongs to a spike and does not depend
     on the simulation step ``dt``. Same equations as
     ``bindsnet.learning.WeightDependentPostPre``.
+
+    For a dense connection on a CPU with 128 KiB of weights or more, the rule keeps the
+    memory of its last step for the next one: up to three matrices of the size of the
+    weights. They are not saved.
     """
+
+    _finite_ends = (0, 1)
 
     def __init__(
         self, connection: AbstractMulticompartmentConnection, *args, **kwargs
@@ -673,13 +831,7 @@ class WeightDependentPostPre(MCC_LearningRule):
         assert (
             self.source.traces and self.target.traces
         ), "Both pre- and post-synaptic nodes must record spike traces."
-        assert all(
-            end is not None and torch.isfinite(torch.as_tensor(end)).all()
-            for end in (self.min, self.max)
-        ), (
-            "WeightDependentPostPre needs a finite lower and upper bound for every "
-            "weight (range = [w_min, w_max])."
-        )
+        self._check_ends()
 
     def update(self, **kwargs) -> None:
         # language=rst
@@ -687,6 +839,7 @@ class WeightDependentPostPre(MCC_LearningRule):
         ``w += -nu[0] * s_pre x_post * (w - w_min) + nu[1] * x_pre s_post * (w_max - w)``.
         Both terms use the weights from before the step.
         """
+        self._check_ends()
         c, f = self.connection, self.feature
         w, stored = f.entries, f.stored
         low, high = self.min, self.max
@@ -697,7 +850,12 @@ class WeightDependentPostPre(MCC_LearningRule):
                 for x in (low, high)
             )
         rate_pre, rate_post = self.learning_rate(0), self.learning_rate(1)
-        down = up = None
+        if self._large_dense(w) and self._step_in_kept_memory(
+            w, (low, high), (rate_pre, rate_post)
+        ):
+            super().update(**kwargs)
+            return
+        self._kept = down = up = None
         if self._on(0, rate_pre):
             corr = c.topology.corr_sum(c.pre("s"), c.post("x"), self.reduction, stored)
             down = _times(corr.mul_(rate_pre), w - low)
@@ -711,6 +869,28 @@ class WeightDependentPostPre(MCC_LearningRule):
         elif down is not None:
             w.sub_(down)
         super().update(**kwargs)
+
+    def _step_in_kept_memory(self, w, ends, rates) -> bool:
+        # The step of ``update`` where ``_large_dense``. False, and nothing done, where kept
+        # memory cannot be used.
+        c = self.connection
+        traces = [(c.pre(a), c.post(b)) for a, b in (("s", "x"), ("x", "s"))]
+        if not self._plain(w, *ends, *rates, *traces[0], *traces[1]):
+            return False
+        # Both terms are subtracted: the one that raises a weight has the sign of
+        # ``w - w_max``. So the room to either end is made in one operation.
+        terms = []
+        for i, name in enumerate(("down", "up")):
+            if self._on(i, rates[i]):
+                pre, post = traces[i]
+                out = self._memory("corr", c.topology.param_shape, pre.dtype)
+                corr = c.topology.corr_sum(pre, post, self.reduction, None, out)
+                room = self._memory(name, w.shape, w.dtype)
+                torch.sub(w, ends[i], out=room)
+                terms.append(room.mul_(corr.mul_(rates[i])))
+        if terms:
+            w.sub_(terms[0] if len(terms) == 1 else terms[1].add_(terms[0]))
+        return True
 
 
 class Hebbian(MCC_LearningRule):
@@ -746,10 +926,12 @@ class Hebbian(MCC_LearningRule):
         c, positive = self.connection, self.feature.positive
         if positive is not None:
             self.feature.entries.abs_()
-        self.add(c.pre("s"), c.post("x"), self.nu[0], 1.0)
-        self.add(c.pre("x"), c.post("s"), self.nu[1], 1.0)
-        if positive is not None:
-            self.feature.entries.mul_(positive * 2.0 - 1.0)
+        try:
+            self.add(c.pre("s"), c.post("x"), self.nu[0], 1.0)
+            self.add(c.pre("x"), c.post("s"), self.nu[1], 1.0)
+        finally:
+            if positive is not None:
+                self.feature.entries.mul_(positive * 2.0 - 1.0)
         super().update(**kwargs)
 
 
@@ -772,6 +954,7 @@ class DiehlAndCook(MCC_LearningRule):
     """
 
     _default_range = (0.0, 1.0)
+    _finite_ends = (1,)
 
     def __init__(
         self,
@@ -796,9 +979,11 @@ class DiehlAndCook(MCC_LearningRule):
         super().__init__(connection, *args, **kwargs)
 
         assert self.source.traces, "Pre-synaptic nodes must record spike traces."
-        assert (
-            self.max is not None and torch.isfinite(torch.as_tensor(self.max)).all()
-        ), "DiehlAndCook needs a finite upper weight bound (range[1] = w_max)."
+        self._check_ends()
+        if not math.isfinite(x_tar):
+            raise ValueError(f"x_tar takes a finite trace value, not {x_tar}")
+        if not (math.isfinite(mu) and mu >= 0):
+            raise ValueError(f"mu takes a finite exponent of 0 or more, not {mu}")
         self.x_tar = float(x_tar)
         self.mu = float(mu)
 
@@ -807,22 +992,73 @@ class DiehlAndCook(MCC_LearningRule):
         """
         ``w += nu[1] * (x_pre - x_tar) s_post * (w_max - w) ** mu``.
         """
+        self._check_ends()
         rate = self.learning_rate(1)
         if self._on(1, rate):
-            c, f = self.connection, self.feature
-            pre, post = c.pre("x") - self.x_tar, c.post("s")
-            corr = c.topology.corr_sum(pre, post, self.reduction, f.stored)
-            high = self.max
-            if f.stored is not None and isinstance(high, torch.Tensor):
-                high = high.expand(f.value.shape[1:])[f.stored]
-            factor = high - f.entries
-            if self.mu != 1.0:
-                factor = factor.clamp(min=0.0) ** self.mu
-            f.entries.add_(rate * corr * factor)
+            self._add_change(rate)
         super().update(**kwargs)
+
+    def _add_change(self, rate) -> None:
+        c, f, w = self.connection, self.feature, self.feature.entries
+        pre, post, high = c.pre("x") - self.x_tar, c.post("s"), self.max
+        if self._large_dense(w) and self._plain(w, high, rate, pre, post):
+            return self._step_of_large(w, high, rate, pre, post)
+        self._kept = None
+        if f.stored is not None and isinstance(high, torch.Tensor):
+            high = high.expand(f.value.shape[1:])[f.stored]
+        self._step(w, high, rate, pre, post)
+
+    def _step(self, w, high, rate, pre, post) -> None:
+        shape, stored = self.connection.topology, self.feature.stored
+        corr = shape.corr_sum(pre, post, self.reduction, stored)
+        room = high - w
+        if self.mu != 1.0:
+            room = room.clamp(min=0.0) ** self.mu
+        w.add_(rate * corr * room)
+
+    def _step_of_large(self, w, high, rate, pre, post) -> None:
+        # In a batch some neuron nearly always spikes. For small weights and other shapes
+        # the question costs up to 4% of a step, unless most steps are silent.
+        spikes = int(torch.count_nonzero(post)) if len(post) == 1 else post.numel()
+        if not spikes:
+            return
+        # With one thread it is faster to take the weights of a few neurons out and to put
+        # them back than to go through all of them. With several threads it is slower.
+        few = 10 * spikes <= post.size(1) and w.dim() == 2
+        if few and torch.get_num_threads() == 1:
+            who = post[0].nonzero()[:, 0]
+            rate, high = (
+                x.expand(w.shape)[:, who] if getattr(x, "ndim", 0) else x
+                for x in (rate, high)
+            )
+            part = w.index_select(1, who)
+            self._step(part, high, rate, pre, post.index_select(1, who))
+            w.index_copy_(1, who, part)
+            return
+        shape = self.connection.topology
+        corr = self._memory("corr", shape.param_shape, pre.dtype)
+        room = self._memory("room", w.shape, w.dtype)
+        shape.corr_sum(pre, post, self.reduction, None, corr)
+        torch.sub(w, high, out=room)
+        if self.mu != 1.0:
+            room.neg_().clamp_(min=0.0).pow_(self.mu).neg_()
+        w.sub_(room.mul_(corr.mul_(rate)))
 
 
 ### Reward rules ###
+
+
+def _read_reward(rule, kwargs: dict, samples: int):
+    # The reward of this step, in the form that multiplies an eligibility.
+    if "reward" not in kwargs:
+        raise ValueError(
+            f"{type(rule).__name__} learns from a reward: give one with "
+            "Network.run(..., reward=...)"
+        )
+    reward = kwargs["reward"]
+    if not isinstance(reward, (float, int, torch.Tensor, Number)):
+        raise TypeError(f"reward takes a number or a tensor, not {reward!r:.60}")
+    return _fit_reward(reward, rule.connection.topology, rule.feature.stored, samples)
 
 
 def _fit_reward(reward, shape, stored, samples):
@@ -840,6 +1076,15 @@ def _fit_reward(reward, shape, stored, samples):
     if one_each:
         n_dims = 1 if stored is not None else len(shape.param_shape)
         return reward if reward.dim() == n_dims + 1 else reward.view(-1, *[1] * n_dims)
+    form = (samples, *shape.param_shape)
+    if reward.dim() > len(form) or any(
+        a not in (1, b) for a, b in zip(reward.shape[::-1], form[::-1])
+    ):
+        raise ValueError(
+            f"reward of shape {tuple(reward.shape)} does not fit weights of shape "
+            f"{form[1:]} and {samples} samples. One reward per sample has shape "
+            f"{(samples, *[1] * len(form[1:]))}"
+        )
     if stored is not None and reward.numel() > 1:
         return spread(reward, shape.param_shape)[..., stored[0], stored[1]]
     return reward
@@ -911,6 +1156,7 @@ class MSTDP(MCC_LearningRule):
     average_buffer = None
     average_buffer_index = 0
     zero_lag = False
+    _takes_reward = True  # which ``Updating`` cannot give
     _decay_key = None
 
     def __init__(
@@ -939,10 +1185,10 @@ class MSTDP(MCC_LearningRule):
         :param continues_update: If True, the update will be applied after every update, if False, only after the average_update buffer is full
         """
         super().__init__(connection, *args, **kwargs)
-        self.tc_plus = torch.tensor(tc_plus)
-        self.tc_minus = torch.tensor(tc_minus)
+        self.tc_plus = _read_constant("tc_plus", tc_plus, zero=True)
+        self.tc_minus = _read_constant("tc_minus", tc_minus, zero=True)
         self.zero_lag = zero_lag
-        self.average_update = average_update
+        self.average_update = _read_average(average_update)
         self.continues_update = continues_update
 
     def _past(self) -> tuple:
@@ -978,6 +1224,7 @@ class MSTDP(MCC_LearningRule):
         """
         c, f = self.connection, self.feature
         s_pre, s_post = c.pre("s"), c.post("s")
+        reward = _read_reward(self, kwargs, len(s_pre))
         _update_decays(self)
         past = self._prev_source_s
         if past is not None and len(past) != len(s_pre):  # another batch size
@@ -990,7 +1237,6 @@ class MSTDP(MCC_LearningRule):
         if self.zero_lag:
             self._remember(s_pre, s_post, kwargs)
 
-        reward = _fit_reward(kwargs["reward"], c.topology, f.stored, len(s_pre))
         rate = self.learning_rate(0)
         if self.average_update:
             if self._prev_target_s is None:
@@ -1058,6 +1304,7 @@ class MSTDPET(MCC_LearningRule):
     average_buffer = None
     average_buffer_index = 0
     zero_lag = False
+    _takes_reward = True  # which ``Updating`` cannot give
     _decay_key = None
 
     def __init__(
@@ -1088,11 +1335,11 @@ class MSTDPET(MCC_LearningRule):
         :param continues_update: If True, the update will be applied after every update, if False, only after the average_update buffer is full
         """
         super().__init__(connection, *args, **kwargs)
-        self.tc_plus = torch.tensor(tc_plus)
-        self.tc_minus = torch.tensor(tc_minus)
-        self.tc_e_trace = torch.tensor(tc_e_trace)
+        self.tc_plus = _read_constant("tc_plus", tc_plus, zero=True)
+        self.tc_minus = _read_constant("tc_minus", tc_minus, zero=True)
+        self.tc_e_trace = _read_constant("tc_e_trace", tc_e_trace)
         self.zero_lag = zero_lag
-        self.average_update = average_update
+        self.average_update = _read_average(average_update)
         self.continues_update = continues_update
 
     def update(self, **kwargs) -> None:
@@ -1115,7 +1362,7 @@ class MSTDPET(MCC_LearningRule):
         s_pre, s_post = c.pre("s"), c.post("s")
         _update_decays(self)
         form = shape.param_shape if f.stored is None else f.entries.shape
-        reward = _fit_reward(kwargs["reward"], shape, f.stored, len(s_pre))
+        reward = _read_reward(self, kwargs, len(s_pre))
         several = isinstance(reward, torch.Tensor) and reward.numel() > 1
         # One trace per sample, unless the shape may sum the batch first and nothing
         # treats the samples differently.
@@ -1124,10 +1371,11 @@ class MSTDPET(MCC_LearningRule):
         )
         n, trace = len(s_pre) if per_sample else 1, self.eligibility_trace
         if (
-            trace is None
+            not self._same_entries()  # a sparse weight got other stored ones
+            or trace is None
             or self.p_plus is None
             or len(self.p_plus) != len(s_pre)
-            or trace.shape[1:] != form  # a sparse weight got other stored entries
+            or trace.shape[1:] != form
         ):
             self.p_plus, self.p_minus = torch.zeros_like(s_pre), torch.zeros_like(
                 s_post
@@ -1224,6 +1472,7 @@ class Rmax(MCC_LearningRule):
     # None: nothing yet.
     state = ("eligibility_trace",)
     eligibility_trace = None
+    _takes_reward = True  # which ``Updating`` cannot give
     _decay_key = None
 
     def __init__(
@@ -1254,8 +1503,8 @@ class Rmax(MCC_LearningRule):
         assert isinstance(
             self.target, SRM0Nodes
         ), "Rmax needs stochastically firing neurons, use SRM0Nodes."
-        self.tc_c = torch.tensor(tc_c)
-        self.tc_e_trace = torch.tensor(tc_e_trace)
+        self.tc_c = _read_constant("tc_c", tc_c, zero=True)
+        self.tc_e_trace = _read_constant("tc_e_trace", tc_e_trace)
         connection.keep_delivered_trace = True
         self._warn_of_unequal_kernels()
 
@@ -1293,6 +1542,11 @@ class Rmax(MCC_LearningRule):
             # Worked out on the CPU, so that every device takes the same numbers.
             tc_c, tc_e_trace = (torch.as_tensor(tc).cpu() for tc in constants)
             ratio, decay = tc_c / self.dt, 1 - self.dt / tc_e_trace
+            if (decay <= -1).any():
+                raise ValueError(
+                    f"tc_e_trace is at most half a time step ({self.dt:g} ms): the "
+                    "eligibility trace would grow without limit"
+                )
             self._hebbian = bool(ratio.isinf().any())
             self._ratio, self._decay = (
                 c.to(key[1], torch.float32) if c.dim() else c.item()
@@ -1320,7 +1574,7 @@ class Rmax(MCC_LearningRule):
         s = c.target.s.reshape(p.shape)  # not made float first: that costs a call
         stored = f.stored
         self._update_constants()
-        reward = _fit_reward(kwargs["reward"], shape, stored, len(x_pre))
+        reward = _read_reward(self, kwargs, len(x_pre))
 
         if p.is_cuda and not isinstance(self._ratio, torch.Tensor):
             below = torch.rsub(p, 1.0, alpha=-self._ratio)  # 1 + ratio * p in one call
@@ -1334,7 +1588,7 @@ class Rmax(MCC_LearningRule):
 
         form = shape.param_shape if stored is None else f.entries.shape
         size, trace = (len(x_pre), *form), self.eligibility_trace
-        if trace is None or trace.shape != size:
+        if not self._same_entries() or trace is None or trace.shape != size:
             # The first step, another batch size, or other stored weights.
             with torch.inference_mode(False):  # it may outlive that mode
                 trace = torch.zeros(size, device=x_pre.device)

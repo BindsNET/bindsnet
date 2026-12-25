@@ -5,7 +5,13 @@ from typing import Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 
-from bindsnet.network.shapes.base import Topology, from_old_arguments, spread
+from bindsnet.network.shapes.base import (
+    Topology,
+    _check_fit,
+    _read_tensor,
+    from_old_arguments,
+    spread,
+)
 from bindsnet.network.shapes.conv import _check_samples, _per_dimension
 from bindsnet.network.shapes.dense import Dense
 
@@ -70,7 +76,7 @@ class Local(Topology):
     def _windows(self, x: torch.Tensor) -> torch.Tensor:
         # What the kernels read at each location, ``[batch, in_channels, 1, locations,
         # kernel]``: the filters share it.
-        if x[0].numel() != self.source.n:
+        if x.shape[1:].numel() != self.source.n:
             # ``Network.run`` also takes ``[time, *source.shape]``, and then reads the
             # channels as the batch. For one channel that is one sample, which is right.
             raise ValueError(
@@ -394,9 +400,11 @@ def MCC_LocalConnection(
 
     w = kwargs.pop("w", None)
     low, high = (
-        torch.as_tensor(kwargs.get(k, d), dtype=torch.float32)
+        _read_tensor(k, kwargs.get(k, d), dtype=torch.float32)
         for k, d in (("wmin", -torch.inf), ("wmax", torch.inf))
     )
+    _check_fit("wmin", low, mask.shape)
+    _check_fit("wmax", high, mask.shape)
     if w is None:
         # Drawn with numpy, as in ``LocalConnection``: one seed gives the same weights.
         w = torch.zeros(source.n, target.n)
@@ -405,7 +413,7 @@ def MCC_LocalConnection(
             w = low + w * (high - low)
         w = w.to(w_dtype)
     else:
-        w = torch.as_tensor(w)
+        w = _read_tensor("w", w)
         if w.shape != mask.shape:
             raise ValueError(f"w has shape {tuple(w.shape)}, not {tuple(mask.shape)}")
         mask = mask.to(w.device)

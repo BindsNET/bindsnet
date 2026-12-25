@@ -1,5 +1,6 @@
 import tempfile
 import warnings
+from numbers import Number
 from typing import Dict, Iterable, Optional, Sequence, Type, Union
 
 import torch
@@ -59,6 +60,13 @@ def load(
         network.learning = learning
 
     return network
+
+
+# Options of ``Network.run`` that are given by name, and what the names stand for.
+_NAMED_IN_RUN = {
+    **dict.fromkeys(("inputs", "clamp", "unclamp", "injects_v"), "layer"),
+    **dict.fromkeys(("masks", "a_plus", "a_minus"), "connection"),
+}
 
 
 class Network(torch.nn.Module):
@@ -542,6 +550,8 @@ class Network(torch.nn.Module):
         masks = kwargs.get("masks", {})
         injects_v = kwargs.get("injects_v", {})
 
+        self._warn_of_unknown_names(inputs, kwargs)
+
         # Compute reward.
         if self.reward_fn is not None:
             kwargs["reward"] = self.reward_fn.compute(**kwargs)
@@ -553,6 +563,10 @@ class Network(torch.nn.Module):
                 if isinstance(inputs[key], Stream):
                     streams[key] = inputs[key]
                     continue  # its steps are [batch, n_0, ...]
+                if not isinstance(inputs[key], torch.Tensor):
+                    raise TypeError(
+                        f"inputs: {key!r} needs a tensor or a stream, not {type(inputs[key]).__name__}"
+                    )
                 # goal shape is [time, batch, n_0, ...]
                 if len(inputs[key].size()) == 1:
                     # current shape is [n_0, ...]
@@ -585,7 +599,16 @@ class Network(torch.nn.Module):
                 break
 
         # Effective number of timesteps.
+        if not isinstance(time, (int, float, Number, torch.Tensor)):
+            raise TypeError(f"time takes a number, not {time!r:.60}")
         timesteps = int(time / self.dt)
+        for key, x in inputs.items():
+            if isinstance(x, Stream) or key not in self.layers:
+                continue  # a stream makes its steps as they are asked for
+            if len(x) < timesteps:
+                raise ValueError(
+                    f"inputs: {key!r} has {len(x)} time steps, and the run {timesteps}"
+                )
 
         # Run synapse updates.
         if "a_minus" in kwargs:
@@ -697,6 +720,31 @@ class Network(torch.nn.Module):
         # Re-normalize connections.
         for c in self.connections:
             self.connections[c].normalize()
+
+    def _warn_of_unknown_names(self, inputs: dict, options: dict) -> None:
+        # What ``run`` is given under a name the network does not have is not used, and a
+        # connection to a layer that is not in the network passes on no spike.
+        for option, x in (("inputs", inputs), *options.items()):
+            kind = _NAMED_IN_RUN.get(option)
+            if kind is None or not isinstance(x, dict):
+                continue
+            known = self.layers if kind == "layer" else self.connections
+            unknown = [name for name in x if name not in known]
+            if unknown:
+                warnings.warn(
+                    f"{option}: the network has no {kind} "
+                    f"{', '.join(map(repr, unknown))}; it is not used"
+                )
+        layer = self.layers.get
+        for names, c in self.connections.items():
+            if layer(names[0]) is c.source and layer(names[1]) is c.target:
+                continue
+            for name, built_with in zip(names, (c.source, c.target)):
+                if layer(name) is not built_with:
+                    warnings.warn(
+                        f"connection {names}: {name!r} is not the layer that the "
+                        "connection was built with, whose spikes it reads"
+                    )
 
     def reset_state_variables(self) -> None:
         # language=rst

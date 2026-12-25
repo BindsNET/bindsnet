@@ -14,7 +14,9 @@ sample on a CPU, else within the limits of ``test_mcc_equivalence.py``. Each doc
 names deliberate errors that its test was seen to catch.
 """
 
+import copy
 import functools
+import io
 import math
 import warnings
 
@@ -40,6 +42,12 @@ NU = (0.03, 0.05)  # unequal, so an exchanged rate shows
 ATOL, RTOL = 1e-5, 1e-6
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 DEVICES = ["cpu", pytest.param("cuda", marks=needs_gpu)]
+
+
+@pytest.fixture(autouse=True)
+def every_size_is_large(monkeypatch):
+    """So that the small matrices of these tests take the step of the large ones."""
+    monkeypatch.setattr(M.MCC_LearningRule, "_large_from", 0)
 
 
 def _uniform(*shape, seed=0, low=0.0, high=1.0):
@@ -461,7 +469,7 @@ def test_every_limit_must_be_finite(limits, sparse):
     )
     if limits is not None:
         weight.range = limits
-    with pytest.raises(AssertionError, match="finite"):
+    with pytest.raises(ValueError, match="finite"):
         T.MulticompartmentConnection(source, target, device="cpu", pipeline=[weight])
 
 
@@ -578,6 +586,172 @@ def test_no_matrix_per_sample(sparse):
     _moved(c.w, start)
     # A sparse weight has three indices for each of its entries.
     assert watch.size <= (3 if sparse else 1) * 40 * 30
+
+
+class _NewMatrices(TorchDispatchMode):
+    """Counts results of ``size`` numbers that are not in the memory of an argument."""
+
+    def __init__(self, size):
+        super().__init__()
+        self.size, self.made = size, []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        out = func(*args, **kwargs)
+        given = [
+            x.untyped_storage()._cdata
+            for x in (*args, *kwargs.values())
+            if isinstance(x, torch.Tensor)
+        ]
+        if isinstance(out, torch.Tensor) and out.numel() >= self.size:
+            if out.untyped_storage()._cdata not in given:
+                self.made.append(str(func))
+        return out
+
+
+def _large(dtype=torch.float32, limits=(0.0, 1.0), **options):
+    """The dense case with its weights in ``dtype``, and some activity for it."""
+    c = case("dense")
+    w = c.weights(0.2, 0.8).to(dtype)
+    options = {"value_dtype": dtype, "range": list(limits), **options}
+    return c.connection(w, 1, **options), list(c.activity(8))
+
+
+@pytest.mark.parametrize("nu", [NU, (NU[0], 0.0), (0.0, NU[1])])
+@pytest.mark.parametrize("form", ["numbers", "one per weight"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_a_step_makes_no_new_matrix(dtype, form, nu):
+    """The system may take a large matrix back when it is freed. A new one at every step
+    then has to be filled with fresh pages: two thirds of the step for 784 by 400 weights.
+
+    Caught: any one of the three matrices made anew.
+    """
+    limits = (0.0, 1.0)
+    if form == "one per weight":
+        limits = [torch.full((7, 5), x, dtype=dtype) for x in limits]
+    conn, activity = _large(dtype, limits, nu=nu)
+    _learn(conn, activity[0])
+    start = conn.w.clone()
+    with _NewMatrices(conn.w.numel()) as watch:
+        for step in activity[1:]:
+            _learn(conn, step)
+    _moved(conn.w, start)
+    assert watch.made == []
+
+
+def _learns_like(a, b, steps):
+    for step in steps:
+        _learn(a, step)
+        _learn(b, step)
+        assert torch.equal(a.w.cpu(), b.w.cpu())
+
+
+@pytest.mark.parametrize("how", ["deepcopy", "file"])
+def test_a_copy_has_its_own_memory(how):
+    """Neither a copy nor a file holds the matrices that every step overwrites, and the
+    copy learns on by itself.
+
+    Caught: the matrices left in the state of the rule.
+    """
+    conn, steps = _large()
+    _learn(conn, steps[0])
+    rule = conn.update_rule
+    assert len(rule._kept) == 3
+    if how == "deepcopy":
+        other = copy.deepcopy(conn)
+    else:
+        file = io.BytesIO()
+        torch.save(conn, file)
+        file.seek(0)
+        other = torch.load(file, weights_only=False)
+    assert other.update_rule._kept is None
+    _learns_like(conn, other, steps[1:4])
+    memory = {id(m) for m in rule._kept.values()}
+    assert memory.isdisjoint(id(m) for m in other.update_rule._kept.values())
+
+
+@pytest.mark.parametrize("change", ["double", "one set per sample"])
+def test_weights_that_change_their_type_or_form(change):
+    """Against the same rule that starts every step without memory.
+
+    Caught: memory in single precision kept for weights in double, which loses digits
+    without a message; memory of the old size (torch warns when it makes it larger).
+    """
+    (conn, steps), (other, _) = _large(), _large()
+    _learns_like(conn, other, steps[:2])
+    for c in (conn, other):
+        weight = c.pipeline[0]
+        if change == "double":
+            c.double()
+        else:
+            weight.value = weight.value.repeat(3, 1, 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for step in steps[2:]:
+            other.update_rule._kept = None
+            _learns_like(conn, other, [step])
+    kind = torch.float64 if change == "double" else torch.float32
+    assert conn.w.dtype == kind and conn.w.dim() == (2 if change == "double" else 3)
+
+
+def test_memory_made_in_inference_mode_is_used_after_it():
+    """Caught: memory made as the mode has it (an error at the next step)."""
+    (conn, steps), (other, _) = _large(), _large()
+    with torch.inference_mode():
+        _learn(conn, steps[0])
+    _learn(other, steps[0])
+    _learns_like(conn, other, steps[1:4])
+
+
+def test_traces_that_ask_for_a_gradient():
+    """torch refuses to write a result into given memory if it has to remember it.
+
+    Caught: the memory used all the same (an error), also in the next step, where only the
+    weights lead back to such a trace.
+    """
+    (conn, steps), (other, _) = _large(), _large()
+    for i, (s_pre, s_post, x_pre, x_post) in enumerate(steps[:4]):
+        _learn(other, steps[i])
+        if i == 2:
+            x_pre = x_pre.clone().requires_grad_()
+        _learn(conn, (s_pre, s_post, x_pre, x_post))
+        assert torch.equal(conn.w, other.w)
+        assert conn.pipeline[0].value.requires_grad == (i >= 2)
+
+
+@pytest.mark.parametrize("name", ["sparse", "conv 1d", "local 2d", "own reduction"])
+def test_memory_is_kept_for_a_dense_connection_only(name):
+    """The others gained nothing from it, and asking for it slowed their step by 5 to 8
+    percent.
+
+    Caught: each of them sent the way of the dense one.
+    """
+    c, options = case(name if name != "own reduction" else "dense"), {}
+    if name == "own reduction":
+        options = {"reduction": lambda x, dim: x.sum(dim)}
+    conn = c.connection(c.weights(0.2, 0.8), 1, range=[0.0, 1.0], **options)
+    conn.update_rule._memory = None  # an error if it is called
+    start = conn.w.to_dense().clone()
+    for step in c.activity(3):
+        _learn(conn, step)
+    _moved(conn.w, start)
+
+
+@needs_gpu
+def test_no_memory_is_kept_on_a_gpu():
+    """Caught: memory on the CPU for weights on a GPU (an error); memory that stays after
+    the move.
+    """
+    conn, steps = _large()
+    _learn(conn, steps[0])
+    conn.to("cuda")
+    start = conn.w.clone()
+    _learn(conn, steps[1])
+    assert conn.update_rule._kept is None
+    _moved(conn.w, start.cpu())
+    conn.to("cpu")
+    _learn(conn, steps[2])
+    assert len(conn.update_rule._kept) == 3
 
 
 # --- In a network, against the equations and the old classes ---------------------------

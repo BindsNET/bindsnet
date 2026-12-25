@@ -215,8 +215,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - The multicompartment `MSTDP` rule with more than one sample per batch adds its update
   to the weights in one step instead of two, so the weights are rounded once. The
   formula is the same. Before, its rounding error was up to 1.5 times that of the old
-  `MSTDP` rule (batch 64); now it is about the same, except on a CPU with
-  `MKL_CBWR=COMPATIBLE`, where it can still be larger. Affects networks that use this
+  `MSTDP` rule (batch 64); now it is about the same, except on a CPU with fewer than
+  about 16 target neurons or with `MKL_CBWR=COMPATIBLE`, where it can still be larger. Affects networks that use this
   rule on a dense weight, without `average_update`, with a batch above 1 and a reward
   that is a number: weights change in the last digits. In a long run a spike can then
   move, and from there the run differs from one made with an older version. A learning
@@ -385,7 +385,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   connections, above), and sparse learning keeps its pattern. Both limits must be finite
   for every weight, and both layers must record traces, or building the rule is an error.
   The old rule accepts limits that are finite for some of the weights only; the others
-  then become NaN.
+  then become NaN. For a dense connection on a CPU with 128 KiB of weights or more, the
+  rule keeps the memory of its last step, up to three matrices of the size of the
+  weights. Without it, most runs spent the larger part of each step on getting new memory
+  from the system.
 - `MCC_learning.Rmax`: the rule `Rmax` for a `MulticompartmentConnection` of every shape
   with weights, except the mean field, also with a mask or a sparse weight. The old rule
   works on dense connections, `SparseConnection` and `LocalConnection` only. Differences
@@ -433,6 +436,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `test/network/test_conv_equivalence.py` and `test_shape_conv.py`: compare the
   multicompartment convolutions with the old classes, and with a plain double-precision
   loop. `test_local_equivalence.py` and `test_shape_local.py` do so for local connections.
+- `test/network/test_random_cases.py`: random shapes, sizes, options and spikes, drawn with
+  Hypothesis, give what the plain double-precision loop gives, for every shape and rule.
+  `BINDSNET_EXAMPLES=5000` searches that many new cases per test.
+- `test/network/test_robustness.py`: wrong and unusual use of a multicompartment
+  connection gives a right result or an error that names the mistake.
 - `test/network/test_shape_pool.py`: compares the multicompartment max pooling with the
   old classes, and with a plain double-precision loop.
 - `examples/benchmark/mcc_vs_old_bench.py`: time and memory of the old connection
@@ -489,6 +497,40 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   connection before its layers too: add the layers first.
 
 ### Changed
+- A `MulticompartmentConnection` refuses what can only give a wrong number, with an error
+  that names the argument. Before, each of these ran, and gave wrong weights, NaN or no
+  learning without a message:
+  - a list of features in the place of `device`, which left the connection without them;
+  - one learning feature in two connections, or twice in one pipeline;
+  - `norm` that is NaN, infinite or below 0; `decay` (`weight_decay`) outside 0 to 1;
+    learning rates that are not finite; a negative time constant, or a `tc_e_trace` of 0;
+    `x_tar` or `mu` of `DiehlAndCook` that is NaN; a negative `average_update`;
+  - `norm_frequency` other than `"sample"` and `"time step"`; text for `enforce_polarity`;
+  - limits assigned later that are NaN, of another size, or exchanged; for
+    `WeightDependentPostPre` and `DiehlAndCook` also limits that are no longer finite;
+  - a mask of another size on a sparse weight, and fewer values than weights on a
+    convolution or local connection (a single number still works);
+  - `Rmax` with a `tc_e_trace` of half a time step or less, whose trace grew to infinity;
+  - an `Updating` sub-feature for `MSTDP`, `MSTDPET` or `Rmax`, which gets no reward and
+    failed at the first step.
+- A `MulticompartmentConnection` gives a warning for an option that neither it nor its
+  learning rule reads, such as a misspelled `tc_pluss`, and for a linked feature with a
+  value or a rule of its own. `Network.run` gives one for inputs, clamps, masks and
+  `a_plus`/`a_minus` under a name that the network does not have, and for a connection that
+  was built between other layers than those it was added to, whose output stays 0. A
+  `decay` too small to change numbers of the weights' type gives one (1e-4 with
+  `torch.float16`), and `MCC_SparseConnection` with `wmin` above 0, which stores every
+  synapse. Before, all of these were silent. Results do not change.
+- A layer gives a warning for an option it does not use, such as `tresh=-50` or a `name`.
+  Before, every layer class took any keyword and dropped it without a message. Results do
+  not change.
+- `WeightDependentPostPre` and `DiehlAndCook` of the multicompartment system raise a
+  `ValueError` for limits that are not finite, no longer an `AssertionError`.
+- `MCC_learning.DiehlAndCook` is faster on a CPU for a dense connection with 128 KiB of
+  weights or more. It keeps the memory of its last step, two matrices of the size of the
+  weights. With one sample, a step without output spikes leaves the weights alone, and if
+  torch has one thread, the rule touches only the weights of the neurons that spiked, up
+  to a tenth of them. Results do not change.
 - The examples pass `spike_dtype=torch.bool` to the spike encoders (the
   `EnvironmentPipeline` examples through `functools.partial`), so they show the
   0.4.0 default and print no warning. The two benchmark scripts pass
@@ -535,6 +577,47 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   has, so `summary` counted no synapses. Spikes do not change. Affects code that looks these connections up by name
   (`("0", "1")` is now `("Input", "1")`), or loads a `state_dict` of a converted network
   that an older version saved (`0_to_1.w` is now `Input_to_1.w`).
+- A feature that `append_pipeline`, `insert_pipeline` or the constructor of a
+  `MulticompartmentConnection` refuses leaves nothing behind. Before, it stayed in the
+  pipeline and was used, or was accepted without a check when it was tried again.
+- A learning rule starts afresh when a sparse matrix with other stored weights is written
+  into `feature.value`. Before, `MSTDPET`, `Rmax` and averaging went on with the numbers of
+  the old places, if both matrices store equally many weights.
+- A learning step that fails leaves the weights of `Hebbian` with their signs, and the
+  traces of `MSTDP` where they were.
+- A network loaded with `torch.load(..., map_location="cuda")` can be moved back to the
+  CPU. Before, the time step of its layers stayed on the GPU and the next run failed.
+- `AdaptationBaseSynapsHistory` and `AdaptationBaseOtherSynaps` move to a GPU with their
+  network. Before, their small network stayed behind and the next step failed.
+- A feature added to a connection without features gets the device of the connection, also
+  after a move.
+- Two features of one name can both be taken out of a pipeline.
+- `Weight` takes a sparse tensor, one number as `nu`, and limits as lists or numpy arrays.
+- `Network.run` names what is wrong with an input that is not a tensor or is shorter than
+  the run, and with a `time` that is not a number. Rules that learn from a reward say so
+  when it is missing. Before, these gave errors that named no argument.
+- Normalizing weights that have nearly vanished counts their sum as 0, so they stay near 0.
+  Before, if `norm` divided by the sum was more than the type of the weights holds, they
+  became infinite or NaN and stayed so: after 10,000 silent steps with `weight_decay=0.01`, or in `float16`
+  below a sum of about 2e-5. The old connections still do this.
+- `MSTDP` on a dense connection keeps the weights when the reward times the learning rate
+  is very large. Before, from about 1e8, two parts of the change that cancel took all
+  digits of the weights with them. Up to a product of 1 nothing changes; above it, the last
+  digit can.
+- `data_based_normalization` does not scale a layer that was silent on all of the data.
+  Before, it divided the weights by 0, and they became infinite or NaN.
+- `Weight` accepts a masked weight that lies outside of `range`: the mask holds it at 0.
+- Loading a `state_dict` no longer writes into the input of the last run. An `Input` layer
+  keeps the last step of the caller's tensor, and the file was read into that place: the
+  same data gave another result in the next run. Affects the old connections too.
+- Loading a `state_dict` that holds the signs of `enforce_polarity` into a connection built
+  without that option gives a warning. Before, the signs were dropped without a message.
+- A whole network read with `torch.load(..., map_location=...)` takes new features, and
+  keeps its two learning rates on the CPU, where reading them does not hold up a GPU.
+- `CSRMNodes` on a GPU takes another batch size, and a file that was read to the CPU, and a
+  `NetworkMonitor` without `time` works on a GPU; `MCC_Connection` and the like take
+  weights on the CPU together with `device="cuda"` and limits. Before, these raised errors
+  about devices.
 - `import bindsnet` no longer switches off the warnings of the whole program. The ALOV300
   data set, which `bindsnet.datasets` loads, did so in every release since 2019, so no
   warning of BindsNET, or of any other package, was shown after the import. Expect

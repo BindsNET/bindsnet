@@ -16,7 +16,7 @@ network = Network(dt=1.0)
 # Layers of neurons.
 inpt = Input(n=80 * 80, shape=[1, 1, 1, 80, 80], traces=True)
 middle = IzhikevichNodes(n=100, traces=True)
-out = IzhikevichNodes(n=4, refrac=0, traces=True)
+out = IzhikevichNodes(n=4, traces=True)
 
 # Connections between layers.
 inpt_middle = Connection(source=inpt, target=middle, wmin=0, wmax=1)

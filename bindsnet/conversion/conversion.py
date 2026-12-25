@@ -80,6 +80,11 @@ class FeatureExtractor(nn.Module):
         return activations
 
 
+def _largest(activations: torch.Tensor, percentile: float) -> float:
+    # What a layer is scaled by. One that was silent on all of the data is not scaled.
+    return np.percentile(activations.cpu(), percentile) or 1.0
+
+
 def data_based_normalization(
     ann: Union[nn.Module, str], data: torch.Tensor, percentile: float = 99.9
 ):
@@ -130,7 +135,7 @@ def data_based_normalization(
 
                 if isinstance(module, nn.ReLU):
                     if prev_module is not None:
-                        scale_factor = np.percentile(activations.cpu(), percentile)
+                        scale_factor = _largest(activations, percentile)
 
                         prev_module.weight *= prev_factor / scale_factor
                         prev_module.bias /= scale_factor
@@ -142,7 +147,7 @@ def data_based_normalization(
 
         if isinstance(module, nn.Linear):
             if prev_module is not None:
-                scale_factor = np.percentile(activations.cpu(), percentile)
+                scale_factor = _largest(activations, percentile)
                 prev_module.weight *= prev_factor / scale_factor
                 prev_module.bias /= scale_factor
                 prev_factor = scale_factor
@@ -151,7 +156,7 @@ def data_based_normalization(
             activations = all_activations[name]
             if isinstance(module, nn.ReLU):
                 if prev_module is not None:
-                    scale_factor = np.percentile(activations.cpu(), percentile)
+                    scale_factor = _largest(activations, percentile)
 
                     prev_module.weight *= prev_factor / scale_factor
                     prev_module.bias /= scale_factor

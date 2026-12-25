@@ -7,13 +7,18 @@ from typing import Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch import device
 from torch.nn import Parameter
 
 import bindsnet.learning
 from bindsnet.network.shapes import Dense, Mean
-from bindsnet.network.shapes.base import change_count, spread, unchanged
+from bindsnet.network.shapes.base import (
+    _check_fit,
+    _read_tensor,
+    change_count,
+    spread,
+    unchanged,
+)
 
 
 def read_polarity(how) -> Union[bool, torch.Tensor]:
@@ -24,6 +29,8 @@ def read_polarity(how) -> Union[bool, torch.Tensor]:
     """
     if isinstance(how, (np.ndarray, list, tuple)):
         how = torch.as_tensor(how)
+    if not isinstance(how, torch.Tensor) and how not in (None, False, True):
+        raise TypeError(f"enforce_polarity takes True, False or signs, not {how!r:.60}")
     if not isinstance(how, torch.Tensor) or how.dim() == 0:
         return bool(how)
     if how.dtype != torch.bool:
@@ -68,6 +75,7 @@ class AbstractFeature(ABC):
     # without ``enforce_polarity``. Broadcasts to ``value``.
     positive = None
     _bounds = None
+    _limits_seen = None  # see _check_limits
     _used = None  # see normalize
     _held = None  # see Weight.compute
     # The shape of its connection. A feature keeps it, so one that is copied, saved or
@@ -126,6 +134,16 @@ class AbstractFeature(ABC):
 
         #### Initialize class variables ####
         ## Args ##
+        if isinstance(range, (list, tuple)):
+            range = [
+                torch.as_tensor(r) if isinstance(r, (np.ndarray, list, tuple)) else r
+                for r in range
+            ]
+        if isinstance(value, torch.Tensor):
+            if value.is_sparse:
+                value = value.to_dense()
+            if sparse and value.dim() == 0:
+                value = value.item()  # the value of every weight
         self.name = name
         self.value = value
         self.range = [-1.0, 1.0] if range is None else range
@@ -166,8 +184,8 @@ class AbstractFeature(ABC):
         if learning_rule is not None:
             self.learning_rule = multicompartment_rule(learning_rule)
         assert nu is None or isinstance(
-            nu, (list, tuple)
-        ), "Feature {0}'s nu should be of type list or tuple, not {1}".format(
+            nu, (list, tuple, float, int)
+        ), "Feature {0}'s nu should be a number or a pair, not {1}".format(
             name, type(nu)
         )
         assert reduction is None or callable(
@@ -180,6 +198,11 @@ class AbstractFeature(ABC):
         ), "Feature {0}'s decay should be of type float, not {1}".format(
             name, type(decay)
         )
+        if decay and not 0 <= decay <= 1:
+            raise ValueError(
+                f"feature {name!r}: decay takes the fraction that a value loses at each "
+                f"step, from 0 to 1, not {decay}"
+            )
 
         self.assert_valid_range()
         if value is None:
@@ -240,7 +263,7 @@ class AbstractFeature(ABC):
     def __getstate__(self) -> dict:
         # A change count means nothing in a copy, and the copied connection ties its
         # features to itself.
-        skip = ("_used", "_bounds", "_held", "_connection")
+        skip = ("_used", "_bounds", "_limits_seen", "_held", "_connection")
         return {k: v for k, v in self.__dict__.items() if k not in skip}
 
     def __setstate__(self, state: dict) -> None:
@@ -313,8 +336,24 @@ class AbstractFeature(ABC):
             low, high = low.expand(shape)[stored], high.expand(shape)[stored]
         return low, high
 
+    def _check_limits(self, low, high) -> None:
+        # Looks again only when a limit was changed: a look makes a GPU wait.
+        kept = self._limits_seen
+        if kept and unchanged(low, *kept[0]) and unchanged(high, *kept[1]):
+            return
+        for r in (low, high):
+            _check_fit(f"feature {self.name!r}: a limit", r, self.value.shape)
+        right = (-np.inf if low is None else low) <= (np.inf if high is None else high)
+        if not (right.all() if isinstance(right, torch.Tensor) else right):
+            raise ValueError(
+                f"feature {self.name!r}: the lower limit of a weight is above its upper "
+                "limit, or one of them is not a number"
+            )
+        self._limits_seen = [(r, change_count(r)) for r in (low, high)]
+
     def _make_bounds(self) -> tuple:
         low, high = self.range
+        self._check_limits(low, high)
         numbers = not any(isinstance(r, torch.Tensor) for r in (low, high))
         if numbers and self.positive is None:
             unlimited = low in (None, -np.inf) and high in (None, np.inf)
@@ -365,7 +404,18 @@ class AbstractFeature(ABC):
         """
         Set the values where ``mask`` is :code:`True` to 0, in place.
         """
-        self.entries.masked_fill_(mask if self.stored is None else mask[self.stored], 0)
+        if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
+            kind = getattr(mask, "dtype", type(mask).__name__)
+            raise TypeError(f"feature {self.name!r}: a mask takes bools, not {kind}")
+        stored = self.stored
+        if stored is not None:
+            _check_fit(f"feature {self.name!r}: a mask", mask, self.value.shape[1:])
+            mask = spread(mask, self.value.shape[1:])[stored]
+        try:
+            self.entries.masked_fill_(mask, 0)
+        except RuntimeError:
+            _check_fit(f"feature {self.name!r}: a mask", mask, self.value.shape)
+            raise
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -399,6 +449,13 @@ class AbstractFeature(ABC):
 
         # Check if feature is already primed
         if self.is_primed:
+            if connection is not self.connection:
+                if self._learns:
+                    raise ValueError(
+                        f"feature {self.name!r} learns in another connection already: "
+                        "make a new feature for each"
+                    )
+                self._check_shape(connection.topology)
             return
         self.is_primed = True
         self.connection = connection
@@ -407,6 +464,12 @@ class AbstractFeature(ABC):
 
         # Check if feature is a child feature
         if self.parent_feature is not None:
+            if self.value is not None or self._learns:
+                warnings.warn(
+                    f"feature {self.name!r} takes its value from "
+                    f"{self.parent_feature.name!r}; the value and the learning rule of "
+                    "its own have no effect"
+                )
             self.link(self.parent_feature)
             return
 
@@ -441,22 +504,18 @@ class AbstractFeature(ABC):
         if signed:
             self.fix_signs(topology, polarity)
 
-        if isinstance(self.norm, torch.Tensor):
-            self.norm = self.norm.to(device)
-            # On the meta device: only the shape is worked out, nothing is allocated.
-            groups = topology.abs_sum(torch.empty(topology.param_shape, device="meta"))
-            try:
-                self.norm.expand(groups.shape)
-            except RuntimeError as e:
-                raise ValueError(
-                    f"feature {self.name!r}: norm of shape {tuple(self.norm.shape)} does "
-                    f"not give one number per normalized group, {tuple(groups.shape)}"
-                ) from e
+        self.norm = self._read_norm(self.norm, device)
 
         ##### Initialize learning rule #####
-        from ..learning.MCC_learning import multicompartment_rule
+        from ..learning.MCC_learning import _unread_options, multicompartment_rule
 
         rule = multicompartment_rule(self.learning_rule)
+        unread = _unread_options(rule, self.kwargs)
+        if unread:
+            warnings.warn(
+                f"feature {self.name!r}: {unread} is an option of neither the feature nor "
+                f"its learning rule, {rule.__name__}, and has no effect"
+            )
         # Rule-specific options given to the feature (e.g. ``x_tar``, ``mu``,
         # ``tc_plus``) are forwarded to the rule; connection-level kwargs win.
         self.learning_rule = rule(
@@ -474,6 +533,45 @@ class AbstractFeature(ABC):
 
         #### Recycle unnecessary variables ####
         del self.nu, self.reduction, self.decay
+
+    @property
+    def _learns(self) -> bool:
+        # language=rst
+        """
+        Whether this feature has a learning rule that changes its value.
+        """
+        from ..learning.MCC_learning import NoOp
+
+        rule = self.learning_rule
+        return not (rule is None or rule is NoOp or type(rule) is NoOp)
+
+    def _read_norm(self, norm, device):
+        # language=rst
+        """
+        ``norm`` as :meth:`normalize` takes it: None, a number, or a tensor on ``device``.
+        Raises for what is not a number of 0 or more for each normalized group.
+        """
+        if norm is None:
+            return None
+        given = _read_tensor("norm", norm, device=device)
+        if not (given.isfinite() & (given >= 0)).all():
+            raise ValueError(
+                f"feature {self.name!r}: norm takes finite numbers of 0 or more, the sum "
+                "of the absolute weights"
+            )
+        if not given.dim() and not isinstance(norm, torch.Tensor):
+            return norm
+        # On the meta device: only the shape is worked out, nothing is allocated.
+        topology = self._shape
+        groups = topology.abs_sum(torch.empty(topology.param_shape, device="meta"))
+        try:
+            given.expand(groups.shape)
+        except RuntimeError as e:
+            raise ValueError(
+                f"feature {self.name!r}: norm of shape {tuple(given.shape)} does not give "
+                f"one number per normalized group, {tuple(groups.shape)}"
+            ) from e
+        return given
 
     def initialize_value(self) -> torch.Tensor:
         # language=rst
@@ -522,18 +620,15 @@ class AbstractFeature(ABC):
 
     def _check_shape(self, topology) -> None:
         # One value per weight, or one set of them per sample; or, for a value that does
-        # not learn, fewer: a tensor of at most one dimension that broadcasts. What a
-        # class with its own ``compute`` keeps in ``value`` is its own affair.
+        # not learn, fewer: one number, or one per target neuron. What a class with its own
+        # ``compute`` keeps in ``value`` is its own affair.
         if not self.value_only:
             return
-        from ..learning.MCC_learning import NoOp
-
         shape, want = tuple(self.value.shape), topology.param_shape
-        few = len(shape) < 2 and all(
-            a in (1, b) for a, b in zip(shape[::-1], want[::-1])
+        few = not self._learns and (
+            len(shape) < 2
+            and (self.value.numel() == 1 or (len(want) == 2 and shape == want[1:]))
         )
-        if self.learning_rule not in (None, NoOp):
-            few = few and type(self.learning_rule) is NoOp
         exact = shape == want and not self.value.is_sparse
         if not (exact or few or shape[1:] == want):
             raise ValueError(
@@ -585,13 +680,17 @@ class AbstractFeature(ABC):
                 check_invariants=False,
             )
             total = total.sum(1).to_dense()  # [copies, target.n]
-            total[total == 0] = 1.0
-            entries.mul_((self.norm / total)[place[0], place[2]])
+            entries.mul_(self._scale(total)[place[0], place[2]])
             self._used = (value, change_count(value), *kept[2:])
         else:
-            total = self._shape.abs_sum(value)
-            total[total == 0] = 1.0
-            value.mul_(self.norm / total)
+            value.mul_(self._scale(self._shape.abs_sum(value)))
+
+    def _scale(self, total: torch.Tensor) -> torch.Tensor:
+        # What brings sums of absolute values to ``norm``. A sum so small that the factor
+        # is more than its type holds counts as 0: the factor was infinite, and 0 times
+        # it not a number.
+        total[total <= self.norm * (2 / torch.finfo(total.dtype).max)] = 1.0
+        return self.norm / total
 
     def link(self, parent_feature) -> None:
         # language=rst
@@ -606,9 +705,10 @@ class AbstractFeature(ABC):
             parent_feature, valid_features
         ), f"A {parent_feature} cannot use feature linking"
         assert self.is_primed, f"Prime feature before linking: {self}"
-        assert (
-            parent_feature.is_primed
-        ), f"Prime parent feature before linking: {parent_feature}"
+        assert parent_feature.is_primed, (
+            f"Prime parent feature before linking: {parent_feature.name!r} must come "
+            f"before {self.name!r} in the pipeline"
+        )
 
         # Note: DO NOT move NoOp to global; cyclical dependency
         from ..learning.MCC_learning import NoOp
@@ -646,9 +746,17 @@ class AbstractFeature(ABC):
                 r[0] <= r[1]
             ), f"Invalid range for feature {self.name}: the min value is larger than the max value"
 
+    # True where ``range`` says nothing about a value; None if nowhere.
+    _range_free = None
+
     def assert_feature_in_range(self):
         r = self.range
         f = self.value
+
+        free = self._range_free
+        if isinstance(f, torch.Tensor) and free is not None:
+            if f.shape[f.dim() - free.dim() :] == free.shape:
+                f = torch.where(free.to(f.device), r[0], f)
 
         if isinstance(r[0], torch.Tensor) or isinstance(f, torch.Tensor):
             assert (
@@ -916,10 +1024,19 @@ class Weight(AbstractFeature):
         forwarded to the learning rule when it is instantiated.
         """
 
+        if norm_frequency not in ("sample", "time step"):
+            raise ValueError(
+                "norm_frequency takes 'sample' or 'time step', not "
+                f"{norm_frequency!r:.60}"
+            )
         self.norm_frequency = norm_frequency
         self.enforce_polarity = enforce_polarity
         if norm_frequency == "time step":
             self.is_static = False  # normalization changes ``value`` at every step
+        if mask is not None:
+            if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
+                raise TypeError(f"feature {name!r}: mask takes a bool tensor")
+            self.mask = mask.clone()
         super().__init__(
             name=name,
             value=value,
@@ -936,14 +1053,11 @@ class Weight(AbstractFeature):
         )
         if mask is None:
             return
-        if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
-            raise TypeError(f"feature {name!r}: mask takes a bool tensor")
         if sparse:
             raise ValueError(
                 f"feature {name!r}: a sparse value has no mask; what it does not store "
                 "is 0 and stays 0"
             )
-        self.mask = mask.clone()
         if isinstance(self.value, (float, int)):
             self.value = torch.full(mask.shape, self.value, dtype=value_dtype)
         if self.value is not None:
@@ -955,6 +1069,10 @@ class Weight(AbstractFeature):
 
     # True where a weight is held at 0; None if none is.
     mask = None
+
+    @property
+    def _range_free(self) -> Optional[torch.Tensor]:
+        return self.mask
 
     def compute(self, s) -> Union[torch.Tensor, float, int]:
         if not self._mask_holds():
@@ -1210,11 +1328,113 @@ class Degradation(AbstractFeature):
         return self.value
 
 
-class _AdaptationState:
-    dense_only = True
+class _AdaptationANN(nn.Module):
+    # The small network that decides for each synapse, from its last spikes, whether it
+    # opens or closes.
+    def __init__(self, first: torch.Tensor, second: torch.Tensor) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(first.shape[0], first.shape[1], bias=False)
+        self.fc2 = nn.Linear(first.shape[1], 1, bias=False)
+        with torch.no_grad():
+            self.fc1.weight.data = first
+            self.fc2.weight.data = second
+        self.to(first.device)
 
-    # The adaptation features' state besides ``value``, saved in the state_dict by
-    # MulticompartmentConnection (``feature.<name>.<key>``).
+    def forward(self, x):
+        x = torch.relu(self.fc1(x))
+        return torch.tanh(self.fc2(x))  # MUST HAVE output between -1 and 1
+
+
+class _Adaptation(AbstractFeature):
+    # What the two adaptation features share.
+
+    dense_only = True
+    # Value evolves with the spike history every step; never cacheable.
+    is_static = False
+
+    def __init__(
+        self,
+        name: str,
+        value: torch.Tensor,
+        value_dtype: torch.dtype,
+        ann_values: Union[list, tuple],
+        const_update_rate: float,
+        const_decay: float,
+        sparse: bool,
+        batch_size: int,
+    ) -> None:
+        if value is None or ann_values is None:
+            raise ValueError(
+                f"feature {name!r} needs value, the starting mask, and ann_values, the "
+                "two weight matrices of its small network"
+            )
+        value = value.to(value_dtype)
+        self.init_value = value.clone().detach()  # initial mask
+        self.mask = value  # final decision of the ANN
+        self.ann = _AdaptationANN(*ann_values)
+        self.spike_buffer = torch.zeros(
+            (value.numel(), ann_values[0].shape[1]),
+            device=ann_values[0].device,
+            dtype=torch.bool,
+        )
+        self.counter = 0
+        self.start_counter = False
+        self.const_update_rate = const_update_rate
+        self.const_decay = const_decay
+
+        super().__init__(
+            name=name,
+            value=torch.zeros_like(value),
+            value_dtype=value_dtype,
+            sparse=sparse,
+            batch_size=batch_size,
+        )
+
+    def compute(self, s) -> Union[torch.Tensor, float, int]:
+        # This feature needs the per-synapse spikes, so build them from s. The
+        # mask is connectivity, shared by the batch: a synapse is active when its
+        # pre-synaptic neuron spiked in any sample.
+        conn_spikes = (
+            s.view(s.size(0), -1, 1)
+            .expand(s.size(0), s.size(1), self.value.size(-1))
+            .any(0)
+        )
+
+        # Update the spike buffer
+        if self.start_counter == False or conn_spikes.sum() > 0:
+            self.start_counter = True
+            self.spike_buffer[:, self.counter % self.spike_buffer.shape[1]] = (
+                conn_spikes.flatten()
+            )
+            self.counter += 1
+
+        # Update the masks
+        if self.counter % self.spike_buffer.shape[1] == 0:
+            with torch.no_grad():
+                ann_decision = self.ann(self.spike_buffer.to(self.value_dtype))
+            self.mask += (
+                ann_decision.view(self.mask.shape) * self.const_update_rate
+            )  # update mask with learning rate fraction
+            self.mask += self.const_decay  # spontaneous activate synapses
+            self.mask = torch.clamp(self.mask, -1, 1)  # cap the mask
+
+            self.value = (self.mask > 0).to(self.value_dtype)
+            if self.sparse:
+                self.value = self.value.to_sparse()
+
+        return self.value
+
+    def reset_state_variables(
+        self,
+    ):
+        super().reset_state_variables()
+        self.spike_buffer = torch.zeros_like(self.spike_buffer)
+        self.counter = 0
+        self.start_counter = False
+        self.value = self.init_value.clone().detach()  # initial mask
+
+    # The state besides ``value``, saved in the state_dict by MulticompartmentConnection
+    # (``feature.<name>.<key>``).
     def extra_state_tensors(self) -> dict:
         return {
             "mask": self.mask,
@@ -1235,10 +1455,7 @@ class _AdaptationState:
             self.start_counter = bool(tensors["start_counter"])
 
 
-class AdaptationBaseSynapsHistory(_AdaptationState, AbstractFeature):
-    # Value evolves with the spike history every step; never cacheable.
-    is_static = False
-
+class AdaptationBaseSynapsHistory(_Adaptation):
     def __init__(
         self,
         name: str,
@@ -1255,111 +1472,27 @@ class AdaptationBaseSynapsHistory(_AdaptationState, AbstractFeature):
         The ANN will be use on each synaps to messure the previous activity of the neuron and descide to close or open connection.
 
         :param name: Name of the feature
-        :param ann_values: Values to be use to build an ANN that will adapt the connectivity of the layer.
         :param value: Values to be use to build an initial mask for the synapses.
+        :param value_dtype: Data type for :code:`value` tensor
+        :param ann_values: Values to be use to build an ANN that will adapt the connectivity of the layer.
         :param const_update_rate: The mask upatate rate of the ANN decision.
         :param const_decay: The spontaneous activation of the synapses.
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
         """
-
-        self.value_dtype = value_dtype
-        value = value.to(self.value_dtype)
-
-        # Define the ANN
-        class ANN(nn.Module):
-            def __init__(self, input_size, hidden_size, output_size):
-                super(ANN, self).__init__()
-                self.fc1 = nn.Linear(input_size, hidden_size, bias=False)
-                self.fc2 = nn.Linear(hidden_size, output_size, bias=False)
-
-            def forward(self, x):
-                x = torch.relu(self.fc1(x))
-                x = torch.tanh(self.fc2(x))  # MUST HAVE output between -1 and 1
-                return x
-
-        self.init_value = value.clone().detach()  # initial mask
-        self.mask = value  # final decision of the ANN
-        value = torch.zeros_like(value)  # initial mask
-        self.ann = ANN(ann_values[0].shape[0], ann_values[0].shape[1], 1)
-
-        # load weights from ann_values
-        with torch.no_grad():
-            self.ann.fc1.weight.data = ann_values[0]
-            self.ann.fc2.weight.data = ann_values[1]
-        self.ann.to(ann_values[0].device)
-
-        self.spike_buffer = torch.zeros(
-            (value.numel(), ann_values[0].shape[1]),
-            device=ann_values[0].device,
-            dtype=torch.bool,
-        )
-        self.counter = 0
-        self.start_counter = False
-        self.const_update_rate = const_update_rate
-        self.const_decay = const_decay
-
         super().__init__(
-            name=name,
-            value=value,
-            value_dtype=self.value_dtype,
-            sparse=sparse,
-            batch_size=batch_size,
+            name,
+            value,
+            value_dtype,
+            ann_values,
+            const_update_rate,
+            const_decay,
+            sparse,
+            batch_size,
         )
 
-    def compute(self, s) -> Union[torch.Tensor, float, int]:
-        # This feature needs the per-synapse spikes, so build them from s. The
-        # mask is connectivity, shared by the batch: a synapse is active when its
-        # pre-synaptic neuron spiked in any sample.
-        conn_spikes = (
-            s.view(s.size(0), -1, 1)
-            .expand(s.size(0), s.size(1), self.value.size(-1))
-            .any(0)
-        )
 
-        # Update the spike buffer
-        if self.start_counter == False or conn_spikes.sum() > 0:
-            self.start_counter = True
-            if self.sparse:
-                flat_conn_spikes = conn_spikes.to_dense().flatten()
-            else:
-                flat_conn_spikes = conn_spikes.flatten()
-            self.spike_buffer[:, self.counter % self.spike_buffer.shape[1]] = (
-                flat_conn_spikes
-            )
-            self.counter += 1
-
-        # Update the masks
-        if self.counter % self.spike_buffer.shape[1] == 0:
-            with torch.no_grad():
-                ann_decision = self.ann(self.spike_buffer.to(self.value_dtype))
-            self.mask += (
-                ann_decision.view(self.mask.shape) * self.const_update_rate
-            )  # update mask with learning rate fraction
-            self.mask += self.const_decay  # spontaneous activate synapses
-            self.mask = torch.clamp(self.mask, -1, 1)  # cap the mask
-
-            # self.mask = torch.clamp(self.mask, -1, 1)
-            self.value = (self.mask > 0).to(self.value_dtype)
-            if self.sparse:
-                self.value = self.value.to_sparse()
-
-        return self.value
-
-    def reset_state_variables(
-        self,
-    ):
-        super().reset_state_variables()
-        self.spike_buffer = torch.zeros_like(self.spike_buffer)
-        self.counter = 0
-        self.start_counter = False
-        self.value = self.init_value.clone().detach()  # initial mask
-
-
-class AdaptationBaseOtherSynaps(_AdaptationState, AbstractFeature):
-    # Value evolves with the spike history every step; never cacheable.
-    is_static = False
-
+class AdaptationBaseOtherSynaps(_Adaptation):
     def __init__(
         self,
         name: str,
@@ -1376,105 +1509,24 @@ class AdaptationBaseOtherSynaps(_AdaptationState, AbstractFeature):
         The ANN will be use on each synaps to messure the previous activity of the neuron and descide to close or open connection.
 
         :param name: Name of the feature
-        :param ann_values: Values to be use to build an ANN that will adapt the connectivity of the layer.
         :param value: Values to be use to build an initial mask for the synapses.
         :param value_dtype: Data type for :code:`value` tensor
+        :param ann_values: Values to be use to build an ANN that will adapt the connectivity of the layer.
         :param const_update_rate: The mask upatate rate of the ANN decision.
         :param const_decay: The spontaneous activation of the synapses.
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
         """
-        self.value_dtype = value_dtype
-        value = value.to(self.value_dtype)
-
-        # Define the ANN
-        class ANN(nn.Module):
-            def __init__(self, input_size, hidden_size, output_size):
-                super(ANN, self).__init__()
-                self.fc1 = nn.Linear(input_size, hidden_size, bias=False)
-                self.fc2 = nn.Linear(hidden_size, output_size, bias=False)
-
-            def forward(self, x):
-                x = torch.relu(self.fc1(x))
-                x = torch.tanh(self.fc2(x))  # MUST HAVE output between -1 and 1
-                return x
-
-        self.init_value = value.clone().detach()  # initial mask
-        self.mask = value  # final decision of the ANN
-        value = torch.zeros_like(value)  # initial mask
-        self.ann = ANN(ann_values[0].shape[0], ann_values[0].shape[1], 1)
-
-        # load weights from ann_values
-        with torch.no_grad():
-            self.ann.fc1.weight.data = ann_values[0]
-            self.ann.fc2.weight.data = ann_values[1]
-        self.ann.to(ann_values[0].device)
-
-        self.spike_buffer = torch.zeros(
-            (value.numel(), ann_values[0].shape[1]),
-            device=ann_values[0].device,
-            dtype=torch.bool,
-        )
-        self.counter = 0
-        self.start_counter = False
-        self.const_update_rate = const_update_rate
-        self.const_decay = const_decay
-
         super().__init__(
-            name=name,
-            value=value,
-            value_dtype=self.value_dtype,
-            sparse=sparse,
-            batch_size=batch_size,
+            name,
+            value,
+            value_dtype,
+            ann_values,
+            const_update_rate,
+            const_decay,
+            sparse,
+            batch_size,
         )
-
-    def compute(self, s) -> Union[torch.Tensor, float, int]:
-        # This feature needs the per-synapse spikes, so build them from s. The
-        # mask is connectivity, shared by the batch: a synapse is active when its
-        # pre-synaptic neuron spiked in any sample.
-        conn_spikes = (
-            s.view(s.size(0), -1, 1)
-            .expand(s.size(0), s.size(1), self.value.size(-1))
-            .any(0)
-        )
-
-        # Update the spike buffer
-        if self.start_counter == False or conn_spikes.sum() > 0:
-            self.start_counter = True
-            if self.sparse:
-                flat_conn_spikes = conn_spikes.to_dense().flatten()
-            else:
-                flat_conn_spikes = conn_spikes.flatten()
-            self.spike_buffer[:, self.counter % self.spike_buffer.shape[1]] = (
-                flat_conn_spikes
-            )
-            self.counter += 1
-
-        # Update the masks
-        if self.counter % self.spike_buffer.shape[1] == 0:
-            with torch.no_grad():
-                ann_decision = self.ann(self.spike_buffer.to(self.value_dtype))
-            self.mask += (
-                ann_decision.view(self.mask.shape) * self.const_update_rate
-            )  # update mask with learning rate fraction
-            self.mask += self.const_decay  # spontaneous activate synapses
-            self.mask = torch.clamp(self.mask, -1, 1)  # cap the mask
-
-            # self.mask = torch.clamp(self.mask, -1, 1)
-            self.value = (self.mask > 0).to(self.value_dtype)
-            if self.sparse:
-                self.value = self.value.to_sparse()
-
-        return self.value
-
-    def reset_state_variables(
-        self,
-    ):
-        super().reset_state_variables()
-        self.spike_buffer = torch.zeros_like(self.spike_buffer)
-        self.counter = 0
-        self.start_counter = False
-        self.value = self.init_value.clone().detach()  # initial mask
 
 
 ### Sub Features ###
@@ -1533,6 +1585,14 @@ class AbstractSubFeature(ABC):
                 f"sub-feature {self.name!r} ({type(self).__name__}) cannot be used on a "
                 f"{type(topology).__name__} connection: there is nothing to run it on"
             )
+        rule = getattr(self.parent, "learning_rule", None)
+        rule = rule if isinstance(rule, type) else type(rule)
+        if self.drives_update and getattr(rule, "_takes_reward", False):
+            raise ValueError(
+                f"sub-feature {self.name!r} ({type(self).__name__}) cannot run "
+                f"{rule.__name__}: this rule learns from a reward, which reaches only the "
+                "connection's own update"
+            )
 
     def update(self, **kwargs) -> None:
         pass
@@ -1565,7 +1625,8 @@ class Updating(AbstractSubFeature):
     """
     Update parent features values using the assigned update rule, at this entry's
     place in the pipeline. The connection's own update then skips the parent, so it
-    learns once per step.
+    learns once per step. It learns at every step, also while learning is switched off
+    (``Network.train(False)``), and a rule that learns from a reward cannot be used.
     """
 
     drives_update = True

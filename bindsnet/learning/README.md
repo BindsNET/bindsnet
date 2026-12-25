@@ -52,6 +52,9 @@ rate per weight.
 - **Clamped spikes count.** Spikes forced with `network.run(clamp=...)` enter the
   spike trace and the learning rules like any other spike; `unclamp` removes a
   spike before the trace sees it.
+- **Bounds hold after a learning step.** `norm` and `weight_decay` do not look at them:
+  the normalization that ends a run may leave weights outside `wmin`/`wmax` until the
+  next learning step, and without a learning rule a weight decays below `wmin`.
 - **No `dt` factor in pair STDP.** `PostPre`, `WeightDependentPostPre`, `Hebbian`
   and `DiehlAndCook` are per-spike increments; the same spike pair changes the
   weight by the same amount at any simulation step. (`MSTDPET` does carry the
@@ -65,9 +68,12 @@ rate per weight.
   with one sample, 212 with 16 and 64 with 64. `MSTDP` parts from a double-precision
   run in the same way, so neither rule is the exact one. In those runs the rounding
   error of `MCC_learning.MSTDP` was at most 1.15 times that of `MSTDP` (medians over 20
-  seeds); `test/network/test_perf_equivalence.py` keeps it below 1.2 times. The
-  exception is a CPU run with `MKL_CBWR=COMPATIBLE`, a setting for equal results on all
-  x86 processors: there it was up to 5 times larger at batch 64. Do not expect equal
+  seeds); `test/network/test_perf_equivalence.py` keeps it below 1.2 times. There are
+  two exceptions, both on a CPU. With fewer than about 16 target neurons and more than
+  one sample it is larger: 1.2 times for 4 samples, 1.8 for 16 and 3.5 for 64 (10 target
+  neurons, mean of 5 seeds; 1.6e-6 instead of 4.5e-7 after 1,000 steps). With
+  `MKL_CBWR=COMPATIBLE`, a setting for equal results on all x86 processors, it was up to
+  5 times larger at batch 64. Do not expect equal
   spikes from the two in a long run; compare averages over seeds.
 - **`enforce_polarity` gives each source neuron one sign.** It keeps every source neuron
   excitatory or inhibitory (Dale's principle). The sign is that of the sum of the

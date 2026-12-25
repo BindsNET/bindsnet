@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "streams: a subclass writes step(), not __getitem__ (#301)",
-  "date": "2026-12-24",
-  "commit": "a3843a2",
+  "reason": "Stage merge: robustness checks and input streams together",
+  "date": "2026-12-25",
+  "commit": "0f575ca",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -129,6 +129,16 @@
   },
   {
    "date": "2026-12-24",
+   "commit": "2e37ea4",
+   "reason": "The two adaptation features share one base class, so compute and reset_state_variables are inherited"
+  },
+  {
+   "date": "2026-12-24",
+   "commit": "0e3d25e",
+   "reason": "Topology.corr_sum takes out, memory for the result, and Topology.fills_out says whether a shape uses it"
+  },
+  {
+   "date": "2026-12-24",
    "commit": "c1d8620",
    "reason": "streams: input spikes made during the run (#301)"
   },
@@ -136,6 +146,11 @@
    "date": "2026-12-24",
    "commit": "a3843a2",
    "reason": "streams: a subclass writes step(), not __getitem__ (#301)"
+  },
+  {
+   "date": "2026-12-25",
+   "commit": "0f575ca",
+   "reason": "Stage merge: robustness checks and input streams together"
   }
  ],
  "surface": {
@@ -451,7 +466,7 @@
   "bindsnet.network.shapes.base.Topology.apply": "(self, s, a, bias=None)",
   "bindsnet.network.shapes.base.Topology.bind": "(self, source, target)",
   "bindsnet.network.shapes.base.Topology.corr": "(self, pre, post, stored=None)",
-  "bindsnet.network.shapes.base.Topology.corr_sum": "(self, pre, post, reduction, stored=None)",
+  "bindsnet.network.shapes.base.Topology.corr_sum": "(self, pre, post, reduction, stored=None, out=None)",
   "bindsnet.network.shapes.base.Topology.eligibility": "(self, p_plus, s_post, s_pre, p_minus, per_sample, stored=None, out=None)",
   "bindsnet.network.shapes.base.Topology.in_target_form": "(self, x)",
   "bindsnet.network.shapes.base.Topology.layout": "(self, x)",
@@ -488,7 +503,7 @@
   "bindsnet.network.shapes.dense.Dense.apply": "(self, s, a, bias=None)",
   "bindsnet.network.shapes.dense.Dense.bind": "(self, source, target)",
   "bindsnet.network.shapes.dense.Dense.corr": "(self, pre, post, stored=None)",
-  "bindsnet.network.shapes.dense.Dense.corr_sum": "(self, pre, post, reduction, stored=None)",
+  "bindsnet.network.shapes.dense.Dense.corr_sum": "(self, pre, post, reduction, stored=None, out=None)",
   "bindsnet.network.shapes.dense.Dense.eligibility": "(self, p_plus, s_post, s_pre, p_minus, per_sample, stored=None, out=None)",
   "bindsnet.network.shapes.dense.Dense.layout": "(self, x)",
   "bindsnet.network.shapes.dense.Dense.offset": "(self, b)",
@@ -631,11 +646,7 @@
   "bindsnet.network.topology_features.AbstractSubFeature.reset_state_variables": "(self)",
   "bindsnet.network.topology_features.AbstractSubFeature.update": "(self, **kwargs)",
   "bindsnet.network.topology_features.AdaptationBaseOtherSynaps": "(name, value=None, value_dtype=torch.float32, ann_values=None, const_update_rate=0.1, const_decay=0.01, sparse=False, batch_size=1)",
-  "bindsnet.network.topology_features.AdaptationBaseOtherSynaps.compute": "(self, s)",
-  "bindsnet.network.topology_features.AdaptationBaseOtherSynaps.reset_state_variables": "(self)",
   "bindsnet.network.topology_features.AdaptationBaseSynapsHistory": "(name, value=None, value_dtype=torch.float32, ann_values=None, const_update_rate=0.1, const_decay=0.001, sparse=False, batch_size=1)",
-  "bindsnet.network.topology_features.AdaptationBaseSynapsHistory.compute": "(self, s)",
-  "bindsnet.network.topology_features.AdaptationBaseSynapsHistory.reset_state_variables": "(self)",
   "bindsnet.network.topology_features.Bias": "(name, value=None, value_dtype=torch.float32, range=None, norm=None, sparse=False, batch_size=1)",
   "bindsnet.network.topology_features.Bias.compute": "(self, s)",
   "bindsnet.network.topology_features.Bias.initialize_value": "(self)",

@@ -1,9 +1,19 @@
+import warnings
 from abc import ABC, abstractmethod
 from functools import reduce
 from operator import mul
 from typing import Iterable, Optional, Union
 
 import torch
+
+
+def _warn_of_unused(layer, options: dict) -> None:
+    # The layers take any keyword, and those they do not name do nothing.
+    if options:
+        warnings.warn(
+            f"{type(layer).__name__} does not use {', '.join(map(repr, options))}",
+            stacklevel=3,
+        )
 
 
 class Nodes(torch.nn.Module):
@@ -138,6 +148,13 @@ class Nodes(torch.nn.Module):
         if self.sum_input:
             self.summed.zero_()  # Summed inputs.
 
+    def __setstate__(self, state) -> None:
+        super().__setstate__(state)
+        # ``dt`` belongs on the CPU, and no move brings it back there: it is not a buffer.
+        # ``torch.load(map_location=...)`` puts it on another device.
+        if isinstance(self.dt, torch.Tensor):
+            self.dt = self.dt.cpu()
+
     def compute_decays(self, dt) -> None:
         # language=rst
         """
@@ -217,6 +234,7 @@ class Input(Nodes, AbstractInput):
         :param trace_scale: Scaling factor for spike trace.
         :param sum_input: Whether to sum all inputs.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -249,6 +267,10 @@ class Input(Nodes, AbstractInput):
         # A new tensor: ``s`` is the last step of the caller's input.
         self.s = torch.zeros_like(self.s)
         super().reset_state_variables()
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        self.s = self.s.clone()  # likewise: loading writes in place
+        super()._load_from_state_dict(*args, **kwargs)
 
 
 class McCullochPitts(Nodes):
@@ -283,6 +305,7 @@ class McCullochPitts(Nodes):
         :param sum_input: Whether to sum all inputs.
         :param thresh: Spike threshold voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -365,6 +388,7 @@ class IFNodes(Nodes):
         :param refrac: Refractory (non-firing) period of the neuron.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -480,6 +504,7 @@ class LIFNodes(Nodes):
         :param tc_decay: Time constant of neuron voltage decay.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -616,6 +641,7 @@ class BoostedLIFNodes(Nodes):
         :param refrac: Refractory (non-firing) period of the neuron.
         :param tc_decay: Time constant of neuron voltage decay.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -747,6 +773,7 @@ class CurrentLIFNodes(Nodes):
         :param tc_i_decay: Time constant of synaptic input current decay.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -899,6 +926,7 @@ class AdaptiveLIFNodes(Nodes):
         :param tc_theta_decay: Time constant of adaptive threshold decay.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -1055,6 +1083,7 @@ class DiehlAndCookNodes(Nodes):
         :param lbound: Lower bound of the voltage.
         :param one_spike: Whether to allow only one spike per timestep.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -1212,6 +1241,7 @@ class IzhikevichNodes(Nodes):
         :param rest: Resting membrane voltage.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -1402,6 +1432,7 @@ class CSRMNodes(Nodes):
         :param tc_theta_decay: Time constant of adaptive threshold decay.
         :param lbound: Lower bound of the voltage.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
@@ -1531,7 +1562,10 @@ class CSRMNodes(Nodes):
         """
         super().set_batch_size(batch_size=batch_size)
         self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
-        self.last_spikes = torch.zeros(batch_size, self.ref_window_size, *self.shape)
+        device = self.v.device
+        self.last_spikes = torch.zeros(
+            batch_size, self.ref_window_size, *self.shape, device=device
+        )
 
         resKernels = {
             "AlphaKernel": self.AlphaKernel,
@@ -1545,14 +1579,16 @@ class CSRMNodes(Nodes):
         if self.responseKernel not in resKernels.keys():
             raise Exception(" The given response Kernel is not implemented")
 
-        self.resKernel = resKernels[self.responseKernel](self.dt)
+        with device:
+            self.resKernel = resKernels[self.responseKernel](self.dt)
 
         refKernels = {"EtaKernel": self.EtaKernel}
 
         if self.refractoryKernel not in refKernels.keys():
             raise Exception(" The given refractory Kernel is not implemented")
 
-        self.refKernel = refKernels[self.refractoryKernel](self.dt)
+        with device:
+            self.refKernel = refKernels[self.refractoryKernel](self.dt)
 
     def AlphaKernel(self, dt):
         t = torch.arange(0, self.res_window_size, dt)
@@ -1638,6 +1674,7 @@ class SRM0Nodes(Nodes):
         :param rho_0: Stochastic intensity at threshold.
         :param d_thresh: Width of the threshold region.
         """
+        _warn_of_unused(self, kwargs)
         super().__init__(
             n=n,
             shape=shape,
