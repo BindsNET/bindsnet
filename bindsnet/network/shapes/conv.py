@@ -183,6 +183,28 @@ class Conv(Topology):
             return columns.transpose(1, 2)
         if any(self.padding):
             x = F.pad(x, [p for p in reversed(self.padding) for _ in range(2)])
+        reads = prod(self.conv_size) * self.in_channels * prod(self.kernel_size)
+        if not self._by_index(x, len(x) * reads):
+            return self._unfold(x)
+        if self._reads is None or self._reads.device != x.device:
+            with torch.inference_mode(False):  # they may outlive that mode
+                n = x[0].numel()
+                places = torch.arange(n, dtype=torch.int32, device=x.device)
+                self._reads = self._unfold(places.view(1, *x.shape[1:])).flatten()
+        x = x.flatten(1).index_select(1, self._reads)
+        return x.view(len(x), prod(self.conv_size), -1)
+
+    @staticmethod
+    def _by_index(x: torch.Tensor, numbers: int) -> bool:
+        # Whether one index gives the ``numbers`` that the kernels read faster than the
+        # copy of ``_unfold``. On a GPU it takes two thirds of the time. On a CPU a seventh
+        # to two thirds with one thread; with 8 or 16 up to 3.6 times as long, unless the
+        # result is small.
+        return x.is_cuda or (
+            x.is_cpu and (numbers < 2**17 or torch.get_num_threads() == 1)
+        )
+
+    def _unfold(self, x: torch.Tensor) -> torch.Tensor:
         # Channels last, for ``[batch, *positions, in_channels, *kernel]``. The copy that
         # ``reshape`` makes is faster from here than from channels first.
         x = x.movedim(1, -1).contiguous()

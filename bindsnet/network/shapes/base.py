@@ -181,10 +181,11 @@ class Topology(ABC):
     # Bytes. The memory of a smaller matrix never goes back to the system (glibc: 128 KiB).
     _large_from = 2**17
     _kept = None  # see _memory
+    _reads = None  # the source neurons that the kernels read, if the shape has asked
 
     def __getstate__(self) -> dict:
-        # Neither a file nor a copy needs what is overwritten at every step.
-        return {k: v for k, v in self.__dict__.items() if k != "_kept"}
+        # Neither a file nor a copy needs what is made again when it is missing.
+        return {k: v for k, v in vars(self).items() if k not in ("_kept", "_reads")}
 
     def _memory(self, name: str, shape: tuple, dtype: torch.dtype) -> torch.Tensor:
         # Room on the CPU for a result of samples times weights, the same at every step.

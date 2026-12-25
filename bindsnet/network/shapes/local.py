@@ -71,7 +71,6 @@ class Local(Topology):
             prod(self.conv_size),
             prod(self.kernel_size),
         )
-        self._reads = None  # see _windows
 
     def _windows(self, x: torch.Tensor) -> torch.Tensor:
         # What the kernels read at each location, ``[batch, in_channels, 1, locations,
@@ -91,7 +90,7 @@ class Local(Topology):
             if self._reads is None or self._reads.device != x.device:
                 neurons = torch.arange(self.source.n, device=x.device)
                 self._reads = self._unfold(neurons).flatten()
-            x = x.reshape(-1, self.source.n)[:, self._reads]
+            x = x.reshape(-1, self.source.n).index_select(1, self._reads)
         return x.reshape(-1, channels, 1, locations, kernel)
 
     def _unfold(self, x: torch.Tensor) -> torch.Tensor:
