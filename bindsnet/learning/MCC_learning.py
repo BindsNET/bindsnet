@@ -759,8 +759,8 @@ class WeightDependentPostPre(MCC_LearningRule):
     on the simulation step ``dt``. Same equations as
     ``bindsnet.learning.WeightDependentPostPre``.
 
-    On a CPU the rule keeps the memory of its last step for the next one: for a dense
-    connection up to three matrices of the size of the weights. They are not saved.
+    For a dense connection on a CPU, the rule keeps the memory of its last step for the next
+    one: up to three matrices of the size of the weights. They are not saved.
     """
 
     _finite_ends = (0, 1)
@@ -801,39 +801,57 @@ class WeightDependentPostPre(MCC_LearningRule):
                 for x in (low, high)
             )
         rate_pre, rate_post = self.learning_rate(0), self.learning_rate(1)
-        # Both terms are subtracted: the one that raises a weight has the sign of
-        # ``w - w_max``. So the room to either end is made in one operation.
-        down = up = None
+        if (
+            c.topology.fills_out
+            and stored is None
+            and w.is_cpu
+            and self.reduction in DEFAULT_REDUCTIONS
+            and self._step_in_kept_memory(w, (low, high), (rate_pre, rate_post))
+        ):
+            super().update(**kwargs)
+            return
+        self._kept = down = up = None
         if self._on(0, rate_pre):
-            down = self._term("down", c.pre("s"), c.post("x"), rate_pre, low)
+            corr = c.topology.corr_sum(c.pre("s"), c.post("x"), self.reduction, stored)
+            down = _times(corr.mul_(rate_pre), w - low)
         if self._on(1, rate_post):
-            up = self._term("up", c.pre("x"), c.post("s"), rate_post, high)
+            corr = c.topology.corr_sum(c.pre("x"), c.post("s"), self.reduction, stored)
+            up = _times(corr.mul_(rate_post), high - w)
         if up is not None and down is not None:
-            w.sub_(up.add_(down))
+            w.add_(up.sub_(down))
         elif up is not None:
-            w.sub_(up)
+            w.add_(up)
         elif down is not None:
             w.sub_(down)
         super().update(**kwargs)
 
-    def _term(self, name: str, pre, post, rate, end) -> torch.Tensor:
-        # ``rate * corr(pre, post) * (w - end)``, summed over the batch.
-        shape, f = self.connection.topology, self.feature
-        w, stored, for_corr, for_term = f.entries, f.stored, None, None
-        given = [x for x in (w, end, rate, pre, post) if isinstance(x, torch.Tensor)]
-        # A GPU keeps freed memory by itself, and autograd needs the results it saw.
-        if w.device.type == "cpu" and not (
-            torch.is_grad_enabled() and any(x.requires_grad for x in given)
+    def _step_in_kept_memory(self, w, ends, rates) -> bool:
+        # The step of ``update`` for a dense connection on a CPU, the only place where kept
+        # memory was measured to help. False, and nothing done, where it cannot be used.
+        c = self.connection
+        traces = [(c.pre(a), c.post(b)) for a, b in (("s", "x"), ("x", "s"))]
+        given = (w, *ends, *rates, *traces[0], *traces[1])
+        if torch.is_grad_enabled() and any(
+            isinstance(x, torch.Tensor) and x.requires_grad for x in given
         ):
-            sums = stored is None and self.reduction in DEFAULT_REDUCTIONS
-            if shape.fills_out and sums:
-                for_corr = self._memory("corr", shape.param_shape, pre.dtype)
-            if torch.result_type(w, end) == w.dtype:
-                for_term = self._memory(name, w.shape, w.dtype)
-        else:
-            self._kept = None
-        corr = shape.corr_sum(pre, post, self.reduction, stored, for_corr)
-        return _times(corr.mul_(rate), torch.sub(w, end, out=for_term))
+            return False  # autograd needs the results it saw
+        if any(torch.result_type(w, x) != w.dtype for x in ends):
+            return False
+        # Both terms are subtracted: the one that raises a weight has the sign of
+        # ``w - w_max``. So the room to either end is made in one operation.
+        terms = []
+        for i, name in enumerate(("down", "up")):
+            if self._on(i, rates[i]):
+                pre, post = traces[i]
+                out = self._memory("corr", c.topology.param_shape, pre.dtype)
+                corr = c.topology.corr_sum(pre, post, self.reduction, None, out)
+                room = self._memory(name, w.shape, w.dtype)
+                terms.append(
+                    _times(corr.mul_(rates[i]), torch.sub(w, ends[i], out=room))
+                )
+        if terms:
+            w.sub_(terms[0] if len(terms) == 1 else terms[1].add_(terms[0]))
+        return True
 
     _kept = None  # see _memory
 

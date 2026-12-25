@@ -713,6 +713,24 @@ def test_traces_that_ask_for_a_gradient():
         conn.pipeline[0].value = value.detach()
 
 
+@pytest.mark.parametrize("name", ["sparse", "conv 1d", "local 2d", "own reduction"])
+def test_memory_is_kept_for_a_dense_connection_only(name):
+    """The others gained nothing from it, and asking for it slowed their step by 5 to 8
+    percent.
+
+    Caught: each of them sent the way of the dense one.
+    """
+    c, options = case(name if name != "own reduction" else "dense"), {}
+    if name == "own reduction":
+        options = {"reduction": lambda x, dim: x.sum(dim)}
+    conn = c.connection(c.weights(0.2, 0.8), 1, range=[0.0, 1.0], **options)
+    conn.update_rule._memory = None  # an error if it is called
+    start = conn.w.to_dense().clone()
+    for step in c.activity(3):
+        _learn(conn, step)
+    _moved(conn.w, start)
+
+
 @needs_gpu
 def test_no_memory_is_kept_on_a_gpu():
     """Caught: memory on the CPU for weights on a GPU (an error); memory that stays after
