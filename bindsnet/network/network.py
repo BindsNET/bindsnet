@@ -5,6 +5,7 @@ from typing import Dict, Iterable, Optional, Sequence, Type, Union
 
 import torch
 
+from bindsnet.encoding.streams import Stream
 from bindsnet.learning.reward import AbstractReward
 from bindsnet.network.monitors import AbstractMonitor
 from bindsnet.network.nodes import AbstractInput, CSRMNodes, Nodes
@@ -436,15 +437,51 @@ class Network(torch.nn.Module):
 
         return inputs
 
+    def _check_streams(self, streams: Dict[str, Stream], batch_size: int) -> None:
+        # Without these checks a wrong stream runs on without a message, or fails with an
+        # error that does not name it.
+        seen = {}
+        for name, stream in streams.items():
+            if name not in self.layers:
+                continue
+            layer = self.layers[name]
+            window = (
+                [int(layer.res_window_size)] if isinstance(layer, CSRMNodes) else []
+            )
+            given = [stream.batch_size, *stream.shape]
+            needed = [batch_size, *window, *layer.shape]
+            if given != needed:
+                raise ValueError(
+                    f"The stream for layer {name!r} has steps of shape {given}, but the "
+                    f"layer needs [batch, *shape] = {needed}"
+                )
+            if stream.dt is not None and stream.dt != self.dt:
+                raise ValueError(
+                    f"The stream for layer {name!r} was made with dt={stream.dt}, but "
+                    f"the network has dt={self.dt}"
+                )
+            if id(stream) in seen:
+                raise ValueError(
+                    f"Layers {seen[id(stream)]!r} and {name!r} have the same stream, "
+                    "which gives each step once; make one stream for each layer"
+                )
+            seen[id(stream)] = name
+
     def run(
-        self, inputs: Dict[str, torch.Tensor], time: int, one_step=False, **kwargs
+        self,
+        inputs: Dict[str, Union[torch.Tensor, Stream]],
+        time: int,
+        one_step=False,
+        **kwargs,
     ) -> None:
         # language=rst
         """
         Simulate network for given inputs and time.
 
         :param inputs: Dictionary of ``Tensor``s of shape ``[time, *input_shape]`` or
-                      ``[time, batch_size, *input_shape]``.
+                      ``[time, batch_size, *input_shape]``. In place of a tensor, a
+                      stream from ``bindsnet.encoding.streams`` makes the input step by
+                      step during the run, which saves memory in long runs.
         :param time: Simulation time.
         :param one_step: Whether to run the network in "feed-forward" mode, where inputs
             propagate all the way through the network in a single simulation time step.
@@ -521,10 +558,14 @@ class Network(torch.nn.Module):
 
         # Dynamic setting of batch size.
         if inputs != {}:
+            streams = {}
             for key in inputs:
+                if isinstance(inputs[key], Stream):
+                    streams[key] = inputs[key]
+                    continue  # its steps are [batch, n_0, ...]
                 if not isinstance(inputs[key], torch.Tensor):
                     raise TypeError(
-                        f"inputs: {key!r} needs a tensor, not {type(inputs[key]).__name__}"
+                        f"inputs: {key!r} needs a tensor or a stream, not {type(inputs[key]).__name__}"
                     )
                 # goal shape is [time, batch, n_0, ...]
                 if len(inputs[key].size()) == 1:
@@ -538,9 +579,16 @@ class Network(torch.nn.Module):
                     inputs[key] = inputs[key].unsqueeze(1)
 
             for key in inputs:
-                # batch dimension is 1, grab this and use for batch size
-                if inputs[key].size(1) != self.batch_size:
-                    self.batch_size = inputs[key].size(1)
+                if key in streams:
+                    batch_size = streams[key].batch_size
+                else:
+                    # batch dimension is 1, grab this and use for batch size
+                    batch_size = inputs[key].size(1)
+                if streams:
+                    self._check_streams(streams, batch_size)
+
+                if batch_size != self.batch_size:
+                    self.batch_size = batch_size
 
                     for l in self.layers:
                         self.layers[l].set_batch_size(self.batch_size)
@@ -555,7 +603,9 @@ class Network(torch.nn.Module):
             raise TypeError(f"time takes a number, not {time!r:.60}")
         timesteps = int(time / self.dt)
         for key, x in inputs.items():
-            if key in self.layers and len(x) < timesteps:
+            if isinstance(x, Stream) or key not in self.layers:
+                continue  # a stream makes its steps as they are asked for
+            if len(x) < timesteps:
                 raise ValueError(
                     f"inputs: {key!r} has {len(x)} time steps, and the run {timesteps}"
                 )
