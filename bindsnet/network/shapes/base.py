@@ -1,5 +1,6 @@
 import warnings
 from abc import ABC, abstractmethod
+from math import prod
 from typing import Optional, Tuple
 
 import numpy as np
@@ -177,6 +178,45 @@ class Topology(ABC):
         """
         self.source, self.target = source, target
 
+    # Bytes. The memory of a smaller matrix never goes back to the system (glibc: 128 KiB).
+    _large_from = 2**17
+    _kept = None  # see _memory
+
+    def __getstate__(self) -> dict:
+        # Neither a file nor a copy needs what is overwritten at every step.
+        return {k: v for k, v in self.__dict__.items() if k != "_kept"}
+
+    def _memory(self, name: str, shape: tuple, dtype: torch.dtype) -> torch.Tensor:
+        # Room on the CPU for a result of samples times weights, the same at every step.
+        # The system may take a large matrix back as soon as it is freed, and then fills a
+        # new one with fresh pages at every step. No result
+        # that a caller gets may lie here.
+        self._kept = {} if self._kept is None else self._kept
+        kept = self._kept.get(name)
+        if kept is None or kept.shape != shape or kept.dtype != dtype:
+            with torch.inference_mode(False):  # it may outlive that mode
+                kept = torch.empty(tuple(shape), dtype=dtype, device="cpu")
+            self._kept[name] = kept
+        return kept
+
+    def _corr_into(self, out, pre, post, stored) -> torch.Tensor:
+        # ``corr(pre, post, stored)`` in the memory of ``out``, with the same bits.
+        raise NotImplementedError
+
+    # Whether the shape has ``_corr_into``.
+    _writes_corr = False
+
+    def _large_corr(self, pre, post, stored) -> Optional[tuple]:
+        # The size of ``corr(pre, post, stored)`` if kept memory helps, else None.
+        if not (self._writes_corr and pre.is_cpu and pre.dtype == post.dtype):
+            return None
+        size = (len(pre), *(self.param_shape if stored is None else stored[0].shape))
+        if prod(size) * pre.element_size() < self._large_from or len(pre) != len(post):
+            return None  # ``corr`` refuses sides that differ in their number of samples
+        if torch.is_grad_enabled() and (pre.requires_grad or post.requires_grad):
+            return None  # autograd needs the results it saw
+        return size
+
     ### What a shape gives ###
 
     @abstractmethod
@@ -233,7 +273,12 @@ class Topology(ABC):
 
         :param trace: ``[batch, *param_shape]``, or ``[batch, stored]``.
         """
-        change = self.corr(pre, post, stored)  # first: it may refuse its arguments
+        size = self._large_corr(pre, post, stored)
+        if size is None:
+            change = self.corr(pre, post, stored)  # first: it may refuse its arguments
+        else:
+            room = self._memory("corr", size, pre.dtype)
+            change = self._corr_into(room, pre, post, stored)
         trace.mul_(decay).add_(change)
 
     def layout(self, x: torch.Tensor) -> torch.Tensor:
@@ -295,8 +340,19 @@ class Topology(ABC):
             the sum over the batch, ``[1, *param_shape]``.
         :param out: The result of an earlier call, whose memory the shape may use again.
         """
-        e = self.corr(p_plus, s_post, stored)
-        return e.add_(self.corr(s_pre, p_minus, stored))
+        size, dtype = self._large_corr(p_plus, s_post, stored), p_plus.dtype
+        if (
+            size is None
+            or self._large_corr(s_pre, p_minus, stored) != size
+            or s_pre.dtype != dtype
+        ):
+            e = self.corr(p_plus, s_post, stored)
+            return e.add_(self.corr(s_pre, p_minus, stored))
+        if out is None or out.shape != size or out.dtype != dtype or not out.is_cpu:
+            out = p_plus.new_empty(size)
+        self._corr_into(out, p_plus, s_post, stored)
+        room = self._memory("corr", size, dtype)
+        return out.add_(self._corr_into(room, s_pre, p_minus, stored))
 
     def rewarded_sum(self, past, reward, reduction, stored=None) -> torch.Tensor:
         # language=rst
@@ -305,9 +361,15 @@ class Topology(ABC):
 
         :param past: ``(P+, s_post, s_pre, P-)``, as :meth:`eligibility` takes them.
         """
-        e = self.eligibility(*past, per_sample=True, stored=stored)
-        number = not isinstance(reward, torch.Tensor) or reward.dim() == 0
-        return reduce_batch(reduction, e.mul_(reward) if number else reward * e)
+        # The batch is summed at the end, so what is returned does not lie in ``out``.
+        size, out = self._large_corr(*past[:2], stored), None
+        if size is not None and len(past[0]) > 1 and reduction in DEFAULT_REDUCTIONS:
+            out = self._memory("eligibility", size, past[0].dtype)
+        e = self.eligibility(*past, per_sample=True, stored=stored, out=out)
+        if isinstance(reward, torch.Tensor) and reward.dim():
+            if e is not out or torch.promote_types(e.dtype, reward.dtype) != e.dtype:
+                return reduce_batch(reduction, reward * e)
+        return reduce_batch(reduction, e.mul_(reward))
 
     def rewarded(self, rate, reward, e: torch.Tensor) -> torch.Tensor:
         # language=rst
