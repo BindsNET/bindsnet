@@ -90,6 +90,7 @@ class AbstractFeature(ABC):
     _limits_seen = None  # see _check_limits
     _used = None  # see normalize
     _held = None  # see Weight.compute
+    _places = None  # see stored
     # The shape of its connection. A feature keeps it, so one that is copied, saved or
     # kept without the connection can still be normalized.
     _shape = Dense()
@@ -275,7 +276,7 @@ class AbstractFeature(ABC):
     def __getstate__(self) -> dict:
         # A change count means nothing in a copy, and the copied connection ties its
         # features to itself.
-        skip = ("_used", "_bounds", "_limits_seen", "_held", "_connection")
+        skip = ("_used", "_bounds", "_limits_seen", "_held", "_places", "_connection")
         return {k: v for k, v in self.__dict__.items() if k not in skip}
 
     def __setstate__(self, state: dict) -> None:
@@ -323,7 +324,16 @@ class AbstractFeature(ABC):
         """
         Source and target index of each stored entry of a sparse value, else None.
         """
-        return tuple(self.value._indices()[1:]) if self.value.is_sparse else None
+        value = self.value
+        if not value.is_sparse:
+            return None
+        # A rule asks several times a step, and the two views cost more than some products.
+        # As long as they are held, no other index matrix can lie at the same address.
+        indices = value._indices()
+        key = indices.data_ptr(), indices.size(1)
+        if self._places is None or self._places[0] != key:
+            self._places = key, tuple(indices[1:])
+        return self._places[1]
 
     @property
     def bounds(self) -> tuple:

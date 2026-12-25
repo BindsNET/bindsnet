@@ -1555,3 +1555,52 @@ def test_convolution_reads_by_index_what_unfold_reads(
         assert choose(x, 2**30)
     finally:
         torch.set_num_threads(threads)
+
+
+def test_stored_places_follow_the_value():
+    """``stored`` of a sparse weight is kept between calls. It is that of the value also
+    after an assignment, a copy into the value, a load, a copy of the network and a move.
+
+    Caught: kept as long as the number of stored weights is the same; kept for ever; the
+    index matrix not held, so that another one can take its address.
+    """
+
+    def right(f):
+        want = f.value._indices()[1:]
+        return all(torch.equal(a, b) for a, b in zip(f.stored, want, strict=True))
+
+    def matrix(seed):
+        # The same number of stored weights each time, in other places.
+        g = torch.Generator().manual_seed(seed)
+        w = torch.zeros(300)
+        w[torch.randperm(300, generator=g)[:40]] = 0.5
+        return w.view(20, 15)
+
+    def build(seed):
+        net = Network(dt=1.0)
+        net.add_layer(Input(n=20, traces=True), "in")
+        net.add_layer(LIFNodes(n=15, traces=True), "out")
+        rule = dict(learning_rule=MCC_learning.PostPre, nu=(1e-2, 1e-2))
+        f = Weight("w", matrix(seed), sparse=True, range=[0.0, 1.0], **rule)
+        layers = net.layers["in"], net.layers["out"]
+        net.add_connection(MulticompartmentConnection(*layers, "cpu", [f]), "in", "out")
+        return net, f
+
+    net, f = build(0)
+    assert right(f) and f.stored is f.stored
+    others = [matrix(seed)[None].to_sparse() for seed in range(1, 30)]
+    for other in others:  # memory that is given back is soon used again
+        f.value = None
+        f.value = other.clone()
+        assert right(f)
+    f.value.copy_(matrix(30)[None].to_sparse())
+    assert right(f)
+    other, g = build(31)
+    assert right(g)
+    other.load_state_dict(net.state_dict())
+    assert right(g) and torch.equal(g.value.to_dense(), f.value.to_dense())
+    twin = pickle.loads(pickle.dumps(net)).connections["in", "out"].pipeline[0]
+    assert twin._places is None and right(twin)
+    if torch.cuda.is_available():
+        net.to("cuda")
+        assert right(f) and f.stored[0].is_cuda
