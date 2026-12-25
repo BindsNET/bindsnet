@@ -71,6 +71,7 @@ class Local(Topology):
             prod(self.conv_size),
             prod(self.kernel_size),
         )
+        self._reads = None  # see _windows
 
     def _windows(self, x: torch.Tensor) -> torch.Tensor:
         # What the kernels read at each location, ``[batch, in_channels, 1, locations,
@@ -92,9 +93,10 @@ class Local(Topology):
                 self._reads = self._unfold(neurons).flatten()
             x = x.reshape(-1, self.source.n)
             # The same numbers either way. On a CPU ``index_select`` works with one thread,
-            # and is faster unless several can share a large result.
+            # and is faster unless several can share a large result. Its gradient adds in
+            # another order, which on a GPU changes from call to call.
             large = x.is_cpu and len(x) * len(self._reads) >= 2**15
-            if large and torch.get_num_threads() > 1:
+            if x.requires_grad or (large and torch.get_num_threads() > 1):
                 x = x[:, self._reads]
             else:
                 x = x.index_select(1, self._reads)

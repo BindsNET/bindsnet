@@ -88,6 +88,10 @@ class Conv(Topology):
         self.kernel_size, self.stride = kernel_size, stride
         self.padding, self.dilation = padding, dilation
 
+    _reads = (
+        None  # what the numbers of _columns depend on, and their places in the input
+    )
+
     def bind(self, source, target) -> None:
         super().bind(source, target)
         n = len(source.shape) - 1
@@ -184,15 +188,39 @@ class Conv(Topology):
         if any(self.padding):
             x = F.pad(x, [p for p in reversed(self.padding) for _ in range(2)])
         reads = prod(self.conv_size) * self.in_channels * prod(self.kernel_size)
-        if not self._by_index(x, len(x) * reads):
+        # The gradient of an index adds in another order than that of ``_unfold``.
+        if x.requires_grad or not self._by_index(x, len(x) * reads):
             return self._unfold(x)
-        if self._reads is None or self._reads.device != x.device:
-            with torch.inference_mode(False):  # they may outlive that mode
-                n = x[0].numel()
-                places = torch.arange(n, dtype=torch.int32, device=x.device)
-                self._reads = self._unfold(places.view(1, *x.shape[1:])).flatten()
-        x = x.flatten(1).index_select(1, self._reads)
-        return x.view(len(x), prod(self.conv_size), -1)
+        geometry = *self.kernel_size, *self.stride, *self.dilation
+        key = x.shape, x.stride(), x.device, geometry
+        if self._reads is None or self._reads[0] != key:
+            columns = self._unfold(x)
+            self._reads = key, self._places(x, columns)
+            return columns
+        places = self._reads[1]
+        if places is None:
+            return self._unfold(x)
+        columns = x.flatten(1).index_select(1, places)
+        return columns.view(len(x), -1, self.in_channels * prod(self.kernel_size))
+
+    def _places(self, x: torch.Tensor, columns: torch.Tensor) -> Optional[torch.Tensor]:
+        # Where in a sample of ``x`` the numbers of ``columns`` are. None if ``columns`` is
+        # a view with another layout than the result of an index, by which the product in
+        # ``corr`` may round in another way.
+        _, positions, reads = columns.shape
+        if columns.stride() != (positions * reads, reads, 1):
+            return None
+        with torch.inference_mode(False):  # they may outlive that mode
+            n = x.shape[1:].numel()
+            places = torch.arange(n, dtype=torch.int32, device=x.device)
+            return self._unfold(places.view(1, *x.shape[1:])).flatten()
+
+    def __getstate__(self):
+        # Neither a file nor a copy needs the places: they are made again when missing.
+        state = super().__getstate__()
+        own, *slots = state if isinstance(state, tuple) else (state,)
+        own = {k: v for k, v in own.items() if k != "_reads"}
+        return (own, *slots) if slots else own
 
     @staticmethod
     def _by_index(x: torch.Tensor, numbers: int) -> bool:

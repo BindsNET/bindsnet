@@ -177,12 +177,6 @@ class Topology(ABC):
         """
         self.source, self.target = source, target
 
-    _reads = None  # the source neurons that the kernels read, if the shape has asked
-
-    def __getstate__(self) -> dict:
-        # Neither a file nor a copy needs what is made again when it is missing.
-        return {k: v for k, v in vars(self).items() if k != "_reads"}
-
     ### What a shape gives ###
 
     @abstractmethod

@@ -418,6 +418,10 @@ class Network(torch.nn.Module):
                 target = self.connections[c].target
 
                 if not c[1] in inputs:
+                    if target.s.is_cuda and not isinstance(target, CSRMNodes):
+                        out = self.connections[c].compute(source.s)
+                        inputs[c[1]] = self._first_input(out, target)
+                        continue
                     if isinstance(target, CSRMNodes):
                         inputs[c[1]] = torch.zeros(
                             self.batch_size,
@@ -437,6 +441,22 @@ class Network(torch.nn.Module):
                     inputs[c[1]] += self.connections[c].compute(source.s)
 
         return inputs
+
+    def _first_input(self, out: torch.Tensor, target: Nodes) -> torch.Tensor:
+        # ``out`` added to zeros, in a tensor of its own. One operation less on a GPU if
+        # ``out`` has the form of that tensor already; -0.0 becomes 0.0 either way.
+        shape = (self.batch_size, *target.shape)
+        if (
+            out.shape == shape
+            and out.dtype is torch.get_default_dtype()
+            and out.device == target.s.device
+            and out.layout is torch.strided
+            and out.is_contiguous()
+        ):
+            return out + 0.0
+        total = torch.zeros(shape, device=target.s.device)
+        total += out
+        return total
 
     def _check_streams(self, streams: Dict[str, Stream], batch_size: int) -> None:
         # Without these checks a wrong stream runs on without a message, or fails with an
