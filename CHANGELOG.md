@@ -567,9 +567,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `WeightDependentPostPre` and `DiehlAndCook` of the multicompartment system raise a
   `ValueError` for limits that are not finite, no longer an `AssertionError`.
 - Faster steps with the same results to the last bit. On a GPU the neuron models no longer
-  make the program wait when they reset the neurons that spiked: 6 to 10% off the time of
-  a step for the networks of `examples/benchmark/mcc_vs_old_bench.py`, with the older
-  connection classes too. Learning on multicompartment 3D convolutions, on 1D ones with
+  make the program wait when they reset the neurons that spiked, and the input of a layer
+  takes one operation less: together 7 to 11% off the time of a step for the networks of
+  `examples/benchmark/mcc_vs_old_bench.py`, with the older connection classes too. Learning on multicompartment 3D convolutions, on 1D ones with
   several channels, and local connections in 3D, read their inputs faster on a CPU with
   one thread (up to twice as fast a step in 3D) and for small layers. A sparse weight
   looks up its stored places once, and not up to four times a step.
