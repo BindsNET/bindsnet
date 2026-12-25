@@ -514,6 +514,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   not change.
 - `WeightDependentPostPre` and `DiehlAndCook` of the multicompartment system raise a
   `ValueError` for limits that are not finite, no longer an `AssertionError`.
+- `MCC_learning.DiehlAndCook` works on fewer weights on a CPU. With one sample, a step
+  without output spikes leaves the weights alone, and a dense connection reads and writes
+  only the weights of the neurons that spiked, up to a tenth of them. Above that, and in
+  a batch, a dense connection keeps the memory of its last step, up to two matrices of the
+  size of the weights. Results do not change.
 - The examples pass `spike_dtype=torch.bool` to the spike encoders (the
   `EnvironmentPipeline` examples through `functools.partial`), so they show the
   0.4.0 default and print no warning. The two benchmark scripts pass
