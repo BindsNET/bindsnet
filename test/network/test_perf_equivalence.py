@@ -1319,15 +1319,27 @@ def test_mcc_rmax_step_is_the_plain_formula(reward, tc_c, batch, device):
     assert (w - start).abs().max() > 1e-3
 
 
+@pytest.fixture(params=["small", "large", "large, one thread"])
+def size(request, monkeypatch):
+    """Which way a dense step takes on a CPU: the one for large matrices or the other."""
+    n = torch.get_num_threads()
+    torch.set_num_threads(1 if "one" in request.param else 2)
+    least = float("inf") if request.param == "small" else 0
+    rule = MCC_learning.MCC_LearningRule
+    monkeypatch.setattr(rule, "_large_from", least, raising=False)
+    yield
+    torch.set_num_threads(n)
+
+
 @pytest.mark.parametrize("rates", ["numbers", "per weight"])
 @pytest.mark.parametrize(
     "limits", ["numbers", "whole numbers", "per weight", "per target", "double"]
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
-def test_mcc_weight_dependent_step_is_the_plain_formula(dtype, limits, rates):
-    """``MCC_learning.WeightDependentPostPre`` writes its three matrices into memory that it
-    keeps. Here against the formula it had before, with new matrices: the same bits, for
-    one sample and for several, in turns.
+def test_mcc_weight_dependent_step_is_the_plain_formula(dtype, limits, rates, size):
+    """``MCC_learning.WeightDependentPostPre`` writes the three matrices of a large dense
+    connection into memory that it keeps. Here against the formula it had before, with new
+    matrices: the same bits, for one sample and for several, in turns.
 
     Caught: one memory for both terms; the difference to a limit in double precision
     rounded to the type of the weights; the sign of the term that raises a weight.
@@ -1388,7 +1400,7 @@ def test_mcc_weight_dependent_step_is_the_plain_formula(dtype, limits, rates):
     "limit", ["number", "whole number", "per weight", "per target", "double"]
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
-def test_mcc_diehl_and_cook_step_is_the_plain_formula(dtype, limit, rates, mu):
+def test_mcc_diehl_and_cook_step_is_the_plain_formula(dtype, limit, rates, mu, size):
     """``MCC_learning.DiehlAndCook`` leaves out the weights of target neurons that did not
     spike, or writes its matrices into memory that it keeps. Here against the formula it
     had before: the same bits, for no, one, a few and many spikes, for one sample and for

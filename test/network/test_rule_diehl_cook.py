@@ -23,8 +23,22 @@ from bindsnet.network.nodes import Input, LIFNodes
 from bindsnet.network.shapes import Conv, Dense, Local
 
 N_IN, N_OUT = 30, 40
-FEW = N_OUT // 10  # up to here only the weights of the spiking neurons are read
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+
+@pytest.fixture(autouse=True)
+def every_size_is_large(monkeypatch):
+    """So that the small matrices of these tests take the step of the large ones."""
+    monkeypatch.setattr(M.MCC_LearningRule, "_large_from", 0)
+
+
+@pytest.fixture(autouse=True)
+def two_threads():
+    """With one, few spikes take another way: ``test_few_spikes_with_one_thread``."""
+    n = torch.get_num_threads()
+    torch.set_num_threads(2)
+    yield
+    torch.set_num_threads(n)
 
 
 def _dense(batch=1, limit=1.0, nu=0.05, dtype=torch.float32, **options):
@@ -94,9 +108,36 @@ def test_a_step_without_spikes_makes_no_matrix():
 
 
 @pytest.mark.parametrize("form", ["numbers", "one per weight"])
-@pytest.mark.parametrize("spikes", [1, FEW])
-def test_few_spikes_read_the_weights_of_their_neurons_only(spikes, form):
-    """Caught: a matrix of the size of all weights; the other weights changed."""
+@pytest.mark.parametrize("mu", [1.0, 0.5])
+@pytest.mark.parametrize("batch, spikes", [(1, 1), (1, N_OUT), (3, 1)])
+def test_a_step_with_spikes_makes_no_new_matrix(batch, spikes, mu, form):
+    """The system may take a large matrix back when it is freed, and fills a new one with
+    fresh pages: that took three quarters of a step with 784 by 400 weights.
+
+    Caught: either of the two matrices made anew; the weights of silent neurons changed.
+    """
+    limit, nu = 1.0, 0.05
+    if form == "one per weight":
+        limit, nu = torch.ones(N_IN, N_OUT), [0.0, torch.full((N_IN, N_OUT), 0.05)]
+    c = _dense(batch, limit, nu, mu=mu)
+    _learn(c, spikes)  # makes the memory, and looks at the limits and the rates once
+    start = c.w.clone()
+    with _Results() as results:
+        _learn(c, spikes, seed=1)
+    assert max(results.made) < N_IN * N_OUT
+    assert torch.equal(c.w[:, spikes:], start[:, spikes:])
+    _moved(c.w[:, :spikes], start[:, :spikes])
+    assert len(c.update_rule._kept) == 2
+
+
+@pytest.mark.parametrize("form", ["numbers", "one per weight"])
+@pytest.mark.parametrize("spikes", [1, N_OUT // 10])
+def test_few_spikes_with_one_thread(spikes, form):
+    """Only the weights of the neurons that spiked are read, up to a tenth of them.
+
+    Caught: a matrix of the size of all weights; the other weights changed.
+    """
+    torch.set_num_threads(1)
     limit, nu = 1.0, 0.05
     if form == "one per weight":
         limit, nu = torch.ones(N_IN, N_OUT), [0.0, torch.full((N_IN, N_OUT), 0.05)]
@@ -109,24 +150,27 @@ def test_few_spikes_read_the_weights_of_their_neurons_only(spikes, form):
     assert torch.equal(c.w[:, spikes:], start[:, spikes:])
     _moved(c.w[:, :spikes], start[:, :spikes])
     assert c.update_rule._kept is None
-
-
-@pytest.mark.parametrize("mu", [1.0, 0.5])
-@pytest.mark.parametrize("batch, spikes", [(1, FEW + 1), (1, N_OUT), (3, 1)])
-def test_many_spikes_make_no_new_matrix(batch, spikes, mu):
-    """The system may take a large matrix back when it is freed, and fills a new one with
-    fresh pages: that took three quarters of a step with 784 by 400 weights.
-
-    Caught: either of the two matrices made anew.
-    """
-    c = _dense(batch, mu=mu)
-    _learn(c, spikes)
-    start = c.w.clone()
-    with _Results() as results:
-        _learn(c, spikes, seed=1)
-    assert max(results.made) < N_IN * N_OUT
-    _moved(c.w, start)
+    _learn(c, spikes + N_OUT // 10)  # too many
     assert len(c.update_rule._kept) == 2
+
+
+@pytest.mark.parametrize("rule", [M.DiehlAndCook, M.WeightDependentPostPre])
+@pytest.mark.parametrize("n, kept", [(181, False), (182, True)])
+def test_memory_is_kept_from_128_kib(n, kept, rule, monkeypatch):
+    """Below it nothing was won, and a step of 100 by 50 weights took up to 11% longer.
+
+    Caught: another size; the size counted in weights, not in bytes.
+    """
+    monkeypatch.undo()
+    source, target = Input(n=181, traces=True), LIFNodes(n=n, traces=True)
+    options = {"range": [0.0, 1.0], "nu": 0.05, "learning_rule": rule}
+    w = tf.Weight("w", torch.rand(181, n), **options)
+    c = T.MulticompartmentConnection(source, target, "cpu", [w])
+    assert (4 * 181 * n >= 2**17) == kept
+    source.s, source.x = torch.ones(1, 181, dtype=torch.bool), torch.rand(1, 181)
+    target.s, target.x = torch.ones(1, n, dtype=torch.bool), torch.rand(1, n)
+    c.update(learning=True)
+    assert isinstance(c.update_rule, rule) and bool(c.update_rule._kept) == kept
 
 
 # Source layer, target layer, topology, reference, form of the weight
@@ -176,13 +220,15 @@ def _other(name, **options):
 @pytest.mark.parametrize("mu", [1.0, 0.5])
 @pytest.mark.parametrize("spikes", [0, 1, 3, None])
 @pytest.mark.parametrize("name", OTHERS)
-def test_other_weights_with_few_and_many_spikes(name, spikes, mu):
-    """The weights of one neuron are a column of a dense matrix only. Every other weight
-    learns with the step of all weights, and only that of a dense connection keeps memory.
+@pytest.mark.parametrize("threads", [1, 2])
+def test_other_weights_with_few_and_many_spikes(threads, name, spikes, mu):
+    """Only a dense connection keeps memory.
 
-    Caught: a sparse weight or one with a batch dimension read by columns; memory kept for
-    a convolution; one spike taken for none; the room below the limit not cut at 0.
+    Caught: memory kept for a sparse weight or a convolution; one spike taken for none; the
+    room below the limit not cut at 0; the weights of one neuron looked for in the wrong
+    dimension.
     """
+    torch.set_num_threads(threads)
     c, synapses, w = _other(name, mu=mu)
     source, target = c.source, c.target
     g = torch.Generator().manual_seed(1)
@@ -202,14 +248,17 @@ def test_other_weights_with_few_and_many_spikes(name, spikes, mu):
     if spikes != 0:
         _moved(want, w)
     kept = c.update_rule._kept
-    assert kept is None or (name == "batch dimension" and len(kept) == 2)
+    if name == "batch dimension" and spikes != 0:
+        assert len(kept) == 2
+    else:
+        assert kept is None
 
 
 @pytest.mark.parametrize("name", ["dense", "conv"])
 def test_own_reduction_gets_every_weight(name):
     """It may do more than add up, so it is called in every step and for all weights.
 
-    Caught: it gets the weights of the neurons that spiked, or no call without spikes.
+    Caught: no call in a step without spikes; its result left aside.
     """
     seen = []
 
@@ -217,14 +266,20 @@ def test_own_reduction_gets_every_weight(name):
         seen.append(tuple(x.shape))
         return x.sum(dim)
 
-    options = {"reduction": reduction}
-    c = _dense(**options) if name == "dense" else _other(name, **options)[0]
-    n, param = c.target.n, c.topology.param_shape
-    c.source.x = torch.rand(c.source.x.shape)
+    made = [
+        _dense(**options) if name == "dense" else _other(name, **options)[0]
+        for options in ({"reduction": reduction}, {})
+    ]
+    n, param = made[0].target.n, made[0].topology.param_shape
+    x, start = torch.rand(made[0].source.x.shape), made[0].w.clone()
     for spikes in (0, 1):
-        c.target.s = (torch.arange(n) < spikes).view(1, *c.target.shape)
-        c.update(learning=True)
+        for c in made:
+            c.source.x = x
+            c.target.s = (torch.arange(n) < spikes).view(1, *c.target.shape)
+            c.update(learning=True)
+        assert torch.equal(made[0].w, made[1].w)
     assert seen == [(1, *param)] * 2
+    _moved(made[0].w, start)
 
 
 @pytest.mark.parametrize("how", ["deepcopy", "file"])
@@ -268,17 +323,34 @@ def test_traces_that_ask_for_a_gradient(spikes, name):
         c.update(learning=True)
     assert made[0].pipeline[0].value.requires_grad
     assert torch.equal(made[0].w, made[1].w)
+    # A step whose own trace asks for nothing, with weights that lead to the first one.
+    for c in made:
+        c.source.x = torch.rand(
+            c.source.x.shape, generator=torch.Generator().manual_seed(2)
+        )
+        c.update(learning=True)
+    assert torch.equal(made[0].w, made[1].w)
+
+
+def test_memory_is_used_while_autograd_is_off():
+    """Caught: a tensor that asks for a gradient refused where nothing records it."""
+    c = _dense()
+    c.pipeline[0].value.requires_grad_()
+    with torch.no_grad():
+        _learn(c, 1)
+    assert len(c.update_rule._kept) == 2
 
 
 @needs_gpu
-def test_no_memory_is_kept_on_a_gpu():
+def test_no_memory_is_kept_on_a_gpu(monkeypatch):
     """Caught: memory on the CPU for weights on a GPU (an error); memory that stays after
-    the move.
+    the move; the GPU asked who spiked, for which it has to finish its work.
     """
     c = _dense()
     _learn(c, N_OUT)
     c.to("cuda")
     start = c.w.clone()
+    monkeypatch.setattr(torch, "count_nonzero", None)  # an error if it is called
     _learn(c, N_OUT, 1)
     assert c.update_rule._kept is None
     _moved(c.w, start)

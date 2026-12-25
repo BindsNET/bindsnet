@@ -465,12 +465,34 @@ class MCC_LearningRule(ABC):
             self._kept[name] = kept
         return kept
 
-    @staticmethod
-    def _needs_grad(*given) -> bool:
-        # Autograd needs the results it saw, so their memory must not be used again.
-        return torch.is_grad_enabled() and any(
-            isinstance(x, torch.Tensor) and x.requires_grad for x in given
+    # Bytes. The memory of a smaller matrix never goes back to the system (glibc: 128 KiB),
+    # so there is nothing to win, and the questions cost up to 11% of a step.
+    _large_from = 2**17
+
+    def _large_dense(self, w: torch.Tensor) -> bool:
+        # Whether kept memory helps.
+        return (
+            w.is_cpu
+            and self.connection.topology.fills_out
+            and self.feature.stored is None
+            and self.reduction in DEFAULT_REDUCTIONS
+            and w.numel() * w.element_size() >= self._large_from
         )
+
+    @staticmethod
+    def _plain(w: torch.Tensor, *others) -> bool:
+        # Whether a result can go into kept memory: the type of ``w`` holds a product with
+        # every tensor, and autograd, which needs the results it saw, is not at work. Asked
+        # at every step, so in the cheapest way: ``torch.result_type`` and ``isinstance``
+        # took several times as long, 5% of the step of a small network.
+        dtype, grad = w.dtype, torch.is_grad_enabled()
+        for x in (w, *others):
+            kind = getattr(x, "dtype", dtype)
+            if kind is not dtype and torch.promote_types(kind, dtype) != dtype:
+                return False
+            if grad and getattr(x, "requires_grad", False):
+                return False
+        return True
 
     def __getstate__(self) -> dict:
         # Neither a file nor a copy needs what is overwritten at every step.
@@ -785,8 +807,9 @@ class WeightDependentPostPre(MCC_LearningRule):
     on the simulation step ``dt``. Same equations as
     ``bindsnet.learning.WeightDependentPostPre``.
 
-    For a dense connection on a CPU, the rule keeps the memory of its last step for the next
-    one: up to three matrices of the size of the weights. They are not saved.
+    For a dense connection on a CPU with 128 KiB of weights or more, the rule keeps the
+    memory of its last step for the next one: up to three matrices of the size of the
+    weights. They are not saved.
     """
 
     _finite_ends = (0, 1)
@@ -827,12 +850,8 @@ class WeightDependentPostPre(MCC_LearningRule):
                 for x in (low, high)
             )
         rate_pre, rate_post = self.learning_rate(0), self.learning_rate(1)
-        if (
-            c.topology.fills_out
-            and stored is None
-            and w.is_cpu
-            and self.reduction in DEFAULT_REDUCTIONS
-            and self._step_in_kept_memory(w, (low, high), (rate_pre, rate_post))
+        if self._large_dense(w) and self._step_in_kept_memory(
+            w, (low, high), (rate_pre, rate_post)
         ):
             super().update(**kwargs)
             return
@@ -852,14 +871,11 @@ class WeightDependentPostPre(MCC_LearningRule):
         super().update(**kwargs)
 
     def _step_in_kept_memory(self, w, ends, rates) -> bool:
-        # The step of ``update`` for a dense connection on a CPU, the only place where kept
-        # memory was measured to help. False, and nothing done, where it cannot be used.
+        # The step of ``update`` where ``_large_dense``. False, and nothing done, where kept
+        # memory cannot be used.
         c = self.connection
         traces = [(c.pre(a), c.post(b)) for a, b in (("s", "x"), ("x", "s"))]
-        given = (w, *ends, *rates, *traces[0], *traces[1])
-        if self._needs_grad(*given):
-            return False
-        if any(torch.result_type(w, x) != w.dtype for x in ends):
+        if not self._plain(w, *ends, *rates, *traces[0], *traces[1]):
             return False
         # Both terms are subtracted: the one that raises a weight has the sign of
         # ``w - w_max``. So the room to either end is made in one operation.
@@ -870,9 +886,8 @@ class WeightDependentPostPre(MCC_LearningRule):
                 out = self._memory("corr", c.topology.param_shape, pre.dtype)
                 corr = c.topology.corr_sum(pre, post, self.reduction, None, out)
                 room = self._memory(name, w.shape, w.dtype)
-                terms.append(
-                    _times(corr.mul_(rates[i]), torch.sub(w, ends[i], out=room))
-                )
+                torch.sub(w, ends[i], out=room)
+                terms.append(room.mul_(corr.mul_(rates[i])))
         if terms:
             w.sub_(terms[0] if len(terms) == 1 else terms[1].add_(terms[0]))
         return True
@@ -986,53 +1001,50 @@ class DiehlAndCook(MCC_LearningRule):
     def _add_change(self, rate) -> None:
         c, f, w = self.connection, self.feature, self.feature.entries
         pre, post, high = c.pre("x") - self.x_tar, c.post("s"), self.max
+        large = self._large_dense(w)
         # A GPU is not asked who spiked, because it would have to wait for the answer.
-        if w.is_cpu and self.reduction in DEFAULT_REDUCTIONS:
-            given = (w, high, rate, pre, post)
-            if c.topology.fills_out and f.stored is None:
-                if not self._needs_grad(*given):
-                    return self._add_change_dense(*given)
-            elif len(post) == 1 and not torch.count_nonzero(post):
-                if not self._needs_grad(*given):
-                    return
+        ask = len(post) == 1 and w.is_cpu and self.reduction in DEFAULT_REDUCTIONS
+        if (large or ask) and self._plain(w, high, rate, pre, post):
+            spikes = int(torch.count_nonzero(post)) if ask else post.numel()
+            if not spikes:
+                return
+            if large:
+                return self._step_of_large(w, high, rate, pre, post, spikes)
         self._kept = None
-        corr = c.topology.corr_sum(pre, post, self.reduction, f.stored)
         if f.stored is not None and isinstance(high, torch.Tensor):
             high = high.expand(f.value.shape[1:])[f.stored]
+        self._step(w, high, rate, pre, post)
+
+    def _step(self, w, high, rate, pre, post) -> None:
+        shape, stored = self.connection.topology, self.feature.stored
+        corr = shape.corr_sum(pre, post, self.reduction, stored)
         room = high - w
         if self.mu != 1.0:
             room = room.clamp(min=0.0) ** self.mu
         w.add_(rate * corr * room)
 
-    def _add_change_dense(self, w, high, rate, pre, post) -> None:
-        shape = self.connection.topology
-        part, spiked, for_corr, for_room = w, None, None, None
-        if len(post) == 1:
-            spiked = post.nonzero()
-            if not len(spiked):
-                return
-        if spiked is None or w.dim() > 2 or 10 * len(spiked) > post.size(1):
-            spiked = None
-            for_corr = self._memory("corr", shape.param_shape, pre.dtype)
-            if torch.result_type(w, high) == w.dtype:
-                for_room = self._memory("room", w.shape, w.dtype)
-        else:
-            # Only the weights of the few neurons that spiked: the others do not change.
-            # Up to a tenth of the neurons this is faster than a step of all weights
-            # (measured from 784 by 100 to 4000 by 1000).
-            spiked = spiked[:, 1]
-            part, post = w.index_select(1, spiked), post.index_select(1, spiked)
+    def _step_of_large(self, w, high, rate, pre, post, spikes: int) -> None:
+        # With one thread it is faster to take the weights of a few neurons out and to put
+        # them back than to go through all of them. With several threads it is slower.
+        few = 10 * spikes <= post.size(1) and w.dim() == 2
+        if few and torch.get_num_threads() == 1:
+            who = post[0].nonzero()[:, 0]
             rate, high = (
-                x.expand(w.shape)[:, spiked] if getattr(x, "ndim", 0) else x
+                x.expand(w.shape)[:, who] if getattr(x, "ndim", 0) else x
                 for x in (rate, high)
             )
-        corr = shape.corr_sum(pre, post, self.reduction, None, for_corr)
-        room, sign = torch.sub(part, high, out=for_room), -1
+            part = w.index_select(1, who)
+            self._step(part, high, rate, pre, post.index_select(1, who))
+            w.index_copy_(1, who, part)
+            return
+        shape = self.connection.topology
+        corr = self._memory("corr", shape.param_shape, pre.dtype)
+        room = self._memory("room", w.shape, w.dtype)
+        shape.corr_sum(pre, post, self.reduction, None, corr)
+        torch.sub(w, high, out=room)
         if self.mu != 1.0:
-            room, sign = room.neg_().clamp_(min=0.0).pow_(self.mu), 1
-        part.add_(_times(_times(rate, corr), room), alpha=sign)
-        if spiked is not None:
-            w.index_copy_(1, spiked, part)
+            room.neg_().clamp_(min=0.0).pow_(self.mu).neg_()
+        w.sub_(room.mul_(corr.mul_(rate)))
 
 
 ### Reward rules ###

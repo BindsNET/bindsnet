@@ -44,6 +44,12 @@ needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GP
 DEVICES = ["cpu", pytest.param("cuda", marks=needs_gpu)]
 
 
+@pytest.fixture(autouse=True)
+def every_size_is_large(monkeypatch):
+    """So that the small matrices of these tests take the step of the large ones."""
+    monkeypatch.setattr(M.MCC_LearningRule, "_large_from", 0)
+
+
 def _uniform(*shape, seed=0, low=0.0, high=1.0):
     g = torch.Generator().manual_seed(seed)
     return low + (high - low) * torch.rand(*shape, generator=g)
@@ -700,7 +706,8 @@ def test_memory_made_in_inference_mode_is_used_after_it():
 def test_traces_that_ask_for_a_gradient():
     """torch refuses to write a result into given memory if it has to remember it.
 
-    Caught: the memory used all the same (an error).
+    Caught: the memory used all the same (an error), also in the next step, where only the
+    weights lead back to such a trace.
     """
     (conn, steps), (other, _) = _large(), _large()
     for i, (s_pre, s_post, x_pre, x_post) in enumerate(steps[:4]):
@@ -709,8 +716,7 @@ def test_traces_that_ask_for_a_gradient():
             x_pre = x_pre.clone().requires_grad_()
         _learn(conn, (s_pre, s_post, x_pre, x_post))
         assert torch.equal(conn.w, other.w)
-        value = conn.pipeline[0].value
-        conn.pipeline[0].value = value.detach()
+        assert conn.pipeline[0].value.requires_grad == (i >= 2)
 
 
 @pytest.mark.parametrize("name", ["sparse", "conv 1d", "local 2d", "own reduction"])

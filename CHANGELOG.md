@@ -385,9 +385,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   connections, above), and sparse learning keeps its pattern. Both limits must be finite
   for every weight, and both layers must record traces, or building the rule is an error.
   The old rule accepts limits that are finite for some of the weights only; the others
-  then become NaN. For a dense connection on a CPU, the rule keeps the memory of its
-  last step, up to three matrices of the size of the weights. Without it, most runs spent
-  the larger part of each step on getting new memory from the system.
+  then become NaN. For a dense connection on a CPU with 128 KiB of weights or more, the
+  rule keeps the memory of its last step, up to three matrices of the size of the
+  weights. Without it, most runs spent the larger part of each step on getting new memory
+  from the system.
 - `MCC_learning.Rmax`: the rule `Rmax` for a `MulticompartmentConnection` of every shape
   with weights, except the mean field, also with a mask or a sparse weight. The old rule
   works on dense connections, `SparseConnection` and `LocalConnection` only. Differences
@@ -514,11 +515,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   not change.
 - `WeightDependentPostPre` and `DiehlAndCook` of the multicompartment system raise a
   `ValueError` for limits that are not finite, no longer an `AssertionError`.
-- `MCC_learning.DiehlAndCook` works on fewer weights on a CPU. With one sample, a step
-  without output spikes leaves the weights alone, and a dense connection reads and writes
-  only the weights of the neurons that spiked, up to a tenth of them. Above that, and in
-  a batch, a dense connection keeps the memory of its last step, up to two matrices of the
-  size of the weights. Results do not change.
+- `MCC_learning.DiehlAndCook` is faster on a CPU. With one sample, a step without output
+  spikes leaves the weights alone. A dense connection with 128 KiB of weights or more keeps
+  the memory of its last step, two matrices of the size of the weights; if torch has one
+  thread, it touches only the weights of the neurons that spiked, up to a tenth of them.
+  Results do not change.
 - The examples pass `spike_dtype=torch.bool` to the spike encoders (the
   `EnvironmentPipeline` examples through `functools.partial`), so they show the
   0.4.0 default and print no warning. The two benchmark scripts pass
