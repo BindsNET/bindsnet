@@ -19,11 +19,16 @@ def _warn_of_unused(layer, options: dict) -> None:
 def _fill(x: torch.Tensor, where: torch.Tensor, value: torch.Tensor) -> None:
     # ``x.masked_fill_(where, value)`` with ``value`` a tensor of one number. For this a GPU
     # makes the program wait, which ``torch.where`` does not, and on a CPU ``torch.where``
-    # is faster for many neurons and slower for few. It would also take one value for each
-    # neuron, which ``masked_fill_`` refuses.
+    # is faster for many neurons and slower for few. It would also take what
+    # ``masked_fill_`` refuses: one value for each neuron, or one too large for the type.
     if (
         (x.is_cuda or x.numel() >= 9216)
+        and isinstance(value, torch.Tensor)
         and value.dim() == 0
+        and (
+            value.dtype is x.dtype
+            or (x.dtype is torch.float32 and not value.is_floating_point())
+        )
         and where.dtype is torch.bool
         and not (x.requires_grad or value.requires_grad)
     ):

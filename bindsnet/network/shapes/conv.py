@@ -205,10 +205,12 @@ class Conv(Topology):
 
     def _places(self, x: torch.Tensor, columns: torch.Tensor) -> Optional[torch.Tensor]:
         # Where in a sample of ``x`` the numbers of ``columns`` are. None if ``columns`` is
-        # a view with another layout than the result of an index, by which the product in
-        # ``corr`` may round in another way.
+        # a view, with another layout or place in memory than the result of an index: by
+        # these the product in ``corr`` may round in another way.
         _, positions, reads = columns.shape
-        if columns.stride() != (positions * reads, reads, 1):
+        packed = columns.stride() == (positions * reads, reads, 1)
+        memory = x.untyped_storage().data_ptr()
+        if not packed or columns.untyped_storage().data_ptr() == memory:
             return None
         with torch.inference_mode(False):  # they may outlive that mode
             n = x.shape[1:].numel()

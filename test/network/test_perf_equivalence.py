@@ -1528,6 +1528,7 @@ def test_fill_lets_gradients_through():
         ((2, 7, 7, 7), 2, dict(dilation=(1, 2, 3), padding=1)),
         # Here ``_unfold`` gives a view with gaps in memory, or one that overlaps.
         ((1, 37), 1, dict(stride=2)),
+        ((2, 37), 1, dict(stride=2)),
         ((1, 37), 1, dict(stride=3, dilation=2)),
         ((1, 30), 4, dict(stride=1)),
         ((1, 9, 5, 4), (3, 1, 1), dict(stride=(5, 1, 1), dilation=(3, 1, 1))),
@@ -1567,7 +1568,7 @@ def test_convolution_reads_by_index_what_unfold_reads(
     _, positions, reads = by_index[False].shape
     packed = by_index[False].stride() == (positions * reads, reads, 1)
     assert (shape._reads[1] is not None) == packed
-    assert packed == (size not in ((1, 37), (1, 30), (1, 9, 5, 4)))
+    assert packed == (size not in ((1, 37), (2, 37), (1, 30), (1, 9, 5, 4)))
     assert "_reads" not in vars(pickle.loads(pickle.dumps(shape)))
 
     if device == "cuda":
@@ -1634,6 +1635,21 @@ def test_the_index_of_a_convolution_follows_its_geometry(conv_1d, device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_columns_that_are_the_input_itself_stay_so(device):
+    """One channel and a kernel of 1 need no copy, and the product may round by where the
+    input lies in memory (seen on a CPU for inputs that do not start at a multiple of 64
+    bytes), so a copy by index is another result.
+
+    Caught: only the steps in memory compared, not whether there was a copy.
+    """
+    layers = Input(shape=(1, 37)), LIFNodes(shape=(25, 37))
+    shape = MCC_Conv1dConnection(*layers, kernel_size=1).topology
+    x = torch.rand(38, device=device)[1:].view(1, 1, 37)
+    for _ in range(3):
+        assert shape._columns(x).data_ptr() == x.data_ptr()
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", ["conv", "local"])
 def test_a_gradient_takes_the_way_of_before(kind, conv_1d, device):
     """The gradient of ``index_select`` adds in another order, which on a GPU also changes
@@ -1664,11 +1680,12 @@ def test_a_gradient_takes_the_way_of_before(kind, conv_1d, device):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_fill_allows_and_refuses_what_masked_fill_does(device):
-    """Forward gradients, ``vmap`` and whole numbers work, and one value for each neuron
-    raises, for every size on every device.
+    """Forward gradients, ``vmap``, whole numbers and a plain number work, and one value
+    for each neuron or a value too large for the type raises, for every size on every
+    device.
 
-    Caught: ``torch.where`` without the question for one number, or without the way back
-    to ``masked_fill_``.
+    Caught: ``torch.where`` without the question for one number, for a tensor or for the
+    types, or without the way back to ``masked_fill_``.
     """
     for n in (10, 10000):
         x = torch.rand(2, n, device=device)
@@ -1688,6 +1705,13 @@ def test_fill_allows_and_refuses_what_masked_fill_does(device):
         whole = torch.zeros(2, n, dtype=torch.int32, device=device)
         nodes._fill(whole, where, torch.tensor(5, device=device))
         assert torch.equal(whole, 5 * where.int())
+        plain = x.clone()
+        nodes._fill(plain, where, 5.0)
+        assert torch.equal(plain, x.masked_fill(where, 5.0))
+        for y, big in ((x.half(), 10**5), (x.clone(), 1e300)):
+            dtype = torch.int64 if isinstance(big, int) else torch.float64
+            with pytest.raises(RuntimeError, match="without overflow"):
+                nodes._fill(y, where, torch.tensor(big, dtype=dtype, device=device))
         for each in (torch.ones(n, device=device), torch.ones(1, device=device)):
             with pytest.raises(RuntimeError, match="0-dimensional value"):
                 nodes._fill(x, where, each)
@@ -1695,7 +1719,8 @@ def test_fill_allows_and_refuses_what_masked_fill_does(device):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize(
-    "case", ["plain", "double", "sparse", "compressed", "turned", "wrong size"]
+    "case",
+    ["plain", "double", "sparse", "compressed", "turned", "wrong size", "number"],
 )
 def test_the_input_of_a_layer_is_zeros_plus_every_output(case, device):
     """On a GPU ``Network._get_inputs`` takes the first output plus zero, where it added
@@ -1718,6 +1743,7 @@ def test_the_input_of_a_layer_is_zeros_plus_every_output(case, device):
         "compressed": lambda x: (x + 1).to_sparse_csr(),
         "turned": lambda x: x.transpose(1, 2).contiguous().transpose(1, 2),
         "wrong size": lambda x: x[:1],
+        "number": lambda x: 0.5,
     }[case](outs[0])
     for used in (1, 2):
         net.connections = {
@@ -1735,9 +1761,10 @@ def test_the_input_of_a_layer_is_zeros_plus_every_output(case, device):
         assert got.dtype == want.dtype and got.stride() == want.stride()
         assert torch.equal(got.view(torch.int32), want.view(torch.int32))
         assert all(got is not out for out in outs)
-        before = outs[0].to_dense().clone()
-        got.zero_()
-        assert torch.equal(outs[0].to_dense().nan_to_num(), before.nan_to_num())
+        if case != "number":
+            before = outs[0].to_dense().clone()
+            got.zero_()
+            assert torch.equal(outs[0].to_dense().nan_to_num(), before.nan_to_num())
 
 
 def test_stored_places_follow_the_value():
@@ -1784,6 +1811,12 @@ def test_stored_places_follow_the_value():
     assert right(g) and torch.equal(g.value.to_dense(), f.value.to_dense())
     twin = pickle.loads(pickle.dumps(net)).connections["in", "out"].pipeline[0]
     assert twin._places is None and right(twin)
+    # Two index matrices with one start in memory and as many entries.
+    rows, size = torch.arange(80).view(2, 40).remainder(15), (1, 20, 15)
+    rows = torch.stack([torch.zeros_like(rows[0]), *rows])
+    for part in (rows[:, :20], rows[:, ::2]):
+        f.value = torch.sparse_coo_tensor(part, torch.ones(20), size)
+        assert f.value._indices().data_ptr() == rows.data_ptr() and right(f)
     if torch.cuda.is_available():
         net.to("cuda")
         assert right(f) and f.stored[0].is_cuda

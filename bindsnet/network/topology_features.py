@@ -330,7 +330,7 @@ class AbstractFeature(ABC):
         # A rule asks several times a step, and the two views cost more than some products.
         # As long as they are held, no other index matrix can lie at the same address.
         indices = value._indices()
-        key = indices.device, indices.data_ptr(), indices.size(1)
+        key = indices.device, indices.data_ptr(), indices.size(1), indices.stride()
         if self._places is None or self._places[0] != key:
             self._places = key, tuple(indices[1:])
         return self._places[1]

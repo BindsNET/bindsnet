@@ -447,7 +447,8 @@ class Network(torch.nn.Module):
         # ``out`` has the form of that tensor already; -0.0 becomes 0.0 either way.
         shape = (self.batch_size, *target.shape)
         if (
-            out.shape == shape
+            isinstance(out, torch.Tensor)
+            and out.shape == shape
             and out.dtype is torch.get_default_dtype()
             and out.device == target.s.device
             and out.layout is torch.strided
