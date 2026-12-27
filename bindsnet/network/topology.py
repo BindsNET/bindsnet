@@ -1011,7 +1011,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             if given.isnan().any():
                 raise ValueError(f"{name} takes numbers, not NaN")
             _check_fit(name, given, weight.value.shape)
-            new = given if given.dim() or isinstance(new, torch.Tensor) else new
+            if given.dim() or isinstance(new, (torch.Tensor, np.ndarray)):
+                new = given
         weight.range = [new if j == i else r for j, r in enumerate(weight.range)]
 
     @property

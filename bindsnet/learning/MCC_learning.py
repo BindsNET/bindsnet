@@ -496,8 +496,10 @@ class MCC_LearningRule(ABC):
         dtype, grad = w.dtype, torch.is_grad_enabled()
         for x in (w, *others):
             kind = getattr(x, "dtype", dtype)
-            if kind is not dtype and torch.promote_types(kind, dtype) != dtype:
-                return False
+            # A number of NumPy has a type too, but counts as one of Python.
+            if kind is not dtype and isinstance(kind, torch.dtype):
+                if torch.promote_types(kind, dtype) != dtype:
+                    return False
             if grad and getattr(x, "requires_grad", False):
                 return False
         return True

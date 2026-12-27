@@ -820,6 +820,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   on the CPU.
 - `bernoulli` and `rank_order` take whole numbers (`torch.uint8`, `torch.int64`), and
   `rank_order` also `torch.bool`. Before, they stopped with an error.
+- `rank_order` and `poisson(true_poisson=False)`, with their encoders, take data in double
+  precision (`torch.float64`), as arrays of NumPy usually are. Before, they stopped with an
+  error.
 - `bernoulli` and `rank_order`, with their encoders and loaders, no longer change the
   tensor they are given. Before, both divided it in place by its maximum (`bernoulli` only
   if that was above 1) when it was already on the device of the encoder, so a loader

@@ -558,6 +558,44 @@ def test_a_reward_as_a_numpy_array(form, rule, sparse):
     assert not torch.equal(weights[0], FULL)
 
 
+LIMIT_RULES = [M.PostPre, M.Hebbian, M.MSTDP, M.WeightDependentPostPre, M.DiehlAndCook]
+
+
+@pytest.mark.parametrize("how", ["range", "wmax"])
+@pytest.mark.parametrize(
+    "kind", [np.float64, np.float32, np.float16, np.int64, np.array]
+)
+@pytest.mark.parametrize("rule", LIMIT_RULES)
+def test_a_limit_as_a_numpy_number(rule, kind, how):
+    """As ``x.max()`` of an array returns it, or in an array of its own: the weights are
+    those of the same number of Python, also where they are large enough for kept memory.
+
+    Caught: the type of the number read as one of torch, and the array stored as it is,
+    which are errors; the limit left out.
+    """
+    n, m = 200, 180
+    weights = []
+    for low, high in ((kind(0), kind(1)), (0.0, 1.0)):
+        layers = _layers(n, m)
+        w = tf.Weight(
+            "w",
+            _uniform(n, m) * 0.2 + 0.8,
+            range=[low, high] if how == "range" else [0.0, 5.0],
+            learning_rule=rule,
+            nu=(0.01, 0.1),
+        )
+        conn = _connect(w, layers=layers)
+        assert conn.update_rule._large_dense(conn.w)
+        if how == "wmax":
+            conn.wmin, conn.wmax = low, high
+        spikes = _uniform(10, 1, n, seed=1) < 0.5
+        _in_network(conn).run({"a": spikes}, time=10, reward=1.0)
+        weights.append(conn.w.clone())
+    assert torch.equal(*weights)
+    assert weights[0].max() <= 1
+    assert not torch.equal(weights[0], _uniform(n, m) * 0.2 + 0.8)
+
+
 def test_a_step_without_its_reward_changes_nothing():
     """The traces of ``MSTDP`` do not advance, and the next right step is the first."""
 

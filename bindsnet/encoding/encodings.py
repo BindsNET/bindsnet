@@ -70,8 +70,9 @@ def _poisson_mean_gap(datum: torch.Tensor, dt: float) -> torch.Tensor:
     # Mean number of steps between the spikes of the regular trains, from rates in Hz;
     # 0 where the rate is 0.
     assert (datum >= 0).all(), "Inputs must be non-negative"
-    rate = torch.zeros(datum.shape, device=datum.device)
-    rate[datum != 0] = 1 / datum[datum != 0] * (1000 / dt)
+    gaps = 1 / datum[datum != 0] * (1000 / dt)
+    rate = torch.zeros(datum.shape, dtype=gaps.dtype, device=datum.device)
+    rate[datum != 0] = gaps
     return rate
 
 
@@ -80,7 +81,7 @@ def _rank_order_times(datum: torch.Tensor, time: int) -> torch.Tensor:
     # 0 for an input without a spike.
     assert (datum >= 0).all(), "Inputs must be non-negative"
     datum = datum / datum.max()
-    times = torch.zeros(datum.shape, device=datum.device)
+    times = torch.zeros_like(datum)
     times[datum != 0] = 1 / datum[datum != 0]
     times *= time / times.max()  # Extended through simulation time.
     times = torch.ceil(times).long()

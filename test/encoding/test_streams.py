@@ -89,6 +89,30 @@ class TestEqualToTheEncoder:
         spikes = _steps(RankOrderStream(x.unsqueeze(0), time=8), 8)[:, 0]
         assert spikes.nonzero().tolist() == expected
 
+    @pytest.mark.parametrize("device", DEVICES)
+    @pytest.mark.parametrize("name", ["rank_order", "poisson"])
+    def test_double_precision(self, name, device):
+        # Data made with NumPy is in double precision. These intensities and rates have no
+        # rounding error in either precision, so the spikes are those of single precision.
+        # (On a GPU the two precisions draw other random numbers.)
+        # Wrong change that fails: gaps or times in single precision whatever the input.
+        x = torch.tensor([[1.0, 0.5, 0.25, 0.0, 0.125, 0.5]])
+        if name == "poisson":
+            x, kw = x * 500, dict(device=device, true_poisson=False)
+            encode, stream = poisson, PoissonStream
+        else:
+            kw = dict(device=device, time=STEPS)
+            encode, stream = rank_order, RankOrderStream
+        got = []
+        for datum in (x.double(), x):
+            torch.manual_seed(5)
+            kw_encoder = {**kw, "time": STEPS, "spike_dtype": torch.bool}
+            got.append((encode(datum, **kw_encoder), _steps(stream(datum, **kw))))
+        for double, float_ in zip(*got, strict=True):
+            assert double.any() and not double[..., 3].any()
+            if name == "rank_order" or device == "cpu":
+                assert torch.equal(double, float_)
+
     @pytest.mark.parametrize("name", ["bernoulli", "poisson"])
     def test_one_draw_per_step_repeats_the_encoder_on_a_cpu(self, name):
         # The encoder draws the steps one after the other from the same generator, so one
