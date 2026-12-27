@@ -4,6 +4,8 @@ error that names the mistake, and nothing half done after a refusal.
 Each test failed on the code before the repair it belongs to.
 """
 
+import copy
+import gc
 import io
 import math
 import re
@@ -142,6 +144,100 @@ def test_a_feature_learns_in_one_connection():
     assert torch.equal(_connect(fixed).compute(s), _connect(fixed).compute(s))
     with pytest.raises(ValueError, match="needs"):
         _connect(fixed, layers=_layers(N_IN, 1))
+
+
+def _adaptation():
+    ann = [torch.ones(3, 2), torch.ones(1, 3)]  # it decides after every second step
+    return tf.AdaptationBaseSynapsHistory("w", FULL - 0.5, ann_values=ann)
+
+
+CHANGE_THEMSELVES = {
+    "weight": ("decays", lambda: tf.Weight("w", FULL.clone(), decay=0.1)),
+    "probability": ("decays", lambda: tf.Probability("w", FULL.clone(), decay=0.1)),
+    "adaptation": ("adapts", _adaptation),
+}
+
+
+@pytest.mark.parametrize("kind", CHANGE_THEMSELVES)
+def test_a_feature_that_changes_without_a_rule_has_one_place(kind):
+    """In two places it would do so twice per step: ``decay=0.1`` left 0.81 of a value,
+    not 0.90, without a message.
+
+    Caught: only a learning rule counted, in another connection and in one pipeline; the
+    adaptation features left out.
+    """
+    how, make = CHANGE_THEMSELVES[kind]
+    feature = make()
+    conn = _connect(feature)
+    with pytest.raises(ValueError, match=f"'w' {how} in another connection already"):
+        _connect(feature)
+    twice = f"'w' {how}, and is in a pipeline twice"
+    with pytest.raises(ValueError, match=twice):
+        conn.append_pipeline(feature)
+    assert conn.pipeline == [feature]
+    with pytest.raises(ValueError, match=twice):
+        _connect(*[make()] * 2)
+
+
+@pytest.mark.parametrize("kind", ["rule", "decay"])
+def test_an_updating_entry_has_one_place(kind):
+    """Its parent changed twice per step. With a parent that never changes it may stand
+    anywhere, and does nothing.
+
+    Caught: no check of the sub-feature; it refused for every parent.
+    """
+    options = PAIR if kind == "rule" else {"decay": 0.1}
+    weight = tf.Weight("w", FULL.clone(), **options)
+    entry = tf.Updating("u", weight)
+    with pytest.raises(ValueError, match="'u' updates 'w', and is in a pipeline twice"):
+        _connect(weight, entry, entry)
+    _connect(weight, entry)
+    fixed = tf.Weight("w", FULL.clone())
+    entry = tf.Updating("u", fixed)
+    _run(_in_network(_connect(entry, fixed, entry)))
+    assert torch.equal(fixed.value, FULL)
+
+
+@pytest.mark.parametrize("how", ["taken out", "copied", "deleted"])
+def test_a_feature_that_decays_can_move(how):
+    """To another connection, once the first one no longer uses it. There it decays once
+    per step, and has its one place again.
+
+    Caught: refused as soon as it once had a connection; only the first connection
+    asked, so that the move left it free for a third.
+    """
+    weight = tf.Weight("w", FULL.clone(), decay=0.5)
+    first = _connect(weight)
+    if how == "taken out":
+        first.remove_pipeline(weight)
+    elif how == "copied":
+        weight = copy.deepcopy(weight)
+    else:
+        del first
+        gc.collect()
+    net = _in_network(_connect(weight))
+    _run(net, steps=1)
+    torch.testing.assert_close(weight.value.data, FULL * 0.5)
+    with pytest.raises(ValueError, match="decays in another connection"):
+        _connect(weight)
+
+
+def test_features_that_may_have_two_places():
+    """What a step leaves alone, and a normalization, which finds its work done.
+
+    Caught: a feature with ``norm`` refused too.
+    """
+    norm, chance = tf.Weight("w", FULL.clone(), norm=2.0), tf.Probability("p", 0.5)
+    again = tf.Normalization("n", norm)
+    source, net = Input(N_IN), Network()
+    net.add_layer(source, "a")
+    for name in "bc":
+        target = net.add_layer(LIFNodes(N_OUT), name)
+        conn = _connect(norm, again, chance, again, layers=(source, target))
+        net.add_connection(conn, "a", name)
+    net.run({"a": _spikes(5)}, time=5)
+    torch.testing.assert_close(norm.value.sum(0), torch.full((N_OUT,), 2.0))
+    assert chance.value.eq(0.5).all()
 
 
 def test_a_feature_taken_out_can_be_put_back():

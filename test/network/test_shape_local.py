@@ -1601,6 +1601,88 @@ def test_sparse_weights_with_a_mask_are_refused():
         c.connection(tf.Weight("w", torch.ones(c.param), sparse=True, mask=_mask(c)))
 
 
+@ON_EACH
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("others", [False, True])
+def test_gradient_of_masked_weights(others, device, on):
+    """That of weights without a mask times the mask, through several steps in one pass,
+    in a pass for each step, and after steps without a gradient.
+
+    Caught: the weights themselves used, which gives missing synapses a gradient; the
+    combined weights of the steps without a gradient used again; one graph used for two
+    passes, or kept once the weights get no gradient any more.
+    """
+    c, mask = ON_SHAPE[on], _mask(ON_SHAPE[on])
+    w0 = _uniform(*c.param)
+    weight, two = tf.Weight("w", w0.clone(), mask=mask), torch.full(c.param, 2.0)
+    more = [tf.Intensity("i", two, range=[0, 2])] if others else []
+    conn = c.connection(weight, *more).to(device)
+    spikes = [_uniform(2, *c.source, seed=i) < 0.5 for i in range(4)]
+    factor = 2 if others else 1
+
+    def loss(output, w):
+        return sum((output(s.to(w.device), w) ** 2).sum() for s in spikes)
+
+    plain = w0.double().requires_grad_()
+    loss(lambda s, w: c.output(s, factor * (w * ~mask)), plain).backward()
+    assert not plain.grad[mask].any() and plain.grad[~mask].any()
+
+    conn.compute(spikes[0].to(device))
+    w = conn.w.requires_grad_()
+    loss(lambda s, w: conn.compute(s), w).backward()
+    _close(w.grad, plain.grad)
+    assert not w.grad.cpu()[mask].any()
+    whole, w.grad = w.grad, None
+    for s in spikes:
+        (conn.compute(s.to(device)) ** 2).sum().backward()
+    _close(w.grad, whole)
+    w.requires_grad_(False)
+    assert not conn.compute(spikes[0].to(device)).requires_grad
+
+
+@ON_EACH
+def test_masked_weights_that_get_a_gradient_stay_0(on):
+    """After steps of an optimizer, a write by hand, an assignment and a file. Another
+    step does not disturb a backward pass that still needs the weights of before.
+
+    Caught: a write of the mask that autograd refuses, or that it counts; no write at
+    all, which leaves numbers of missing synapses in ``conn.w``.
+    """
+    c, mask = ON_SHAPE[on], _mask(ON_SHAPE[on])
+    conn = c.connection(tf.Weight("w", _uniform(*c.param, low=0.5), mask=mask))
+    w, s = conn.w.requires_grad_(), _uniform(2, *c.source) < 0.5
+    state = {**conn.state_dict(), "feature.w": torch.ones(c.param)}
+
+    size = (w**2).sum()
+    loss = size + conn.compute(s).sum()
+    conn.normalize()  # as at the end of a run: the mask is looked at again
+    with torch.no_grad():
+        conn.compute(s)
+    loss.backward()
+
+    start, optimizer = w.detach().clone(), torch.optim.Adam(
+        [w], lr=0.1, weight_decay=0.1
+    )
+    for _ in range(3):
+        optimizer.zero_grad()
+        (conn.compute(s) ** 2).sum().backward()
+        optimizer.step()
+        assert not w[mask].any()
+    _moved(w[~mask].detach(), start[~mask])
+
+    def write():
+        with torch.no_grad():
+            w.fill_(1.0)
+
+    def assign():
+        conn.w = torch.ones(c.param)
+
+    for change in (write, assign, lambda: conn.load_state_dict(state)):
+        change()
+        _close(conn.compute(s).detach(), c.output(s, 1.0 * ~mask))
+        assert conn.w is w and torch.equal(w.detach(), 1.0 * ~mask)
+
+
 def test_mask_on_a_mean_field():
     """One weight per target, and no learning rule.
 
@@ -1927,6 +2009,33 @@ def test_full_in_a_network(name):
     _close(conn.w, reference.w)
     assert not conn.w[~c.field].any()
     _moved(conn.w, w0)
+
+
+@FULL_SOME
+@pytest.mark.parametrize("learning", [False, True])
+def test_full_gradient_through_a_run(learning, name):
+    """Back through the time steps of two runs, as with a dense weight and a ``Mask``.
+
+    Caught: the mask written into the weights; missing synapses with a gradient.
+    """
+    c, steps = full_case(name), 6
+    w0 = c.weights(low=1.0, high=4.0)
+    grads = []
+    for conn in (
+        c.make(w=w0.clone()),
+        c.connection(tf.Weight("w", w0.clone()), tf.Mask("m", c.field)),
+    ):
+        net = _network(c, conn, steps=steps)
+        net.learning = learning
+        w, out = conn.w.requires_grad_(), 0
+        for seed in (1, 2):
+            spikes = _uniform(steps, 1, *c.source, seed=seed) < 0.4
+            net.run({"in": spikes}, time=steps)
+            out = out + (net.layers["out"].v.clone() ** 2).sum()
+        out.backward()
+        grads.append(w.grad)
+    assert torch.equal(*grads)
+    assert not grads[0][~c.field].any() and grads[0][c.field].any()
 
 
 @pytest.mark.parametrize("sizes", [(6,), (6, 5), (6, 5, 4)], ids=["1d", "2d", "3d"])

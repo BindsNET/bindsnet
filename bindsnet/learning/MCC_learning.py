@@ -271,7 +271,8 @@ class MCC_LearningRule(ABC):
                 "nu takes one learning rate, or a pair for pre- and post-synaptic "
                 f"events, not {len(pair)}"
             )
-        if not all(n.to_dense().isfinite().all() for n in pair):
+        numbers = (n.coalesce().values() if n.is_sparse else n for n in pair)
+        if not all(n.isfinite().all() for n in numbers):
             raise ValueError("nu takes finite learning rates")
         if all(n.numel() == 1 for n in pair):
             return torch.tensor([float(n) for n in pair], dtype=torch.float)
@@ -286,6 +287,15 @@ class MCC_LearningRule(ABC):
                     f"shape {tuple(shape)}: give one per weight, with 1 for a dimension "
                     "that shares its rates"
                 )
+        sizes = zip(*(n.shape for n in pair if n.numel() > 1))
+        too_many = self.connection.topology._large and all(max(s) > 1 for s in sizes)
+        if too_many and self.feature.value.is_sparse:
+            raise ValueError(
+                f"feature {self.feature.name!r}: a learning rate for every pair of "
+                f"{shape[0]} and {shape[1]} neurons is too much for a sparse weight. "
+                "Give one per source neuron, [source, 1], or one per target neuron, "
+                "[1, target]"
+            )
         pair = [n.to_dense().to(device, torch.float) for n in pair]
         pair = [n.reshape([1] * len(shape)) if n.numel() == 1 else n for n in pair]
         return torch.stack(torch.broadcast_tensors(*pair))

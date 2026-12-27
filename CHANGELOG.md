@@ -49,7 +49,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   where a Poisson process has about 100%. They also started nearly silent, so a 20 Hz
   input over 250 ms gave 4.5 spikes instead of 5, and fell short of high rates (387 Hz
   for 400 Hz with `dt=1`). Affects every network with this encoder, the MNIST examples
-  too. To get the old numbers, pass `true_poisson=False`. A rate above `1000 / dt` Hz,
+  too: `supervised_mnist.py` reaches 0.597 instead of 0.614 (ten seeds, lower on each),
+  four other examples show no clear change (`REPRODUCING.md`).
+  To get the old numbers, pass `true_poisson=False`. A rate above `1000 / dt` Hz,
   more than one spike per step, now raises an error. The new trains are made about 10
   times faster on a CPU.
 - Learning on a sparse multicompartment weight changes only the weights that are stored.
@@ -71,12 +73,20 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `enforce_polarity=True` now keeps every source neuron excitatory or inhibitory (Dale's
   principle). The sign is that of the sum of the neuron's starting weights; a sum of 0
   counts as excitatory. Starting weights of the other sign become 0, and no weight
-  crosses 0 while learning. Before, the option gave each weight a sign of its own, set a
-  weight that crossed 0 to 0.0001 or -0.0001, and never let a weight that started at 0
-  change. Affects every network with this option, also without learning if a neuron has
-  weights of both signs. A bool tensor (`True` for excitatory) sets the signs by hand. To
-  keep the sign of each weight as before, pass `weights >= 0` as that tensor; the writes
-  of 0.0001 are gone.
+  crosses 0 while learning. Before, a neuron was excitatory if more than half of its
+  weights were above 0. At every step its weights of the other sign became -0.0001, for
+  an inhibitory neuron too, and its weights of 0 became 0.0001 (excitatory) or -0.0001.
+  Affects every network with this option, also without learning if a neuron has weights
+  of both signs or of 0. A bool tensor (`True` for excitatory) sets the signs by hand,
+  `weights >= 0` one for each weight. To get the old numbers, leave out the option, the
+  learning rule (the weights did not learn, see below) and `decay`, and start from the
+  weights that the old version used. For `w` of shape `[source, target]`, without `norm`:
+
+  ```python
+  excitatory = (w > 0).sum(1, keepdim=True) / w.size(1) > 0.5
+  right = torch.where(excitatory, w > 0, w < 0)
+  w = torch.where(right, w, torch.where(excitatory & (w == 0), 0.0001, -0.0001))
+  ```
 - `Network.run(masks={(source, target): mask})` now acts on a
   `MulticompartmentConnection`, as on the old connections: at the end of every step the
   weights where the mask is `True` are set to 0, also while learning is off. Before, the
@@ -100,6 +110,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   Before, they stayed as the last run had left them, next to weights from the file.
   Affects code that loads weights into such a network in the middle of a run, without
   `reset_state_variables()`. The old numbers cannot be restored with an option.
+- A `state_dict` saved in the middle of a trial holds the traces of the multicompartment
+  `MSTDP` and `MSTDPET`, and the buffers of `average_update`, so a network that loads it
+  goes on exactly. Before, a new network started them at 0. Affects code that saves and
+  loads without a reset in between; files of older versions load as before. To get the
+  old numbers, call `reset_state_variables()` of the learning rule after loading.
 - The multicompartment `MSTDP` rule starts its traces afresh when the batch size changes
   between two runs. Before, this raised an error, except on a GPU for a run with one
   sample after runs with more: there a sparse weight, `average_update` and a `reduction`
@@ -131,7 +146,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   as `Sequential(Linear, ReLU, Linear)` or a module with its layers as attributes, stayed
   as they were. With a ReLU at the end of an inner list, or a layer after it, a bias was
   divided twice, without a message. Two inner lists stopped with an error. A layer may now
-  have no bias. The old numbers cannot be restored with an option.
+  have no bias. A layer whose `percentile` of the outputs is 0 or less is not scaled.
+  Before, it was divided by 0, or, without a ReLU at the end, by a number below 0. That
+  takes a `percentile` far below the default of 99.9, or a silent layer. The old numbers
+  cannot be restored with an option.
 - `ann_to_snn` converts the layers in a `Sequential` at any depth. Before, it left out
   those more than one level down, without a message.
 - An `Updating` sub-feature no longer learns while the learning of its network is switched
@@ -164,10 +182,13 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     weights never learned.
   - `feature.range = [low, high]`: the rule kept the old limits.
   - `rule.tc_plus`, `tc_minus` or, for `MSTDPET`, `tc_e_trace`, by a new number or in
-    place (`rule.tc_plus *= 0.1`): the rule kept the old decay of its traces.
+    place (`rule.tc_plus *= 0.1`), after the first learning step: the rule kept the old
+    decay of its traces. (A change before that step was used, and still is.) With
+    `tc_e_trace`, only the factor `1 / tc_e_trace` changed.
 
   Affects code that does this and then learns. To get the old numbers, leave out the
-  change; for the first one, leave out the learning rule.
+  change; for the first one, leave out the learning rule. For `tc_e_trace` they cannot be
+  restored with an option.
 - Several multicompartment learning steps do the same sum in another order. The formulas
   are the same. With more than one sample per batch the weights may differ in the last
   digits (about 1e-7 of their value) for: every rule on a sparse weight; `MSTDPET`; `PostPre` and
@@ -239,9 +260,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   weights never changed, with any learning rule. (`Hebbian` had a second fault with the
   same effect.) Affects every network that sets the option together with a learning
   rule, and a feature linked to such a weight when the weight has a `norm`. To get the
-  old numbers, leave out the learning rule, and `decay` if it is set. A network that was
-  pickled whole (`Network.save`) by 0.3.5 learns after loading too, from the weights it
-  really used.
+  old numbers, leave out the learning rule, and `decay` if it is set; if a source neuron
+  has weights of both signs or of 0, also change the starting weights (above). A network
+  that was pickled whole (`Network.save`) by 0.3.5 learns after loading too, from the
+  weights it really used.
 - `Network.reset_state_variables()` no longer erases the last time step that was run from
   the tensor given to `Network.run`, and `clamp` and `unclamp` on an `Input` layer no
   longer write into it. `Input` layers use the caller's tensor without a copy, and these
@@ -542,7 +564,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   called `<class name>_<k>`, for example `LIFNodes_1`, and a monitor `monitor_<k>`. The
   long style works as before and builds the same network. Networks saved whole by older
   versions get the names of their layers when they are loaded. A layer class of your own
-  that uses an attribute `name` for something else finds the layer's name there.
+  that uses an attribute `name` for something else finds the layer's name there. One
+  where `name` is a property that cannot be set stops with an error: rename it.
 - `Network.add_layer` warns when the network already has another layer of that name. The
   new layer replaces it, as before, but connections built on the first one keep it: they
   go on sending its last spikes at every step, also without input.
@@ -624,6 +647,15 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `X_to_Y.w`. A `state_dict` saved by an older version loads; a file saved by this version
   does not load into an older one. `network.parameters()` no longer lists the weights,
   which never had a gradient: read them from the connections or from `state_dict()`.
+  These uses of a connection `c` now stop with an error:
+  - `c.update_rule = NoOp(connection=c)`, to stop the learning: use
+    `c.update_rule.nu[:] = 0`.
+  - `c.wmin` and `c.wmax` as tensors (`c.wmax.fill_(0.2)`, `c.wmin.item()`): they are plain
+    numbers if you gave numbers. `c.wmax = 0.2` sets the limit.
+  - `c.reduction` and `c.weight_decay`: read `c.update_rule.reduction` and
+    `c.update_rule.decay`. `c.Dales_rule` and `c.decay` are gone.
+  - `nu` with three numbers, whose third was ignored, and `wmin` above `wmax`, which made
+    every weight 0.
 - The examples build their networks with the `MCC_` functions and the rules of
   `MCC_learning`. With the same seed and one sample per batch they give the same spikes and
   weights as before on a CPU, except that `MSTDP` (`breakout_stdp.py`) can differ in the
@@ -649,7 +681,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     convolution or local connection (a single number still works);
   - `Rmax` with a `tc_e_trace` of half a time step or less, whose trace grew to infinity;
   - an `Updating` sub-feature for `MSTDP`, `MSTDPET` or `Rmax`, which gets no reward and
-    failed at the first step.
+    failed at the first step;
+  - `nu` with three or more numbers, of which only two were used.
+- The multicompartment `MSTDP` and `MSTDPET` take the reward as a number or a tensor. A
+  NumPy array, which worked before, is an error that says so: pass `float(reward)` or
+  `torch.from_numpy(reward)`. `Network.run` refuses a NumPy array as `time` in the same way.
 - A `MulticompartmentConnection` gives a warning for an option that neither it nor its
   learning rule reads, such as a misspelled `tc_pluss`, and for a linked feature with a
   value or a rule of its own. `Network.run` gives one for inputs, clamps, masks and
@@ -681,7 +717,7 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   to a tenth of them. Results do not change.
 - The examples pass `spike_dtype=torch.bool` to the spike encoders (the
   `EnvironmentPipeline` examples through `functools.partial`), so they show the
-  0.4.0 default and print no warning. The two benchmark scripts pass
+  0.5.0 default and print no warning. The two benchmark scripts pass
   `spike_dtype=torch.uint8` so their timings stay comparable with earlier runs.
 - `Nodes.s` starts as an empty `torch.bool` buffer instead of `torch.uint8`; it already
   became `torch.bool` at the first `reset_state_variables()` or batch-size change.
@@ -709,8 +745,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   - Assigning to `min` or `max` of a rule: set the `range` of its feature.
   - Assigning to `defer` of a `Weight`: set `norm_frequency`, or give a feature class of
     your own a `defer`.
-  - Assigning to `update_rule` of a connection, which had no effect: give the
-    `learning_rule` to the feature.
+  - Assigning to `update_rule` of a `MulticompartmentConnection`, which had no effect: give
+    the `learning_rule` to the feature.
   - `assert_valid_shape`: the shape of a value is checked when the connection is built.
   - `enforce_polarity` as an argument of the connection: give it to the `Weight`. (Before,
     this raised an error too if the connection had a `Weight`.)
@@ -782,6 +818,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `single` and `rank_order`, with their encoders, work with `device="cuda"`. Before, they
   stopped with "Expected all tensors to be on the same device". The spikes equal those
   on the CPU.
+- `bernoulli` and `rank_order` take whole numbers (`torch.uint8`, `torch.int64`), and
+  `rank_order` also `torch.bool`. Before, they stopped with an error.
 - `bernoulli` and `rank_order`, with their encoders and loaders, no longer change the
   tensor they are given. Before, both divided it in place by its maximum (`bernoulli` only
   if that was above 1) when it was already on the device of the encoder, so a loader
@@ -826,6 +864,22 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `tensor.data` is not seen by PyTorch, and so not here: write to the tensor itself.) The
   `defer` of a feature class of your own now runs after every step; before, only after a
   step that made the combined weight.
+- A `MulticompartmentConnection` that was built inside `torch.inference_mode()` sees a
+  write into its weights, such as `conn.w *= 2`, at the next step. Before, with two or
+  more features or a sparse weight, and without learning, it went on with the old ones:
+  PyTorch does not count the changes of a tensor made in that mode. Such a connection
+  now combines its features anew at every step. One that is built before and only run in
+  that mode still does so once.
+- A multicompartment feature that changes its value without a learning rule has one
+  place, as one that learns has: a feature with `decay`, the two adaptation features,
+  and an `Updating` sub-feature whose parent learns or decays. In a second connection,
+  or twice in one pipeline, it raises an error. Before, the value changed once for each
+  place, without a message: `decay=0.1` in two connections left 0.81 of a value after a
+  step, not 0.90. Make a new feature for each place.
+- `Weight(mask=...)`, and with it `MCC_LocalConnection`, takes a gradient:
+  `conn.w.requires_grad_()` works for one step and through a run, and the weights that
+  the mask holds at 0 get none. Before, the first step raised PyTorch's error about a
+  leaf variable and an in-place operation.
 - The multicompartment `MSTDP` rule no longer raises an error for a dense weight in
   `float16` or `float64` with a reward that is a tensor.
 - `NetworkMonitor` records the weights of a `SparseConnection`, as dense tensors. Before,
@@ -834,6 +888,19 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   network that has already run. Before, most raised an error about two number types.
 - `copy.deepcopy` works on a network with a sparse multicompartment weight. Before, it
   raised an error, because PyTorch cannot copy a sparse `Parameter`.
+- A sparse multicompartment weight between large layers is never written out as a full
+  matrix. Before, `Weight(..., sparse=True)` and `MCC_SparseConnection` did that when
+  they were built, and in every run with a second feature, such as a bias: 100,000 by
+  100,000 neurons with 1,000,000 synapses asked for 40 GB. That network now runs in 1.2
+  GB, with Python and PyTorch, for every learning rule. "Large" means more than 2**28
+  pairs of neurons (`LARGEST_DENSE` in `bindsnet.network.shapes.dense`). With fewer, a
+  connection is also built without the full matrix, but keeps it while the network runs,
+  because that is several times faster, and results do not change. Between large layers
+  the last digits may differ, and what needs the full matrix now gives an error, where
+  before it worked if the memory was large enough: a number or random values for every
+  pair as the value of another feature, a dense value per synapse added to a sparse one,
+  one learning rate per weight, limits that keep missing synapses from 0, and a gradient
+  of the weight (which was silently missing if the weight was the only feature).
 - `Network.save` works with a `Weight` built without a value or with
   `norm_frequency="time step"`.
 - A feature accepts a plain number as its value, as its docstring says. The value is made

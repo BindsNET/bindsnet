@@ -13,13 +13,19 @@ from torch.nn import Parameter
 import bindsnet.learning
 from bindsnet.network.shapes import Dense, Mean
 from bindsnet.network.shapes.base import (
+    _at_stored,
+    _below,
     _BuildOption,
     _check_fit,
+    _forbids_a_gap,
     _read_tensor,
+    _sorted_sparse,
+    _without_zeros,
     change_count,
     spread,
     unchanged,
 )
+from bindsnet.network.shapes.dense import _too_large
 
 
 def read_polarity(how) -> Union[bool, torch.Tensor]:
@@ -153,7 +159,10 @@ class AbstractFeature(ABC):
                 for r in range
             ]
         if isinstance(value, torch.Tensor):
-            if value.is_sparse:
+            if sparse and value.is_sparse and value.dim() > 1:
+                value = _without_zeros(value)
+                value = value.unsqueeze(0) if value.dim() == 2 else value
+            elif value.is_sparse:
                 value = value.to_dense()
             if sparse and value.dim() == 0:
                 value = value.item()  # the value of every weight
@@ -234,7 +243,7 @@ class AbstractFeature(ABC):
             return value
         if value.dim() == 2:
             value = value.unsqueeze(0)
-        return value.to_sparse().coalesce()
+        return _without_zeros(value)  # a change of type may have made some
 
     @staticmethod
     def cast_dtype_if_needed(value, value_dtype):
@@ -365,8 +374,8 @@ class AbstractFeature(ABC):
             return
         for r in (low, high):
             _check_fit(f"feature {self.name!r}: a limit", r, self.value.shape)
-        right = (-np.inf if low is None else low) <= (np.inf if high is None else high)
-        if not (right.all() if isinstance(right, torch.Tensor) else right):
+        ends = (-np.inf if low is None else low, np.inf if high is None else high)
+        if not _below(*ends):
             raise ValueError(
                 f"feature {self.name!r}: the lower limit of a weight is above its upper "
                 "limit, or one of them is not a number"
@@ -393,7 +402,8 @@ class AbstractFeature(ABC):
             )
         device = self.value.device
         now = self._limits_to_save().values()
-        if all((a.to(device) == b.to(device)).all() for a, b in zip(limits, now)):
+        pairs = [(a.to(device), b.to(device)) for a, b in zip(limits, now)]
+        if all(_below(a, b) and _below(b, a) for a, b in pairs):
             return
         warnings.warn(
             f"feature {self.name!r}: the file holds other limits than this connection. "
@@ -499,13 +509,19 @@ class AbstractFeature(ABC):
 
         # Check if feature is already primed
         if self.is_primed:
-            if connection is not self.connection:
-                if self._learns:
+            held = self.connection
+            if connection is not held:
+                how = self._rewrites
+                placed = held is not None and any(self is f for f in held.pipeline)
+                # A learning rule stays with the layers it was built for.
+                if self._learns or (how and placed):
                     raise ValueError(
-                        f"feature {self.name!r} learns in another connection already: "
+                        f"feature {self.name!r} {how} in another connection already: "
                         "make a new feature for each"
                     )
                 self._check_shape(connection.topology)
+                if how:  # taken out of its connection, or that one is gone
+                    self.connection = connection
             return
         self.is_primed = True
         self.connection = connection
@@ -535,7 +551,7 @@ class AbstractFeature(ABC):
                 raise ValueError(
                     f"feature {self.name!r}: {dtype} cannot hold the value {number}"
                 )
-            self.value = self._stored_form(held.expand(topology.param_shape).clone())
+            self.value = self._stored_form(held.expand(self._full_form()).clone())
         self._check_shape(topology)
 
         # Parameterize and send to proper device
@@ -595,6 +611,18 @@ class AbstractFeature(ABC):
         rule = self.learning_rule
         return not (rule is None or rule is NoOp or type(rule) is NoOp)
 
+    @property
+    def _rewrites(self) -> Optional[str]:
+        # language=rst
+        """
+        What a step does to the value of this feature, in a word for an error message;
+        None if it leaves the value alone. In two places it would do so twice per step.
+        """
+        if self._learns:
+            return "learns"
+        # ``decay`` without a learning rule
+        return "decays" if getattr(self.learning_rule, "decay", 1.0) != 1.0 else None
+
     def _read_norm(self, norm, device):
         # language=rst
         """
@@ -631,6 +659,19 @@ class AbstractFeature(ABC):
         """
         raise ValueError(f"feature {self.name!r} ({type(self).__name__}) needs a value")
 
+    def _full_form(self) -> tuple:
+        # The form of a value that is made here with one number for every weight.
+        topology, pipeline = self._shape, self.connection.pipeline
+        if topology._large and any(getattr(f, "sparse", False) for f in pipeline):
+            raise ValueError(
+                f"feature {self.name!r}: one number for every pair of "
+                f"{topology.source.n} and {topology.target.n} neurons is too much for "
+                "a connection with a sparse feature. Give a sparse matrix of the "
+                "synapses, or, for one number that is the same for all and does not "
+                "learn, torch.tensor(number) without sparse=True"
+            )
+        return topology.param_shape
+
     def _draw(self, device=None) -> torch.Tensor:
         # Starting values from [0, 1). They are drawn in torch's default type and then
         # converted, so one seed starts from the same numbers in every ``value_dtype``.
@@ -640,8 +681,7 @@ class AbstractFeature(ABC):
                 "random starting values from 0 to 1 need a floating-point type, not "
                 f"{self.value_dtype}"
             )
-        shape = self.connection.topology.param_shape
-        return torch.rand(shape, device=device).to(self.value_dtype)
+        return torch.rand(self._full_form(), device=device).to(self.value_dtype)
 
     def _refuse(self, topology, why: str) -> None:
         raise ValueError(
@@ -788,9 +828,9 @@ class AbstractFeature(ABC):
 
         ## Check min/max relation ##
         if isinstance(r[0], torch.Tensor) or isinstance(r[1], torch.Tensor):
-            assert (
-                r[0] <= r[1]
-            ).all(), f"Invalid range for feature {self.name}: a min is larger than an adjacent max"
+            assert _below(
+                *r
+            ), f"Invalid range for feature {self.name}: a min is larger than an adjacent max"
         else:
             assert (
                 r[0] <= r[1]
@@ -802,6 +842,13 @@ class AbstractFeature(ABC):
     def assert_feature_in_range(self):
         r = self.range
         f = self.value
+
+        if isinstance(f, torch.Tensor) and f.is_sparse:
+            assert not _forbids_a_gap(*r, f), (
+                f"Feature out of range for {self.name}: a weight that is not stored is "
+                f"0, not in [{r[0]}, {r[1]}]"
+            )
+            r, f = [_at_stored(x, f) for x in r], f._values()
 
         free = self._range_free
         if isinstance(f, torch.Tensor) and free is not None:
@@ -891,7 +938,7 @@ class Probability(AbstractFeature):
         if draws > 1:
             indices[0] = hits // self.value._nnz()
         size = (self.value.size(0) * draws, *self.value.shape[1:])
-        return torch.sparse_coo_tensor(indices, values[hits], size)
+        return _sorted_sparse(indices, values[hits], size)
 
     # Resampled every step; never cacheable.
     is_static = False
@@ -943,7 +990,8 @@ class Mask(AbstractFeature):
 
         :param name: Name of the feature
         :param value: Boolean mask. :code:`True` means a signal can pass, :code:`False` means the synapse is impassable
-        :param sparse: Has no effect: a mask is always stored dense.
+        :param sparse: Keeps a sparse matrix as it is if it is too large for a full one
+            (``shapes.dense.LARGEST_DENSE``). Any other mask is stored dense.
         :param batch_size: Mini-batch size.
         """
 
@@ -959,6 +1007,8 @@ class Mask(AbstractFeature):
 
             # Send boolean to tensor (priming wont work if it's not a tensor)
             value = torch.tensor(value)
+        if isinstance(value, torch.Tensor) and value.is_sparse:
+            value = value if sparse and _too_large(value.numel()) else value.to_dense()
 
         super().__init__(
             name=name,
@@ -975,10 +1025,10 @@ class Mask(AbstractFeature):
         return self.value
 
     def initialize_value(self) -> torch.Tensor:
-        return torch.rand(self.connection.topology.param_shape) > 0.99
+        return torch.rand(self._full_form()) > 0.99
 
     def _stored_form(self, value: torch.Tensor) -> torch.Tensor:
-        return value  # a mask stays dense, also with ``sparse=True``
+        return value  # as ``__init__`` leaves it, also with ``sparse=True``
 
 
 class MeanField(AbstractFeature):
@@ -1068,7 +1118,7 @@ class Weight(AbstractFeature):
         :param sparse: Should :code:`value` parameter be sparse tensor or not
         :param batch_size: Mini-batch size.
         :param mask: Bool tensor in the form of the weights: where it is :code:`True`, the
-            weight is held at 0, whatever ``range`` is.
+            weight is held at 0, whatever ``range`` is, and gets no gradient.
 
         Any further keyword arguments (e.g. ``x_tar``, ``mu``, ``tc_plus``) are
         forwarded to the learning rule when it is instantiated.
@@ -1127,7 +1177,15 @@ class Weight(AbstractFeature):
     def compute(self, s) -> Union[torch.Tensor, float, int]:
         if not self._mask_holds():
             self.apply_mask()
+        if self.mask is not None and self._gets_gradient():
+            # A missing synapse gets none, so an optimizer leaves it at 0.
+            return self.value.masked_fill(self.mask, 0)
         return self.value
+
+    def _gets_gradient(self) -> bool:
+        # Whether autograd is at work and collects a gradient in the weights themselves.
+        value = self.value
+        return value.requires_grad and value.is_leaf and torch.is_grad_enabled()
 
     def _mask_holds(self) -> bool:
         # A learning step ends with the masked weights at 0. Any other write into the
@@ -1180,8 +1238,18 @@ class Weight(AbstractFeature):
         Set the weights that ``mask`` holds at 0 to 0 again, after a write to ``value``.
         """
         if self.mask is not None:
-            self.mask_(self.mask)
-            self._held = self.value, change_count(self.value)
+            value = self.value
+            if change_count(value) is None:  # made in inference mode: writes only there
+                with torch.inference_mode():
+                    self.mask_(self.mask)
+            elif value.requires_grad and value.is_leaf:
+                # Autograd refuses a write into weights that get a gradient. It need not
+                # see this one, which as a rule puts 0 where 0 was: a backward pass
+                # through earlier steps stays right.
+                value.data.masked_fill_(self.mask, 0)
+            else:
+                self.mask_(self.mask)
+            self._held = value, change_count(value)
 
     def load_mask(self, mask: Optional[torch.Tensor]) -> None:
         # language=rst
@@ -1329,7 +1397,7 @@ class Intensity(AbstractFeature):
         return self.value
 
     def initialize_value(self) -> torch.Tensor:
-        signs = torch.sign(torch.randint(-1, +2, self.connection.topology.param_shape))
+        signs = torch.sign(torch.randint(-1, +2, self._full_form()))
         return torch.clamp(signs, self.range[0], self.range[1]).to(self.value_dtype)
 
 
@@ -1401,6 +1469,7 @@ class _Adaptation(AbstractFeature):
     dense_only = True
     # Value evolves with the spike history every step; never cacheable.
     is_static = False
+    _rewrites = "adapts"
 
     def __init__(
         self,
@@ -1689,6 +1758,12 @@ class Updating(AbstractSubFeature):
         super().__init__(name, parent_feature)
 
         self.sub_feature = self.parent.update
+
+    @property
+    def _rewrites(self) -> Optional[str]:
+        # As for a feature: twice in a pipeline, it would update the parent twice.
+        changes = getattr(self.parent, "_rewrites", None) is not None
+        return f"updates {self.parent.name!r}" if changes else None
 
     def compute(self, s) -> None:
         connection = self.parent.connection

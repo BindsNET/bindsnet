@@ -11,9 +11,14 @@ from bindsnet.network.shapes.base import (
     spread,
 )
 
-# A sparse weight with more pairs of neurons than this (1 GiB of float32) is never written
-# out as a full matrix.
+# Between layers with more pairs of neurons than this (1 GiB of float32), a sparse
+# feature is never written out as a full matrix. With fewer, a connection keeps the full
+# matrix of its weights while it runs, because that is several times faster.
 LARGEST_DENSE = 2**28
+
+
+def _too_large(pairs: int) -> bool:
+    return pairs > LARGEST_DENSE
 
 
 class Dense(Topology):
@@ -40,6 +45,7 @@ class Dense(Topology):
         super().bind(source, target)
         self.param_shape = (source.n, target.n)
         self.bias_shape = (target.n,)
+        self._large = _too_large(source.n * target.n)
 
     def layout(self, x: torch.Tensor) -> torch.Tensor:
         return x.flatten(1).float()
@@ -59,9 +65,12 @@ class Dense(Topology):
                 raise ValueError(
                     f"weights for {len(a)} samples, and a batch of {len(s)} samples"
                 )
-            out = torch.bmm(s.unsqueeze(1).to(a.dtype), a).squeeze(1)
+            if a.is_sparse:
+                out = self._apply_sparse(s, a)
+            else:
+                out = torch.bmm(s.unsqueeze(1).to(a.dtype), a).squeeze(1)
         elif a.is_sparse:
-            out = s.to(a.dtype) @ a
+            out = self._apply_sparse(s, a)
         # The gather pays for its ``nonzero()`` only where that sync is expensive
         # relative to the matmul: on CUDA it needs a large weight matrix to win;
         # on CPU there is no device sync, so it helps even at small sizes.
@@ -77,10 +86,27 @@ class Dense(Topology):
             out = s.to(a.dtype) @ a
         return self.in_target_form(out if bias is None else out + bias)
 
+    @staticmethod
+    def _apply_sparse(s: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+        # In half precision torch has no sparse product on a GPU.
+        half = a.is_cuda and a.dtype in (torch.float16, torch.bfloat16)
+        kind = torch.float32 if half else a.dtype
+        s, w = s.to(kind), a.to(kind)
+        if a.dim() == 2:
+            return (s @ w).to(a.dtype)
+        # One matrix per sample. torch.bmm takes them only on the left, so transposed,
+        # and took 17 to 35 times as long on a CPU.
+        n, targets = a.size(0), a.size(2)
+        sample, i, j = w._indices()
+        out = s.new_zeros(n * targets)
+        out.index_add_(0, sample * targets + j, s[sample, i] * w._values())
+        return out.view(n, targets).to(a.dtype)
+
     def offset(self, b: torch.Tensor) -> torch.Tensor:
         # One row, ``[1, target.n]``, counts once per target, not once per synapse.
         b = b if b.dim() >= 2 else spread(b, self.param_shape)
-        return self.in_target_form(b.sum(-2))
+        total = b.sum(-2)
+        return self.in_target_form(total.to_dense() if total.is_sparse else total)
 
     def abs_sum(self, w: torch.Tensor) -> torch.Tensor:
         return w.abs().sum(-2, keepdim=True)
@@ -132,7 +158,7 @@ class Dense(Topology):
         # than about 5% stored, up to 15 times at 1% (2000 by 2000, batch 4).
         pairs = self.source.n * self.target.n
         few = 20 * len(stored[0]) < pairs and not pre.is_cuda
-        return len(pre) > 1 and not few and pairs <= LARGEST_DENSE
+        return len(pre) > 1 and not few and not self._large
 
     @staticmethod
     def _fused(w, reduction, stored) -> bool:
@@ -163,7 +189,7 @@ class Dense(Topology):
         past = (p_plus, s_post, s_pre, p_minus)
         if stored is not None:
             many = 2 * len(stored[0]) > self.source.n * self.target.n
-            if len(p_plus) == 1 or not many or p_plus.is_cuda:
+            if len(p_plus) == 1 or not many or p_plus.is_cuda or self._large:
                 return super().eligibility(*past, per_sample, stored)
             # One read from the full matrices is faster on a CPU than four from the sides.
             e = self.eligibility(*past, per_sample).flatten(1)

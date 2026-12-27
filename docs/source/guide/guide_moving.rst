@@ -55,6 +55,7 @@ Import each new name from :code:`bindsnet.network.topology`.
      - :code:`MCC_SparseConnection`
      - Learning changes only the stored weights. The old class also fills in missing synapses. :code:`norm` works.
        :code:`MSTDP` may differ in the last digits, and so may any rule if the input holds numbers other than 0 and 1.
+       A run without learning may need as much memory as dense weights (:ref:`why <sparse_memory>`).
    * - :code:`MeanFieldConnection`
      - :code:`MCC_MeanFieldConnection`
      - A given :code:`b` is added. Weights that you do not give are drawn between :code:`wmin` and :code:`wmax`.

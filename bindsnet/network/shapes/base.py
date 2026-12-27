@@ -128,6 +128,83 @@ def spread(x: torch.Tensor, shape: tuple) -> torch.Tensor:
     return x if x.shape == batch + shape else x.expand(*batch, *shape)
 
 
+def _below(low, high) -> bool:
+    # language=rst
+    """
+    Whether ``low <= high`` everywhere, for numbers or tensors that broadcast to each
+    other. One limit per source and one per target, ``[source, 1]`` and ``[1, target]``,
+    are not compared for every pair of neurons, only at the ends that decide.
+    """
+    if isinstance(low, torch.Tensor) and isinstance(high, torch.Tensor):
+        n = max(low.dim(), high.dim())
+        low, high = (x.view((1,) * (n - x.dim()) + x.shape) for x in (low, high))
+        for d in range(n):
+            if low.size(d) == 1 and high.size(d) > 1:
+                high = high.amin(d, keepdim=True)
+            elif high.size(d) == 1 and low.size(d) > 1:
+                low = low.amax(d, keepdim=True)
+    right = low <= high
+    return bool(right.all() if isinstance(right, torch.Tensor) else right)
+
+
+def _sorted_sparse(places: torch.Tensor, values: torch.Tensor, shape) -> torch.Tensor:
+    # A sparse tensor of places that are in order, each there once.
+    return torch.sparse_coo_tensor(
+        places, values, shape, is_coalesced=True, check_invariants=False
+    )
+
+
+def _without_zeros(x: torch.Tensor) -> torch.Tensor:
+    # language=rst
+    """
+    ``x.to_dense().to_sparse()``, for a sparse ``x`` without the full matrix in between:
+    sorted, no place twice, no stored 0, and in memory of its own.
+    """
+    if not x.is_sparse:
+        return x.to_sparse()
+    places, values = x._indices(), x._values()
+    if not x.is_coalesced():
+        # ``coalesce`` adds up the numbers of one place in an order of its own, which
+        # changes their last digit.
+        form = x.shape[: x.sparse_dim()]
+        flat = places[0]
+        for size, row in zip(form[1:], places[1:]):
+            flat = flat * size + row
+        flat, which = torch.unique(flat, return_inverse=True)
+        places = torch.stack(torch.unravel_index(flat, form))
+        total = values.new_zeros(len(flat), *values.shape[1:])
+        values = total.index_add_(0, which, values)
+    # The values have more than one dimension if ``x`` is sparse in some only.
+    kept = values.nonzero().unbind(1)
+    places = torch.stack((*places[:, kept[0]], *kept[1:]))
+    return _sorted_sparse(places, values[kept], x.shape)
+
+
+def _at_stored(limit, x: torch.Tensor):
+    # language=rst
+    """
+    ``limit``, a number or a tensor that broadcasts to the sparse ``x``, at each number
+    that ``x`` stores.
+    """
+    if not isinstance(limit, torch.Tensor) or not limit.dim():
+        return limit
+    return limit.expand(x.shape)[tuple(x._indices())]
+
+
+def _forbids_a_gap(low, high, x: torch.Tensor) -> bool:
+    # language=rst
+    """
+    Whether 0 lies outside of the limits in a place where the sparse ``x`` stores
+    nothing. ``x`` has no stored zeros.
+    """
+    for limit, outside in ((low, torch.gt), (high, torch.lt)):
+        no_zero = outside(torch.as_tensor(limit, device=x.device), 0)
+        pairs = int(no_zero.sum()) * x.numel() // max(no_zero.numel(), 1)
+        if pairs and pairs > int(no_zero.expand(x.shape)[tuple(x._indices())].sum()):
+            return True
+    return False
+
+
 def mean_per_sample(s: torch.Tensor, n_dims: int = 1) -> torch.Tensor:
     # language=rst
     """
@@ -164,6 +241,9 @@ class Topology(ABC):
     # Names of the tensors, ``[batch, ...]``, that are saved, moved and reset with the
     # connection. They exist from :meth:`bind` on.
     state: Tuple[str, ...] = ()
+    # True: too many pairs of neurons to write a sparse feature out as a full matrix.
+    # ``Dense.bind`` sets it.
+    _large = False
     # Set when a connection takes the shape; a shape belongs to one connection.
     connected = False
 
@@ -434,22 +514,39 @@ def from_old_arguments(
     for name, r in (("wmin", low), ("wmax", high)):
         _check_fit(name, r, topology.param_shape)
     bounded = bool((low != -torch.inf).any() or (high != torch.inf).any())
-    if w is None:
+    if w is None and not (sparse and topology._large):  # else the feature refuses it
         draw = torch.rand(topology.param_shape, device="cpu").to(device)
         if (low == -torch.inf).any() or (high == torch.inf).any():
             w = torch.clamp(draw, low, high)
         else:
             w = low + draw * (high - low)
         w = w.to(w_dtype)
-    else:
+    elif w is not None:
         w = _read_tensor("w", w, device=device)
-        w = w.to_dense() if w.is_sparse else w
+        if w.is_sparse and sparse:
+            # Before a full matrix of a wrong size is made.
+            _check_fit("w", w, (*w.shape[:-2], *topology.param_shape))
+        stored = sparse and w.shape[-2:] == topology.param_shape
+        if stored:
+            w = _without_zeros(w)
+        elif w.is_sparse:
+            w = w.to_dense()
         if w.numel() != 1 and w.dim() < len(topology.param_shape):
             raise ValueError(
                 f"w of shape {tuple(w.shape)}: this connection needs "
                 f"{tuple(topology.param_shape)}"
             )
-        if bounded:
+        if bounded and stored and not _forbids_a_gap(low, high, w):
+            ends = (_at_stored(r, w) for r in (low, high))
+            w = _sorted_sparse(w.indices(), torch.clamp(w.values(), *ends), w.shape)
+        elif bounded:
+            if stored and topology._large:
+                raise ValueError(
+                    "wmin above 0, or wmax below 0, gives a weight to synapses that w "
+                    f"lacks. Between {source.n} and {target.n} neurons they would be "
+                    "too many: store in w every synapse that these limits keep from 0"
+                )
+            w = w.to_dense() if w.is_sparse else w
             given, w = w, torch.clamp(w, low, high)
             if sparse and ((given == 0) & (w != 0)).any():
                 warnings.warn(

@@ -33,11 +33,11 @@ from bindsnet.network.shapes.base import (
     _BuildOption,
     _check_fit,
     _read_tensor,
+    _without_zeros,
     change_count,
     mean_per_sample,
     spread,
 )
-from bindsnet.network.shapes.dense import LARGEST_DENSE
 from bindsnet.utils import im2col_indices
 
 
@@ -333,13 +333,15 @@ class AbstractMulticompartmentConnection(ABC, Module):
         A sub-feature (``Normalization``, ``Updating``) runs a method of its parent
         feature, which must be primed as an entry of the same pipeline. An offset given
         once per target cannot be multiplied, because a factor differs per source. A
-        feature that learns has one place, or it would learn more than once per step.
+        feature that a step changes, by learning or by ``decay``, has one place, or it
+        would change more than once per step.
         """
         per_target = None
         for i, f in enumerate(self.pipeline):
-            if any(f is g for g in self.pipeline[:i]) and getattr(f, "_learns", False):
+            how = getattr(f, "_rewrites", None)
+            if how and any(f is g for g in self.pipeline[:i]):
                 raise ValueError(
-                    f"feature {f.name!r} learns, and is in a pipeline twice"
+                    f"feature {f.name!r} {how}, and is in a pipeline twice"
                 )
             if getattr(f, "per_target", False):
                 per_target = f
@@ -498,6 +500,23 @@ def _matrix(value: torch.Tensor) -> torch.Tensor:
         check_invariants=False,
         is_coalesced=True,
     )
+
+
+def _fold_sparse(op: str, x, factor, name: str):
+    # ``x * factor`` or ``x + factor``, where the full matrix is too large to be made.
+    sparse = [isinstance(z, torch.Tensor) and z.is_sparse for z in (x, factor)]
+    if all(sparse) and x.dim() != factor.dim():
+        # Torch does not spread a sparse matrix over the samples.
+        n = max(z.size(0) for z in (x, factor) if z.dim() == 3)
+        x, factor = (z if z.dim() == 3 else torch.stack([z] * n) for z in (x, factor))
+    if op == "mul":
+        return x * factor
+    if any(sparse) and not all(sparse):
+        raise ValueError(
+            f"feature {name!r}: between this many neurons, values that are added at "
+            "every synapse have to be all sparse, or none of them"
+        )
+    return x + factor
 
 
 class _ReadOnly(torch.Tensor):
@@ -720,10 +739,12 @@ class _Fold:
         "offset",  # offset per target from values per weight, added to the output
         "averaged",  # whether the spikes of a sample are replaced by their mean
         "deferred",  # called after the output is computed
-        "made_from",  # (feature, value, change count or None) of the constant features
+        # (feature, value, change count) of the constant features. The count is None for
+        # what is not a tensor, and where ``a`` is the value itself.
+        "made_from",
         "pipeline",  # the features themselves, to see an edit of the list by hand
         "may_learn",  # whether a learning step may change it
-        "masked",  # the one feature, if it has a mask to look after, else None
+        "masked",  # the features with a mask
     )
 
     def fresh(self, pipeline: list) -> bool:
@@ -739,7 +760,10 @@ class _Fold:
                 return False
             if version is not None and change_count(value) != version:
                 return False
-        return self.masked is None or self.masked._mask_holds()
+        for f in self.masked:
+            if f._gets_gradient() or (self.a is f.value and not f._mask_holds()):
+                return False
+        return True
 
 
 class MulticompartmentConnection(AbstractMulticompartmentConnection):
@@ -1206,10 +1230,15 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             # Another number of copies: up to 0.3.5 a sparse value was saved once per
             # sample. Copies that are equal, up to the rounding of their normalization,
             # become the shared one. Others are kept.
-            copies = saved.to_dense()
-            if torch.allclose(copies, copies[:1].expand_as(copies)):
-                copies = copies[:1]
-            _write_data(value, copies.to(value.device, value.dtype).to_sparse())
+            saved = _without_zeros(saved)
+            first = torch.stack([saved[0]] * len(saved))
+            # Both with a number wherever one of them stores one.
+            copies, firsts = (
+                (x + 0 * y).coalesce() for x, y in ((saved, first), (first, saved))
+            )
+            if torch.allclose(copies.values(), firsts.values()):
+                saved = saved[0].unsqueeze(0)
+            _write_data(value, _without_zeros(saved.to(value.device, value.dtype)))
         elif saved.shape != value.shape or saved.is_sparse != value.is_sparse:
             error_msgs.append(
                 f"size mismatch for {key}: copying a "
@@ -1366,8 +1395,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         topology, shape = self.topology, self.topology.param_shape
         a = b = bias = None  # A and B of compute(), and an offset given per target
         deferred, made_from, constant = (), [], True
-        averaged = may_learn = False
-        masked = None
+        averaged = may_learn = large = False
         for f in self.pipeline:
             factor = f.compute(s)
             # Side effects of a step (weight normalization at every time step) run
@@ -1394,12 +1422,22 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 # ``[copies, source, target]``: one copy, shared by the batch, becomes
                 # a matrix; one per sample is applied per sample.
                 one = factor.size(0) == 1
-                if one and len(self.pipeline) == 1 and factor.numel() > LARGEST_DENSE:
-                    factor = _matrix(factor)
+                if factor.dim() > 1 and topology._large:
+                    if factor.requires_grad and torch.is_grad_enabled():
+                        raise ValueError(
+                            f"feature {f.name!r}: torch computes the gradient of a "
+                            "sparse matrix as a full one, which is too large between "
+                            "this many neurons"
+                        )
+                    large, factor = True, factor.coalesce()
+                    factor = _matrix(factor) if one and factor.dim() == 3 else factor
                 else:
                     factor = factor.to_dense()
                     factor = factor.view(shape) if one else factor
-            if op == "mul":
+            if large and op == "mul":
+                a = factor if a is None else _fold_sparse(op, a, factor, f.name)
+                b = b if b is None else _fold_sparse(op, b, factor, f.name)
+            elif op == "mul":
                 a = factor if a is None else a * factor
                 if b is not None:
                     b = b * factor
@@ -1407,6 +1445,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 term = factor if op == "add" else -factor
                 if getattr(f, "per_target", False):
                     bias = term if bias is None else bias + term
+                elif large and b is not None:
+                    b = _fold_sparse(op, b, term, f.name)
                 else:
                     b = term if b is None else b + term
         if shape is not None:  # else there are no weights
@@ -1414,6 +1454,12 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             a = 1.0 if a is None else a
             if not isinstance(a, torch.Tensor):
                 a = torch.tensor(float(a)).to(s.device)
+            if large and a.shape[-2:] != shape:
+                raise ValueError(
+                    "no feature of this connection says which synapses it has, and "
+                    "between this many neurons it cannot have all: give it a sparse "
+                    "Weight"
+                )
             a = spread(a, shape)
             if not a.is_floating_point():
                 a = a.float()
@@ -1423,19 +1469,27 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         if averaged:
             if bias is not None:
                 silence = torch.zeros(1, *self.source.shape, device=a.device)
-                nothing = torch.zeros(shape, device=a.device, dtype=a.dtype)
+                nothing = torch.zeros(
+                    shape, device=a.device, dtype=a.dtype, layout=a.layout
+                )
                 shown = topology.apply(silence, nothing, bias)
                 offset, bias = shown if offset is None else offset + shown, None
             a = topology.offset(a)
         if len(made_from) == 1 and a is made_from[0][1]:
             # One weight and nothing else: ``a`` is its own tensor, which shows a change
             # in place by itself.
-            one = made_from[0][0]
             made_from = [(*made_from[0][:2], None)]
-            if hasattr(one, "_mask_holds") and one.mask is not None:
-                masked = one
             if len(self.pipeline) == 1:
                 may_learn = not self.pipeline[0].value_only
+        elif any(n is None and isinstance(v, torch.Tensor) for _, v, n in made_from):
+            # Made in inference mode: torch does not count its changes, so nothing would
+            # show that the result is out of date.
+            constant = False
+        masked = [
+            f for f in self.pipeline if hasattr(f, "_mask_holds") and f.mask is not None
+        ]
+        if any(f._gets_gradient() for f in masked):
+            constant = False  # each step a graph of its own, which passes back once
         # A gradient passes back through a graph once, so a new one after each step.
         for x in (a, bias, offset):
             may_learn = may_learn or (x is not None and x.grad_fn is not None)

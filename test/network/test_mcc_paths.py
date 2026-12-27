@@ -10,10 +10,10 @@ import torch
 
 from bindsnet.learning import MCC_learning as M
 from bindsnet.learning import learning
-from bindsnet.network import Network, topology
+from bindsnet.network import Network
 from bindsnet.network import topology_features as tf
 from bindsnet.network.nodes import CSRMNodes, Input, LIFNodes, SRM0Nodes
-from bindsnet.network.shapes import Conv
+from bindsnet.network.shapes import Conv, dense
 from bindsnet.network.topology import (
     Connection,
     MCC_Connection,
@@ -696,7 +696,7 @@ def test_a_sparse_matrix_with_a_place_twice_is_added_up():
 @pytest.mark.parametrize("batch", [1, 3])
 def test_a_sparse_weight_too_large_for_a_full_matrix(monkeypatch, batch):
     """``test_shape_dense.py`` measures its memory, with several samples."""
-    monkeypatch.setattr(topology, "LARGEST_DENSE", 0)
+    monkeypatch.setattr(dense, "LARGEST_DENSE", 0)
     w = _uniform(*FORM) * (_uniform(*FORM, seed=1) < 0.5)
     conn = _connect(tf.Weight("w", w.clone(), sparse=True))
     s = _uniform(batch, N_IN, seed=2) < 0.5

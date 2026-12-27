@@ -11,8 +11,11 @@ import copy
 import gc
 import io
 import lzma
+import os
 import pickle
 import random
+import subprocess
+import sys
 import warnings
 import weakref
 from pathlib import Path
@@ -25,10 +28,10 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from bindsnet.learning import MCC_learning as M
 from bindsnet.learning import learning as L
-from bindsnet.network import Network
+from bindsnet.network import Network, load
 from bindsnet.network import topology_features as tf
 from bindsnet.network.monitors import Monitor, NetworkMonitor
-from bindsnet.network.nodes import CSRMNodes, Input, LIFNodes
+from bindsnet.network.nodes import CSRMNodes, Input, LIFNodes, SRM0Nodes
 from bindsnet.network.shapes import Dense, Mean
 from bindsnet.network.topology import (
     Connection,
@@ -556,14 +559,15 @@ def test_a_shape_belongs_to_one_connection():
 
 
 class LargestResult(TorchDispatchMode):
-    """Size of the largest dense tensor that any operation returned."""
+    """How many numbers the largest tensor that any operation returned has in memory."""
 
     size = 0
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         out = func(*args, **(kwargs or {}))
-        if isinstance(out, torch.Tensor) and not out.is_sparse:
-            self.size = max(self.size, out.numel())
+        if isinstance(out, torch.Tensor):
+            x = out._values() if out.is_sparse else out
+            self.size = max(self.size, x.untyped_storage().nbytes() // x.element_size())
         return out
 
 
@@ -573,15 +577,13 @@ def test_sparse_weight_too_large_to_write_out(monkeypatch):
 
     Caught: making the weights dense anyway; the update as one full matrix product.
     """
-    from bindsnet.network import topology
     from bindsnet.network.shapes import dense as module
 
     n_in, n_out, batch = 40, 30, 3
     w0 = _uniform(n_in, n_out) * (_uniform(n_in, n_out, seed=5) < 0.1)
     runs, largest = [], []
     for limit in (module.LARGEST_DENSE, 1):
-        for m in (module, topology):
-            monkeypatch.setattr(m, "LARGEST_DENSE", limit)
+        monkeypatch.setattr(module, "LARGEST_DENSE", limit)
         weight = tf.Weight(
             "w", w0.clone(), sparse=True, learning_rule=M.PostPre, nu=NU, norm=2.0
         )
@@ -599,6 +601,397 @@ def test_sparse_weight_too_large_to_write_out(monkeypatch):
     assert largest[0] >= n_in * n_out > largest[1]
     for a, b in zip(*runs, strict=True):
         torch.testing.assert_close(a, b)
+
+
+BIG = (100, 80)
+ROW = torch.arange(BIG[0]).view(-1, 1) == 7
+
+
+def _sparse(*shape, seed=0, dtype=torch.float32):
+    """Weights in 2% of the places: ten in the same one, and one of 0."""
+    g = torch.Generator().manual_seed(seed)
+    n = int(np.prod(shape)) // 50
+    places = torch.stack([torch.randint(size, (n,), generator=g) for size in shape])
+    places[:, 1:10] = places[:, :1]
+    values = torch.rand(n, generator=g).to(dtype)
+    values[10] = 0
+    return torch.sparse_coo_tensor(places, values, shape)
+
+
+LIMITLESS = {"wmin": -torch.inf, "wmax": torch.inf}
+GIVEN = {
+    "plain": lambda: (_sparse(*BIG), {}),
+    "float16": lambda: (_sparse(*BIG, dtype=torch.float16), {}),
+    "rounded to float16": lambda: (_sparse(*BIG) * 1e-7, {"w_dtype": torch.float16}),
+    "one per sample": lambda: (_sparse(3, *BIG), {}),
+    "whole rows": lambda: (
+        (_uniform(*BIG) * (_uniform(BIG[0], 1, seed=1) < 0.1)).to_sparse(1),
+        {},
+    ),
+    "limits": lambda: (_sparse(*BIG), {"wmin": -1.0, "wmax": 0.5}),
+    "limits per neuron": lambda: (
+        _sparse(*BIG),
+        {"wmin": -_uniform(BIG[0], 1), "wmax": _uniform(1, BIG[1])},
+    ),
+    "a full row above 0": lambda: (
+        torch.where(ROW, _uniform(*BIG) + 0.1, _sparse(*BIG).to_dense()).to_sparse(),
+        {"wmin": 0.3 * ROW},
+    ),
+    "norm, b and a rule": lambda: (
+        _sparse(*BIG),
+        {"norm": 2.0, "b": torch.ones(BIG[1]), "update_rule": M.MSTDPET, "nu": NU},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", GIVEN)
+def test_building_does_not_write_out_a_sparse_matrix(case):
+    """Whatever its size. The weights are those of the full matrix, bit for bit, and the
+    matrix of the user stays as it was.
+
+    Caught: the full matrix made by the connection, by the feature or to check the
+    limits; ``coalesce``, which adds up ten numbers of one place in another order; a
+    stored 0 kept, also one that the change of type made; the limit of another place.
+    """
+    w, options = GIVEN[case]()
+    before, full = w.clone(), w.to_dense()
+    with LargestResult() as watch:
+        conn = MCC_SparseConnection(*_layers(3, *BIG), w=w, **options)
+    assert watch.size < BIG[0] * BIG[1]
+    values = [conn._weight.value]
+    if not options:
+        values.append(tf.Weight("w", w, sparse=True).value)
+    low, high = (torch.as_tensor(options.get(k, v)) for k, v in LIMITLESS.items())
+    want = full.clamp(low, high).to(options.get("w_dtype", torch.float32))
+    want = want.view(-1, *BIG).to_sparse()
+    assert want._nnz()
+    for a, b in ((w, before), *((value, want) for value in values)):
+        assert a.is_coalesced() == b.is_coalesced()
+        assert torch.equal(a._indices(), b._indices())
+        assert torch.equal(a._values(), b._values())
+
+
+SPARSE_RULES = {
+    **RULES,
+    "none": None,
+    "WeightDependentPostPre": M.WeightDependentPostPre,
+    "Rmax": M.Rmax,
+}
+
+
+def _large_network(rule, batch, device, seed=0):
+    source = Input(BIG[0], traces=True, traces_additive=True, tc_trace=20.0)
+    if rule == "Rmax":
+        target = SRM0Nodes(BIG[1], tc_decay=20.0)
+    else:
+        target = LIFNodes(BIG[1], traces=True, thresh=-62.0)
+    learning = {"update_rule": SPARSE_RULES[rule], "nu": NU, "weight_decay": 1e-2}
+    conn = MCC_SparseConnection(
+        source,
+        target,
+        w=_sparse(*BIG, seed=seed),
+        b=_uniform(BIG[1]),
+        wmin=-_uniform(BIG[0], 1),
+        wmax=1 + _uniform(1, BIG[1]),
+        norm=2.0,
+        **(learning if rule != "none" else {}),
+    )
+    net = Network(batch_size=batch)
+    net.add_layer(source, "X")
+    net.add_layer(target, "Y")
+    net.add_connection(conn, "X", "Y")
+    return net.to(device)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("rule", SPARSE_RULES)
+def test_life_of_a_large_sparse_connection(rule, batch, device, monkeypatch, tmp_path):
+    """Above ``LARGEST_DENSE`` pairs, nothing that is done with a connection makes a
+    full matrix, and the results are those of a small one.
+
+    Caught: the full matrix with a bias, in the product with the spikes, or to check the
+    limits.
+    """
+    from bindsnet.network.shapes import dense as module
+
+    s = (_uniform(5, batch, BIG[0]) < 0.2).to(device)
+    runs, largest = [], []
+    for limit in (module.LARGEST_DENSE, 1):
+        monkeypatch.setattr(module, "LARGEST_DENSE", limit)
+        torch.manual_seed(0)  # the nodes of Rmax draw their spikes
+        with LargestResult() as watch:
+            first = _large_network(rule, batch, device)
+            first.run({"X": s}, time=5, reward=0.5)
+            first.save(tmp_path / "net.pt")
+            other = _large_network(rule, batch, device, seed=1)
+            other.load_state_dict(first.state_dict())
+            nets = [first, other, copy.deepcopy(first)]
+            nets.append(load(tmp_path / "net.pt", weights_only=False).to(device))
+            for net in nets:
+                torch.manual_seed(0)
+                conn = net.connections["X", "Y"]
+                conn.w = conn.w * 0.5
+                net.run({"X": s}, time=5, reward=0.5)
+                net.reset_state_variables()
+                net.run({"X": s}, time=5, reward=0.5)
+                runs.append((net.layers["Y"].v, net.layers["Y"].s, conn.w.values()))
+        largest.append(watch.size)
+    assert largest[0] >= BIG[0] * BIG[1] > largest[1]
+    for run in runs[1:]:
+        for a, b in zip(run, runs[0], strict=True):
+            torch.testing.assert_close(a, b)
+    assert runs[0][1].any() or rule == "Rmax"
+
+
+def _large_weight(**options):
+    return tf.Weight("w", _sparse(*BIG), sparse=True, **options)
+
+
+LARGE_PIPELINES = {
+    "one factor": lambda n: [_large_weight(), tf.Intensity("f", torch.tensor(0.5))],
+    "a factor per target": lambda n: [
+        _large_weight(),
+        tf.Weight("f", _uniform(BIG[1])),
+    ],
+    "two sparse weights": lambda n: [
+        _large_weight(),
+        tf.Weight("f", _sparse(*BIG), sparse=True),
+    ],
+    "mask": lambda n: [
+        _large_weight(),
+        tf.Mask("f", _sparse(*BIG, seed=50).bool(), sparse=True),
+    ],
+    "bias per synapse": lambda n: [
+        _large_weight(),
+        tf.Bias("f", _sparse(*BIG, seed=3), sparse=True),
+        tf.Weight("g", _sparse(*BIG), sparse=True),
+    ],
+    "probability": lambda n: [
+        tf.Probability("f", _sparse(*BIG) * 0.1, sparse=True, batch_size=n),
+        _large_weight(),
+    ],
+    "mean field": lambda n: [
+        _large_weight(),
+        tf.MeanField("f"),
+        tf.Bias("b", _uniform(BIG[1])),
+    ],
+    "one matrix per sample": lambda n: [
+        tf.Weight("w", _sparse(n, *BIG), sparse=True, learning_rule=M.PostPre, nu=NU),
+        tf.Weight("f", _sparse(*BIG), sparse=True),
+    ],
+    "norm at every step": lambda n: [
+        _large_weight(
+            norm=2.0, norm_frequency="time step", learning_rule=M.PostPre, nu=NU
+        )
+    ],
+}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("case", LARGE_PIPELINES)
+def test_large_sparse_pipelines(case, batch, device, monkeypatch):
+    """The same with a second feature, and with one matrix per sample.
+
+    Caught: the full matrix with a second feature; a mask, or the zeros of a mean field,
+    made full; a sparse matrix that is not spread over the samples (an error).
+    """
+    from bindsnet.network.shapes import dense as module
+
+    s = _uniform(5, batch, BIG[0]).to(device) < 0.3
+    runs, largest = [], []
+    for limit in (module.LARGEST_DENSE, 1):
+        monkeypatch.setattr(module, "LARGEST_DENSE", limit)
+        torch.manual_seed(0)
+        with LargestResult() as watch:
+            layers = _layers(batch, *BIG)
+            conn = _connection(*LARGE_PIPELINES[case](batch), layers=layers)
+            net = Network(batch_size=batch)
+            net.add_layer(layers[0], "X")
+            net.add_layer(layers[1], "Y")
+            net.add_connection(conn, "X", "Y")
+            net.to(device).run({"X": s}, time=5)
+            runs.append((layers[1].v, layers[1].s, conn.compute(s[0].float())))
+        largest.append(watch.size)
+    assert largest[0] >= BIG[0] * BIG[1] > largest[1]
+    assert runs[0][2].any()
+    for a, b in zip(*runs, strict=True):
+        torch.testing.assert_close(a, b)
+
+
+@pytest.mark.parametrize("equal", [True, False])
+def test_large_file_with_a_sparse_matrix_per_sample(equal, monkeypatch):
+    """Up to 0.3.5 a sparse value was saved once per sample. Equal copies, up to their
+    rounding, become one.
+
+    Caught: the copies compared as full matrices; the first one taken for all; the
+    copies compared only where the first one stores a number.
+    """
+    from bindsnet.network.shapes import dense as module
+
+    monkeypatch.setattr(module, "LARGEST_DENSE", 1)
+    conn = MCC_SparseConnection(*_layers(3, *BIG), w=_sparse(*BIG))
+    first = _sparse(*BIG, seed=2)
+    second = first * (1 + 1e-7) if equal else _sparse(*BIG, seed=3)
+    state = {"feature.w": torch.stack([first, second, first])}
+    with LargestResult() as watch:
+        conn.load_state_dict(state, strict=False)
+    assert watch.size < BIG[0] * BIG[1]
+    want = first if equal else state["feature.w"]
+    assert torch.equal(conn.w.to_dense(), want.to_dense())
+
+
+def test_large_file_with_limits_of_another_form(monkeypatch):
+    """One limit per source neuron in the file, and one per target in the connection.
+
+    Caught: the limits compared for every pair of neurons.
+    """
+    from bindsnet.network.shapes import dense as module
+
+    monkeypatch.setattr(module, "LARGEST_DENSE", 1)
+    low, rule = -_uniform(BIG[0], 1), {"update_rule": M.PostPre, "nu": NU}
+    saved, conn = (
+        MCC_SparseConnection(*_layers(1, *BIG), w=_sparse(*BIG), wmin=wmin, **rule)
+        for wmin in (low, -_uniform(1, BIG[1]))
+    )
+    with LargestResult() as watch, pytest.warns(UserWarning, match="other limits"):
+        conn.load_state_dict(saved.state_dict())
+    assert watch.size < BIG[0] * BIG[1]
+    assert torch.equal(conn.wmin, low)
+
+
+LARGE_REFUSED = {
+    "one number for every pair": (
+        lambda: [_large_weight(), tf.Weight("f", 0.5)],
+        "'f'.*sparse matrix",
+    ),
+    "random weights": (lambda: [tf.Weight("f", sparse=True)], "'f'.*sparse matrix"),
+    "random mask": (lambda: [_large_weight(), tf.Mask("f")], "'f'.*sparse matrix"),
+    "full and sparse terms": (
+        lambda: [
+            _large_weight(),
+            tf.Bias("b", _sparse(*BIG), sparse=True),
+            tf.Bias("f", _uniform(*BIG)),
+        ],
+        "'f'.*all sparse",
+    ),
+    "no weights": (
+        lambda: [tf.Bias("f", _sparse(*BIG), sparse=True)],
+        "which synapses",
+    ),
+    "a rate per weight": (
+        lambda: [
+            tf.Weight(
+                "f",
+                _sparse(*BIG),
+                sparse=True,
+                learning_rule=M.PostPre,
+                nu=(_uniform(BIG[0], 1), _uniform(1, BIG[1])),
+            )
+        ],
+        "'f'.*one per source",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", LARGE_REFUSED)
+def test_what_a_large_sparse_connection_refuses(case, monkeypatch):
+    """What would need the full matrix is an error that names the feature. A smaller
+    connection takes it.
+
+    Caught: each of these errors left out.
+    """
+    from bindsnet.network.shapes import dense as module
+
+    pipeline, why = LARGE_REFUSED[case]
+    s = _uniform(1, BIG[0]) < 0.3
+    _connection(*pipeline(), layers=_layers(1, *BIG)).compute(s)
+    monkeypatch.setattr(module, "LARGEST_DENSE", 1)
+    with LargestResult() as watch, pytest.raises(ValueError, match=why):
+        _connection(*pipeline(), layers=_layers(1, *BIG)).compute(s)
+    assert watch.size < BIG[0] * BIG[1] or case == "full and sparse terms"
+
+
+def test_a_large_sparse_weight_has_to_name_its_synapses(monkeypatch):
+    """Not given, of another size, or with limits that give a weight to every missing
+    synapse: each is an error, made without the full matrix.
+
+    Caught: random weights drawn for every pair; each of the other checks left out.
+    """
+    from bindsnet.network.shapes import dense as module
+
+    monkeypatch.setattr(module, "LARGEST_DENSE", 1)
+    layers = _layers(1, *BIG)
+    for options, why in (
+        ({}, "'w'.*sparse matrix"),
+        ({"w": _sparse(*BIG[::-1])}, "w of shape .* does not fit"),
+        ({"w": _sparse(*BIG), "wmin": 0.1}, "store in w every synapse"),
+        ({"w": _sparse(*BIG), "wmax": -_uniform(1, 80)}, "store in w every synapse"),
+    ):
+        with LargestResult() as watch, pytest.raises(ValueError, match=why):
+            MCC_SparseConnection(*layers, **options)
+        assert watch.size < BIG[0] * BIG[1]
+    with pytest.raises(AssertionError, match="not stored is 0, not in"):
+        _connection(_large_weight(range=[0.1, 9.0]), layers=layers)
+
+
+def test_a_large_sparse_weight_refuses_a_gradient(monkeypatch):
+    """Torch computes it as a full matrix. Without a gradient the same weight runs.
+
+    Caught: no error, and no gradient either.
+    """
+    from bindsnet.network.shapes import dense as module
+
+    monkeypatch.setattr(module, "LARGEST_DENSE", 1)
+    conn = _connection(_large_weight(), layers=_layers(1, *BIG))
+    conn.pipeline[0].value.requires_grad_(True)
+    s = _uniform(1, BIG[0]) < 0.3
+    with pytest.raises(ValueError, match="'w'.*gradient"):
+        conn.compute(s)
+    with torch.no_grad():
+        assert conn.compute(s).any()
+
+
+LIMITED_MEMORY = """
+import resource, torch
+from bindsnet.learning.MCC_learning import PostPre
+from bindsnet.network import Network
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MCC_SparseConnection
+
+n, stored, extra = 100_000, 100_000, 2**30
+used = int(open("/proc/self/statm").read().split()[0]) * resource.getpagesize()
+resource.setrlimit(resource.RLIMIT_AS, (used + extra, used + extra))
+torch.set_num_threads(1)
+w = torch.sparse_coo_tensor(torch.randint(n, (2, stored)), torch.rand(stored), (n, n))
+net = Network(batch_size=2)
+net.add_layer(Input(n, traces=True), "X")
+net.add_layer(LIFNodes(n, traces=True), "Y")
+learning = dict(update_rule=PostPre, nu=(1e-4, 1e-2), wmin=0, wmax=1, norm=1.0)
+layers = net.layers["X"], net.layers["Y"]
+conn = MCC_SparseConnection(*layers, w=w, b=torch.zeros(n), **learning)
+net.add_connection(conn, "X", "Y")
+net.run({"X": torch.rand(3, 2, n) < 0.05}, time=3)
+net.load_state_dict(net.state_dict())
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="limits the memory with Linux")
+def test_a_sparse_connection_of_100_000_neurons():
+    """With 1 GiB of memory, where the full matrix needs 37. The tests above see what
+    torch returns, this one also what it uses in between.
+
+    Caught: the full matrix made by the connection or by the feature, or for the product
+    with the spikes; the matrix kept sparse only without a bias.
+    """
+    run = subprocess.run(
+        [sys.executable, "-c", LIMITED_MEMORY],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stderr
 
 
 @pytest.mark.parametrize("rule", RULES)
@@ -1097,12 +1490,14 @@ def test_feature_of_a_user_is_computed_again_after_a_learning_step():
             torch.testing.assert_close(conn.compute(s)[0], seen * w.sum(0))
 
 
+@pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
 @pytest.mark.parametrize("kind", [list, tuple])
-def test_pipeline_is_combined_once(kind, monkeypatch):
+def test_pipeline_is_combined_once(kind, mode, monkeypatch):
     """A pipeline without learning is combined at the first step only, also when it was
-    given as a tuple.
+    given as a tuple, and in inference mode if it was built before.
 
-    Caught: a tuple compared with a list, which is never equal.
+    Caught: a tuple compared with a list, which is never equal; nothing kept in
+    inference mode, whatever the weights are.
     """
     calls = []
     fold = MulticompartmentConnection._fold
@@ -1112,8 +1507,9 @@ def test_pipeline_is_combined_once(kind, monkeypatch):
         lambda self, s: calls.append(1) or fold(self, s),
     )
     conn = MulticompartmentConnection(*_layers(), "cpu", kind(_pair()))
-    for _ in range(4):
-        conn.compute(torch.ones(1, N_IN))
+    with mode():
+        for _ in range(4):
+            conn.compute(torch.ones(1, N_IN))
     assert len(calls) == 1
 
 
@@ -1225,6 +1621,63 @@ def test_weights_made_in_inference_mode():
     # Moved outside that mode they look like ordinary tensors, still without a count.
     conn.to(torch.float64)
     torch.testing.assert_close(conn.compute(s.double())[0], want.double())
+
+
+SOME = _uniform(N_IN, N_OUT, seed=3) < 0.5
+UNCOUNTED = {
+    "intensity": lambda w: [tf.Weight("w", w), tf.Intensity("i", WEIGHTS)],
+    "mask feature": lambda w: [tf.Weight("w", w), tf.Mask("m", SOME)],
+    "own mask": lambda w: [tf.Weight("w", w, mask=SOME), tf.Intensity("i", WEIGHTS)],
+    "sparse": lambda w: [tf.Weight("w", w * SOME, sparse=True)],
+    "mean field": lambda w: [tf.Weight("w", w), tf.MeanField()],
+}
+
+
+@pytest.mark.parametrize("pipeline", UNCOUNTED)
+def test_write_into_weights_made_in_inference_mode(pipeline):
+    """Between two steps, without learning: the next output has it, although torch does
+    not count it. The steps after that mode go on, also when the network was moved, and
+    with a mask, which is a write.
+
+    Caught: the output of before the write, for each of these pipelines; the mask
+    written outside the mode, which torch refuses.
+    """
+    s = torch.ones(1, N_IN)
+    with torch.inference_mode():
+        conn = _connection(*UNCOUNTED[pipeline](_uniform(N_IN, N_OUT)))
+        before = conn.compute(s)
+        assert before.all()
+        for n in (2, 4):
+            conn.pipeline[0].entries.mul_(2)
+            torch.testing.assert_close(conn.compute(s), n * before)
+    for x in (s, s.double()):
+        conn.to(x.dtype)
+        for _ in range(2):
+            torch.testing.assert_close(conn.compute(x), 4 * before.to(x))
+
+
+def test_write_during_a_run_in_inference_mode():
+    """A layer that doubles the weights at every step: the output doubles.
+
+    Caught: the output of the first step at all steps.
+    """
+
+    class Writer(LIFNodes):
+        def forward(self, x):
+            seen.append(x.sum().item())
+            weight.value.mul_(2)
+
+    seen = []
+    with torch.inference_mode():
+        net = Network(learning=False)
+        net.add_layer(Input(n=N_IN), "in")
+        net.add_layer(Writer(n=N_OUT), "out")
+        weight, ones = tf.Weight("w", WEIGHTS.clone()), tf.Intensity("i", WEIGHTS)
+        layers = (net.layers["in"], net.layers["out"])
+        net.add_connection(_connection(weight, ones, layers=layers), "in", "out")
+        net.run({"in": torch.ones(5, 1, N_IN)}, 5)
+    # Spikes arrive one step later.
+    assert seen == [n * N_IN * N_OUT for n in (0, 2, 4, 8, 16)]
 
 
 def test_decay_of_weights_made_in_inference_mode():
