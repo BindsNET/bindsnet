@@ -1064,8 +1064,21 @@ def _read_reward(rule, kwargs: dict, samples: int):
             "Network.run(..., reward=...)"
         )
     reward = kwargs["reward"]
+    if isinstance(reward, np.ndarray) and reward.dtype.kind in "biuf":
+        # Always a copy: torch warns if it shares an array that cannot be written to.
+        reward = (
+            reward.item()
+            if reward.size == 1
+            else torch.tensor(
+                reward,
+                dtype=torch.get_default_dtype(),
+                device=rule.feature_value.device,
+            )
+        )
     if not isinstance(reward, (float, int, torch.Tensor, Number)):
-        raise TypeError(f"reward takes a number or a tensor, not {reward!r:.60}")
+        raise TypeError(
+            f"reward takes a number, a tensor or an array, not {reward!r:.60}"
+        )
     return _fit_reward(reward, rule.connection.topology, rule.feature.stored, samples)
 
 
@@ -1222,8 +1235,8 @@ class MSTDP(MCC_LearningRule):
 
         Keyword arguments:
 
-        :param Union[float, torch.Tensor] reward: Reward signal from reinforcement
-            learning task.
+        :param Union[float, torch.Tensor, np.ndarray] reward: Reward signal from
+            reinforcement learning task.
             A per-sample reward has shape ``[batch, 1, 1]``. Any other tensor
             broadcasts to ``[batch, *weights]``: ``[target.n]`` rewards each target
             neuron by itself.
@@ -1358,8 +1371,8 @@ class MSTDPET(MCC_LearningRule):
 
         Keyword arguments:
 
-        :param Union[float, torch.Tensor] reward: Reward signal from reinforcement
-            learning task.
+        :param Union[float, torch.Tensor, np.ndarray] reward: Reward signal from
+            reinforcement learning task.
             A per-sample reward has shape ``[batch, 1, 1]``. Any other tensor
             broadcasts to ``[batch, *weights]``: ``[target.n]`` rewards each target
             neuron by itself.
@@ -1571,8 +1584,8 @@ class Rmax(MCC_LearningRule):
 
         Keyword arguments:
 
-        :param Union[float, torch.Tensor] reward: Reward signal from reinforcement
-            learning task.
+        :param Union[float, torch.Tensor, np.ndarray] reward: Reward signal from
+            reinforcement learning task.
             A per-sample reward has shape ``[batch, 1, 1]``. Any other tensor
             broadcasts to ``[batch, *weights]``: ``[target.n]`` rewards each target
             neuron by itself.

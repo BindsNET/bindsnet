@@ -362,6 +362,18 @@ REFUSED = {
     "reward left out, MSTDPET": (lambda: _in_run(M.MSTDPET), "learns from a reward"),
     "reward text": (lambda: _in_run(M.MSTDP, reward="1"), "reward takes"),
     "reward None": (lambda: _in_run(M.MSTDPET, reward=None), "reward takes"),
+    "reward text in an array": (
+        lambda: _in_run(M.MSTDP, reward=np.array("1")),
+        "reward takes",
+    ),
+    "reward array of text": (
+        lambda: _in_run(M.MSTDP, reward=np.array(["1", "2"])),
+        "reward takes",
+    ),
+    "reward array size": (
+        lambda: _in_run(M.MSTDP, reward=np.ones(9)),
+        r"reward of shape \(9,\)",
+    ),
     "mask of numbers": (lambda: _masked(torch.ones(N_IN, N_OUT)), "mask takes"),
     "mask size": (lambda: _masked(torch.ones(9, 9).bool()), "mask of shape"),
     "mask size, sparse": (
@@ -501,6 +513,49 @@ def test_a_failed_step_keeps_the_signs():
     with pytest.raises(RuntimeError, match="wrong"):
         _run(net)
     assert torch.equal(conn.w, before)
+
+
+READ_ONLY = np.linspace(-1, 1, 3).reshape(3, 1, 1)
+READ_ONLY.flags.writeable = False
+REWARDS = {
+    "a number": np.array(0.7),
+    "a whole number": np.array(2),
+    "one number in a list": np.array([0.7]),
+    "one per sample": np.linspace(-1, 1, 3).reshape(3, 1, 1),
+    "one per sample, float32": np.array([[[0.5]], [[-1.0]], [[2.0]]], np.float32),
+    "one per sample, read only": READ_ONLY,
+    "one per target": np.arange(N_OUT) - 1.3,
+}
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("rule", [M.MSTDP, M.MSTDPET, M.Rmax])
+@pytest.mark.parametrize("form", REWARDS)
+def test_a_reward_as_a_numpy_array(form, rule, sparse):
+    """As a game environment returns it: the weights are those of the same numbers in a
+    tensor of torch's default type, or, for one number, of the number.
+
+    Caught: the array refused; its float64 numbers used as they are, which changes the
+    last digits; a warning for an array that cannot be written to.
+    """
+    given, weights = REWARDS[form], []
+    same = given.item() if given.size == 1 else torch.tensor(given.tolist())
+    for reward in (given, same):
+        source = Input(N_IN, traces=True, traces_additive=True)
+        target = SRM0Nodes(N_OUT, tc_decay=20.0)
+        if rule is not M.Rmax:
+            target = LIFNodes(N_OUT, traces=True, thresh=-60.0)
+        w = tf.Weight(
+            "w", FULL.clone(), sparse=sparse, learning_rule=rule, nu=(0.1, 0.1)
+        )
+        net = _in_network(_connect(w, layers=(source, target)))
+        torch.manual_seed(0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _run(net, batch=3, reward=reward)
+        weights.append(net.connections["a", "b"].w.to_dense())
+    assert torch.equal(*weights)
+    assert not torch.equal(weights[0], FULL)
 
 
 def test_a_step_without_its_reward_changes_nothing():

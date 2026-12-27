@@ -565,7 +565,7 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   long style works as before and builds the same network. Networks saved whole by older
   versions get the names of their layers when they are loaded. A layer class of your own
   that uses an attribute `name` for something else finds the layer's name there. One
-  where `name` is a property that cannot be set stops with an error: rename it.
+  where `name` is a property that cannot be set keeps its own.
 - `Network.add_layer` warns when the network already has another layer of that name. The
   new layer replaces it, as before, but connections built on the first one keep it: they
   go on sending its last spikes at every step, also without input.
@@ -683,9 +683,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   - an `Updating` sub-feature for `MSTDP`, `MSTDPET` or `Rmax`, which gets no reward and
     failed at the first step;
   - `nu` with three or more numbers, of which only two were used.
-- The multicompartment `MSTDP` and `MSTDPET` take the reward as a number or a tensor. A
-  NumPy array, which worked before, is an error that says so: pass `float(reward)` or
-  `torch.from_numpy(reward)`. `Network.run` refuses a NumPy array as `time` in the same way.
+- The multicompartment `MSTDP` and `MSTDPET` take the reward as a number, a tensor or a
+  NumPy array of numbers, and refuse anything else with an error that says so.
+  `Network.run` refuses a NumPy array as `time`: pass `int(time)`.
 - A `MulticompartmentConnection` gives a warning for an option that neither it nor its
   learning rule reads, such as a misspelled `tc_pluss`, and for a linked feature with a
   value or a rule of its own. `Network.run` gives one for inputs, clamps, masks and
