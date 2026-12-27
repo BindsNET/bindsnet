@@ -90,7 +90,7 @@ def load(root):
     }
 
 
-def build(rule, nu, rule_args, batch_size):
+def build(rule, nu, rule_args, batch_size, norm):
     p = PROTOCOL
     net = DiehlAndCook2015(
         n_inpt=784,
@@ -98,7 +98,7 @@ def build(rule, nu, rule_args, batch_size):
         exc=p["exc"],
         inh=p["inh"],
         theta_plus=p["theta_plus"],
-        norm=p["norm"],
+        norm=norm,
         nu=nu,
         inpt_shape=(1, 28, 28),
         batch_size=batch_size,
@@ -124,7 +124,9 @@ def show(net, spikes, digits, intensity, generator, **kwargs):
 
 def frozen_copy(net, rule, nu, rule_args):
     """The trained network, for many digits side by side, with nothing that learns."""
-    copy, spikes = build(rule, nu, rule_args, PROTOCOL["test_batch"])
+    # The network brings the sum of the weights to ``norm`` after every showing, also when
+    # nothing learns. Here they have it already: ``None`` keeps them from being rounded.
+    copy, spikes = build(rule, nu, rule_args, PROTOCOL["test_batch"], None)
     for key, connection in net.connections.items():
         copy.connections[key].w.copy_(connection.w)
     copy.layers["Ae"].theta.copy_(net.layers["Ae"].theta)
@@ -139,10 +141,7 @@ def answers(net, spikes, digits, intensity, generator):
     counts = torch.cat(
         [show(net, spikes, d, intensity, generator) for d in digits.split(batch)]
     )
-    # The network brings the sum of the weights to ``norm`` after every digit, also when
-    # nothing learns: that rounds the last digit (6e-8, and it does not grow).
-    change = (net.connections["X", "Ae"].w - before[0]).abs().max()
-    assert change < 1e-6, f"weights changed by {change:.2g}"
+    assert torch.equal(before[0], net.connections["X", "Ae"].w), "weights changed"
     assert torch.equal(before[1], net.layers["Ae"].theta), "thresholds changed"
     return counts
 
@@ -164,7 +163,7 @@ def run(rule, nu, rule_args, clamp_label, intensity, n_train, seed, measure_on, 
 
     # 1. Training. The first weights, then the draws of the layer "Ae" while it runs.
     torch.manual_seed(seeds["network"])
-    net, spikes = build(rule, nu, rule_args, 1)
+    net, spikes = build(rule, nu, rule_args, 1, p["norm"])
     first = net.connections["X", "Ae"].w.clone()
     first *= p["norm"] / first.sum(0)  # as the network does after the first digit
     train_spikes, pick = make("train"), np.random.default_rng(seeds["clamp"])
