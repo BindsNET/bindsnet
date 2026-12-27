@@ -53,6 +53,9 @@ pytestmark = [
 # As in ``test_mcc_equivalence.py``: without Intel's maths library, voltages behind
 # sparse weights differed from the old class in the last digits.
 EXACT = torch.backends.mkl.is_available()
+# Since torch 2.16 the product with a full matrix rounds differently from the one with a
+# sparse matrix, which the old class uses.
+SPARSE_ROUNDS = torch.__version__ >= (2, 16)
 
 # Old class: shapes of source and target, arguments after the layers, the new shape.
 CASES = {
@@ -327,7 +330,9 @@ def test_same_numbers_with_a_rule(name, rule):
     start = _weights(nets[0])
     assert type(_conn(nets[1]).update_rule) is getattr(M, rule)
     runs = [_run(net, rule) for net in nets]
-    _assert_same(*runs, digits=rule == "MSTDP" and name in FULL)
+    digits = rule == "MSTDP" and name in FULL
+    digits |= SPARSE_ROUNDS and name == "SparseConnection"
+    _assert_same(*runs, digits=digits)
     _assert_learned(start, runs[0])
 
 

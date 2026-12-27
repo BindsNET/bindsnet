@@ -2216,14 +2216,16 @@ def test_an_interruption_changes_nothing(seed, device):
 def test_networks_pickled_by_0_3_5_continue_exactly():
     """Whole networks saved with ``torch.save`` by the release 0.3.5, and what that
     release computed in the 30 steps after the save (``pickled_0_3_5.py`` made them).
-    They were made with Intel's maths library; a torch without it rounds differently.
+    They were made with Intel's maths library; a torch without it, or with the newer
+    version that torch has since 2.16, rounds differently.
 
     Caught: no shape added, the kept product of the old version used, a range left out,
     the eligibility of the old MSTDP not taken over, or left as one number for every pair.
     """
     with lzma.open(Path(__file__).with_name("pickled_0_3_5.pt.xz")) as f:
         file = torch.load(io.BytesIO(f.read()), weights_only=True)
-    margin = 0.0 if torch.backends.mkl.is_available() else 1e-6
+    exact = torch.backends.mkl.is_available() and torch.__version__ < (2, 16)
+    margin = 0.0 if exact else 1e-6
 
     def same(a, b, size=1.0):
         return torch.allclose(a, b, rtol=0, atol=margin * size)
