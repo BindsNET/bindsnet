@@ -1,4 +1,4 @@
-### Toy example to test Conv1dConnection (the dataset used is MNIST but each image is raveled (each sample has shape (784,)).
+### Toy example to test MCC_Conv1dConnection (the dataset used is MNIST but each image is raveled (each sample has shape (784,)).
 
 import argparse
 import os
@@ -10,11 +10,11 @@ from tqdm import tqdm
 
 from bindsnet.datasets import MNIST
 from bindsnet.encoding import PoissonEncoder
-from bindsnet.learning import PostPre
+from bindsnet.learning.MCC_learning import PostPre
 from bindsnet.network import Network
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import DiehlAndCookNodes, Input
-from bindsnet.network.topology import Connection, Conv1dConnection
+from bindsnet.network.topology import MCC_Connection, MCC_Conv1dConnection
 
 print()
 
@@ -84,7 +84,7 @@ conv_layer = DiehlAndCookNodes(
     n=n_filters * conv_size, shape=(n_filters, conv_size), traces=True
 )
 
-conv_conn = Conv1dConnection(
+conv_conn = MCC_Conv1dConnection(
     input_layer,
     conv_layer,
     kernel_size=kernel_size,
@@ -103,7 +103,7 @@ for fltr1 in range(n_filters):
                 w[fltr1, i, fltr2, i] = -100.0
 
 w = w.view(n_filters * conv_size, n_filters * conv_size)
-recurrent_conn = Connection(conv_layer, conv_layer, w=w)
+recurrent_conn = MCC_Connection(conv_layer, conv_layer, w=w)
 
 network.add_layer(input_layer, name="X")
 network.add_layer(conv_layer, name="Y")

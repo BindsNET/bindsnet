@@ -107,12 +107,13 @@ Creating and adding connections
 *******************************
 
 Connections can be added between different populations of neurons (a *projection*), or from a population back to itself
-(a *recurrent* connection). To create an all-to-all connection:
+(a *recurrent* connection). :code:`MCC_Connection` makes an all-to-all connection, with one weight for every pair of
+neurons:
 
 .. code-block:: python
 
     from bindsnet.network.nodes import Input, LIFNodes
-    from bindsnet.network.topology import Connection
+    from bindsnet.network.topology import MCC_Connection
 
     # Create two populations of neurons, one to act as the "source"
     # population, and the other, the "target population".
@@ -120,16 +121,43 @@ Connections can be added between different populations of neurons (a *projection
     target_layer = LIFNodes(n=1000)
 
     # Connect the two layers.
-    connection = Connection(
-        source=source_layer, target=target_layer
+    connection = MCC_Connection(source_layer, target_layer)
+
+Both :code:`source` and :code:`target` are required. These must be objects that subclass
+`bindsnet.network.nodes.Nodes`. Other arguments include :code:`w` (the weights; drawn at random between :code:`wmin` and
+:code:`wmax` if you leave it out), :code:`b` (one bias per target neuron), :code:`wmin` and :code:`wmax` (the lowest and
+highest weight allowed), :code:`update_rule` (a learning rule from :py:mod:`bindsnet.learning.MCC_learning`) with
+:code:`nu` (its learning rates; without them the rule changes nothing), and :code:`norm` (what the absolute weights of
+each target neuron, or of each kernel of a convolution, are made to sum to).
+
+:code:`MCC_Connection` is a function. It returns a
+:py:class:`bindsnet.network.topology.MulticompartmentConnection`, which has the attributes :code:`w`, :code:`b`,
+:code:`wmin`, :code:`wmax` and :code:`norm`. There is one such function for each shape of connection:
+
+- :code:`MCC_Connection`, :code:`MCC_SparseConnection` (stores only the weights that are not 0) and
+  :code:`MCC_MeanFieldConnection` (every target neuron gets the mean of the source spikes times its own weight),
+- convolutions: :code:`MCC_Conv1dConnection`, :code:`MCC_Conv2dConnection` and :code:`MCC_Conv3dConnection`,
+- local connections: :code:`MCC_LocalConnection`, :code:`MCC_LocalConnection1D`, :code:`MCC_LocalConnection2D` and
+  :code:`MCC_LocalConnection3D`,
+- max pooling, which has no weights: :code:`MCC_MaxPool1dConnection`, :code:`MCC_MaxPool2dConnection` and
+  :code:`MCC_MaxPool3dConnection`.
+
+A convolution with a learning rule, for example:
+
+.. code-block:: python
+
+    from bindsnet.learning.MCC_learning import PostPre
+    from bindsnet.network.topology import MCC_Conv2dConnection
+
+    image = Input(shape=(1, 28, 28), traces=True)
+    feature_maps = LIFNodes(shape=(8, 24, 24), traces=True)  # 8 kernels of size 5
+    convolution = MCC_Conv2dConnection(
+        image, feature_maps, kernel_size=5,
+        wmin=0, wmax=1, update_rule=PostPre, nu=(1e-4, 1e-2)
     )
 
-Like nodes, each connection object has many keyword arguments, but both :code:`source` and :code:`target` are required.
-These must be objects that subclass `bindsnet.network.nodes.Nodes`. Other arguments include :code:`w` and :code:`b`
-(weight and bias tensors for the connection), :code:`wmin` and :code:`wmax` (minimum and maximum allowable weight
-values), :code:`update_rule` (:py:class:`bindsnet.learning.LearningRule`; used for updating connection weights based on
-pre- and post-synaptic neuron activity and / or global neuromodulatory signals), and :code:`norm` (a floating point value
-to normalize weights by).
+The older connection classes, such as :code:`Connection`, are deprecated and will be removed in BindsNET 0.5.0. See
+:ref:`guide_moving` to change code that uses them.
 
 To add a connection to the network, use the :code:`add_connection` function, and pass the names given to source and
 target populations as :code:`source` and :code:`target` arguments. Make sure that the source and target neurons are
@@ -153,7 +181,7 @@ A connection knows its two layers, so their names can be left out. This builds t
 
     source_layer = network.add_layer(Input(n=100), name="A")
     target_layer = network.add_layer(LIFNodes(n=1000), name="B")
-    connection = network.add_connection(Connection(source_layer, target_layer))
+    connection = network.add_connection(MCC_Connection(source_layer, target_layer))
 
 Add the layers first: a connection to a layer that is not in the network raises an error. You can also pass the layers
 themselves as :code:`source` and :code:`target`.
@@ -165,18 +193,13 @@ built with (respectively, :code:`A` and :code:`B`): spikes arrive at the layer t
 first one. Both will be errors from BindsNET 0.5.0. There are no restrictions on the directionality
 of connections; layer "A" may connect to layer "B", and "B" back to "A", or "A" may connect directly back to itself.
 
-Custom connection objects can be implemented by sub-classing :py:class:`bindsnet.network.topology.AbstractConnection`, an
-abstract class with common logic for computing synapse outputs and updates. This includes functions :code:`compute` (for computing
-input to downstream layer as a function of spikes and connection weights), :code:`update` (for updating connection
-weights based on pre-, post-synaptic activity and possibly other signals; e.g., reward prediction error),
-:code:`normalize` (for ensuring weights incident to post-synaptic neurons sum to a pre-specified value), and :code:`reset_state_variables`
-(for re-initializing stateful variables for the start of a new simulation).
+Features and shapes
+*******************
 
-For more complex connections, the MulticompartmentConnection class can be used. The MulticompartmentConnection will pass spikes through different "features"
-such as weights, bias's, and boolean masks in a specified order. Features are passed to the MulticompartmentConnection constructor in a list, and executed in order. 
-For example, the code below uses a pipeline containing a weight and bias feature. During runtime, spikes from the source will be multiplied by the weights first, 
-then a bias added second. Additional features can be added before/after/between these two.
-To create a simple all-to-all connection with a weight and bias:
+A :code:`MulticompartmentConnection` passes the spikes through a list of *features*, in the order of the list: weights,
+biases, masks and others, all in :py:mod:`bindsnet.network.topology_features`. The :code:`MCC_` functions above build the
+usual lists for you. Build the list yourself to use other features. This connection multiplies the spikes by a weight
+first, and then adds a bias:
 
 .. code-block:: python
 
@@ -205,27 +228,9 @@ A bias of shape :code:`[100, 1000]` has one value per synapse: target neuron :co
 time step, whether or not a spike arrived. For one value per target neuron, give the bias the shape :code:`[1000]`.
 
 How the weights lie between the two layers is set by the connection's :code:`topology`, an object of
-:py:mod:`bindsnet.network.shapes`. The default, :code:`Dense`, has one weight for every pair of neurons.
-
-If you know the older connection classes, these functions take their arguments and return a MulticompartmentConnection:
-:code:`MCC_Connection`, :code:`MCC_SparseConnection`, :code:`MCC_MeanFieldConnection`, for convolutions
-:code:`MCC_Conv1dConnection`, :code:`MCC_Conv2dConnection` and :code:`MCC_Conv3dConnection`, for local connections
-:code:`MCC_LocalConnection`, :code:`MCC_LocalConnection1D`, :code:`MCC_LocalConnection2D` and
-:code:`MCC_LocalConnection3D`, and for max pooling :code:`MCC_MaxPool1dConnection`, :code:`MCC_MaxPool2dConnection` and
-:code:`MCC_MaxPool3dConnection`. The connection has the attributes :code:`w`, :code:`b`, :code:`wmin`, :code:`wmax` and
-:code:`norm`, as before, except for max pooling, which has no weights:
-
-.. code-block:: python
-
-    from bindsnet.learning.MCC_learning import PostPre
-    from bindsnet.network.topology import MCC_Connection
-
-    source_layer = Input(n=100, traces=True)
-    target_layer = LIFNodes(n=1000, traces=True)
-    connection = MCC_Connection(
-        source_layer, target_layer, w=0.3 * torch.rand(100, 1000),
-        wmin=0, wmax=1, norm=78.4, update_rule=PostPre, nu=(1e-4, 1e-2)
-    )
+:py:mod:`bindsnet.network.shapes`. The default, :code:`Dense`, has one weight for every pair of neurons. A connection
+with a new geometry is a subclass of :py:class:`bindsnet.network.shapes.base.Topology`; a new computation on each synapse
+is a new feature.
 
 Feature values (e.g., weights, biases) can be represented as sparse tensors for memory efficiency.
 To enable sparse tensor support, set the sparse=True parameter when initializing the feature.
@@ -261,7 +266,7 @@ course of simulation in certain network components. To create a monitor to monit
 
     from bindsnet.network import Network
     from bindsnet.network.nodes import Input, LIFNodes
-    from bindsnet.network.topology import Connection
+    from bindsnet.network.topology import MCC_Connection
     from bindsnet.network.monitors import Monitor
 
     network = Network()
@@ -269,9 +274,7 @@ course of simulation in certain network components. To create a monitor to monit
     source_layer = Input(n=100)
     target_layer = LIFNodes(n=1000)
 
-    connection = Connection(
-        source=source_layer, target=target_layer
-    )
+    connection = MCC_Connection(source_layer, target_layer)
 
     # Create a monitor.
     monitor = Monitor(
@@ -280,11 +283,11 @@ course of simulation in certain network components. To create a monitor to monit
         time=500,  # Length of simulation (if known ahead of time).
     )
 
-The user must specify a :code:`Nodes` or :code:`AbstractConnection` object from which to record, attributes of that
+The user must specify a layer or a connection from which to record, attributes of that
 object to record (:code:`state_vars`), and, optionally, how many time steps the simulation(s) will last, in order to
 save time by pre-allocating memory. 
 
-To record the weights of a MulticompartmentConnection, monitor its :code:`w`:
+To record the weights of a connection, monitor its :code:`w`:
 
 .. code-block:: python
 
@@ -412,7 +415,7 @@ two-layer, input-output spiking neural network.
     import matplotlib.pyplot as plt
     from bindsnet.network import Network
     from bindsnet.network.nodes import Input, LIFNodes
-    from bindsnet.network.topology import Connection
+    from bindsnet.network.topology import MCC_Connection
     from bindsnet.network.monitors import Monitor
     from bindsnet.analysis.plotting import plot_spikes, plot_voltages
 
@@ -434,7 +437,7 @@ two-layer, input-output spiking neural network.
     )
 
     # Create connection between input and output layers.
-    forward_connection = Connection(
+    forward_connection = MCC_Connection(
         source=source_layer,
         target=target_layer,
         w=0.05 + 0.1 * torch.randn(source_layer.n, target_layer.n),  # Normal(0.05, 0.01) weights.
@@ -445,7 +448,7 @@ two-layer, input-output spiking neural network.
     )
 
     # Create recurrent connection in output layer.
-    recurrent_connection = Connection(
+    recurrent_connection = MCC_Connection(
         source=target_layer,
         target=target_layer,
         w=0.025 * (torch.eye(target_layer.n) - 1), # Small, inhibitory "competitive" weights.

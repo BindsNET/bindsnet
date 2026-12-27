@@ -16,11 +16,11 @@ from bindsnet.analysis.plotting import (
 from bindsnet.datasets import MNIST
 from bindsnet.encoding import PoissonEncoder
 from bindsnet.evaluation import all_activity, assign_labels, proportion_weighting
-from bindsnet.learning import PostPre
+from bindsnet.learning.MCC_learning import PostPre
 from bindsnet.network import Network
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import DiehlAndCookNodes, Input
-from bindsnet.network.topology import Connection, Conv2dConnection
+from bindsnet.network.topology import MCC_Connection, MCC_Conv2dConnection
 
 print()
 
@@ -93,7 +93,7 @@ conv_layer = DiehlAndCookNodes(
     traces=True,
 )
 
-conv_conn = Conv2dConnection(
+conv_conn = MCC_Conv2dConnection(
     input_layer,
     conv_layer,
     kernel_size=kernel_size,
@@ -113,7 +113,7 @@ for fltr1 in range(n_filters):
                     w[fltr1, i, j, fltr2, i, j] = -100.0
 
 w = w.view(n_filters * conv_size * conv_size, n_filters * conv_size * conv_size)
-recurrent_conn = Connection(conv_layer, conv_layer, w=w)
+recurrent_conn = MCC_Connection(conv_layer, conv_layer, w=w)
 
 network.add_layer(input_layer, name="X")
 network.add_layer(conv_layer, name="Y")

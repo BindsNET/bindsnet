@@ -63,6 +63,7 @@ def named(kind=Connection):
 def no_warnings():
     with warnings.catch_warnings():
         warnings.simplefilter("error", FutureWarning)
+        warnings.filterwarnings("ignore", r"bindsnet\.\S+ is deprecated")  # old classes
         yield
 
 

@@ -7,6 +7,41 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 ## [Unreleased]
 
 ### Results changes (read this before upgrading)
+- `IncreasingInhibitionNetwork` inhibits by default, as in its paper (Hazan et al. 2018,
+  Fig. 3): from 0 for a neuron to itself to -17.5 for the farthest pair, with the square
+  root of the distance. Before, the default weights were positive (+1 to +101), so every
+  spike excited all other neurons. Affects code that leaves out `start_inhib` or
+  `max_inhib`. To get the old numbers, pass `start_inhib=1, max_inhib=100`.
+- `LocallyConnectedNetwork` follows its paper (Saunders et al. 2019) in two more points.
+  One neuron of each receptive field may spike per step, where one of the whole layer
+  could before, so that the fields silenced each other. The output neurons have the
+  constants of the paper's Sect. 3.1: reset to -65 mV (before -60), a voltage time constant
+  of 20 ms (100) and one of the threshold of 1e6 ms (1e7). With the shorter voltage time
+  constant a neuron needs more input to spike, so `norm` may need another value. In the
+  test in REPRODUCING.md the accuracy on MNIST rose from 0.777 to 0.877 with the default
+  `norm` and `inh`, and from 0.892 to 0.919 with both tuned (the paper: 0.917). To get the
+  old numbers, pass `one_spike_per_field=False, reset=-60.0, tc_decay=100.0,
+  tc_theta_decay=1e7`.
+- `examples/mnist/SOM_LM-SNNs.py` follows its paper (Hazan et al. 2018). The inhibition
+  grows as in Sect. II.C: linearly from `--c_min` 0.5 to `--c_max` 17.5 times the square
+  root of the distance, at most 17.5. Before, it grew in jumps to about 620. The old
+  schedule is gone. The synapses are conductances (`conductance=True`), as in the paper:
+  added to the voltage, an inhibition of 17.5 is much weaker. A digit with fewer than five
+  spikes is shown again, in training and test, up to 19 times and each time with a highest
+  rate that is 32 Hz higher, as in Diehl & Cook (2015). Before, the second input held only
+  the spikes that were in the first one too, so it was weaker, and the example could stop
+  with an error about rates above 1000 Hz; it did with seeds 0, 1 and 2. A test of the
+  model with these settings reached an accuracy of 0.83, and 0.67 with voltage jumps; the
+  old schedule with a repaired second showing gave 0.83 (REPRODUCING.md). The training
+  takes about four times as long as with voltage jumps.
+- `LocallyConnectedNetwork` is built with `MCC_LocalConnection` now, which mends four
+  faults of `LocalConnection`. Its numbers change if `input_shape` is not square (the old
+  class read the wrong input neurons), if `wmin` is not 0 (the old class gave weights
+  outside the receptive fields that value), if weights are negative and `norm` is set
+  (`norm` now divides by the sum of the absolute weights), and if it runs with
+  `Network.run(masks=...)` (the old class then let weights outside the receptive fields
+  grow, whatever the mask). With the default `wmin=0`, a square input and no such mask the
+  numbers are the same. The old numbers cannot be restored with an option.
 - `poisson`, `PoissonEncoder` and `poisson_loader` now draw a Poisson process: every step
   has the probability `rate * dt / 1000` of a spike, whatever came before. Before, the
   trains were more regular, although the documentation called them Poisson: the standard
@@ -271,6 +306,24 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   option out.
 
 ### Added
+- `DiehlAndCookNodes(one_spike_groups=...)`: one spike per step for each of several groups
+  of neurons, such as the filters at each place of a convolution, where `one_spike` allowed
+  one for the whole layer.
+- `DiehlAndCookNodes(charge_losers=False)`: a neuron that reaches its threshold and loses
+  the `one_spike` draw is not reset and does not raise its threshold, as in Diehl & Cook
+  (2015). The default is as before. In the test described in REPRODUCING.md this lowered
+  the accuracy of `eth_mnist` from 0.77 to 0.74.
+- `ConductanceNodes`: neurons whose synapses are conductances, eqs. (1) and (2) of Diehl &
+  Cook (2015). The voltage stays between the reversal potentials, where the other layers
+  add the weight of a spike to it. The weights of one connection to such a layer must have
+  one sign; both signs raise an error. `DiehlAndCook2015`, `DiehlAndCook2015v2` and
+  `IncreasingInhibitionNetwork` use it with `conductance=True`, and
+  `examples/mnist/eth_mnist.py` with `--conductance`. The default is as before. With
+  conductances the example shows a digit with fewer than five spikes again with a stronger
+  input, as the paper does; without that, half of the test digits gave no spike.
+- `learning_rule` and `learning_rule_kwargs` of `DiehlAndCook2015v2` and
+  `IncreasingInhibitionNetwork`, as `DiehlAndCook2015` has them: `DiehlAndCook` is the main
+  rule of the first one's paper, `WeightDependentPostPre` that of the second.
 - `test/network/test_mcc_equivalence.py`: compares `Connection`, `SparseConnection` and
   `MeanFieldConnection` with their `MulticompartmentConnection` versions, step by step
   with learning, at batch sizes 1 and 16, on the CPU and the GPU, and with averaged
@@ -516,10 +569,37 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `.github/workflows/`.
 - `Dependency review` workflow: fails a pull request that adds or updates a package
   with a known vulnerability of moderate severity or worse.
+- New guide page, "Moving from the older connection classes"
+  (`docs/source/guide/guide_moving.rst`). The guide, the quickstart, the model
+  specification and `bindsnet/learning/README.md` show the `MCC_` connections and the
+  rules of `bindsnet.learning.MCC_learning` first.
 
 ### Deprecated
+- The older connection classes and their learning rules will be removed in 0.5.0. Until
+  then they work as before. Each gives a `FutureWarning` the first time it is used, which
+  names what replaces it and the main difference. So does loading a network saved whole
+  with such a connection in it, because that file will not open in 0.5.0. "Moving from the older
+  connection classes" in the guide shows how to change code and saved networks.
+
+  | Deprecated, in `bindsnet.network.topology` | Use, from the same module |
+  |---|---|
+  | `Connection` | `MCC_Connection` |
+  | `SparseConnection` | `MCC_SparseConnection` |
+  | `MeanFieldConnection` | `MCC_MeanFieldConnection` |
+  | `Conv1dConnection`, `Conv2dConnection`, `Conv3dConnection` | `MCC_Conv1dConnection`, `MCC_Conv2dConnection`, `MCC_Conv3dConnection` |
+  | `MaxPool1dConnection`, `MaxPool2dConnection`, `MaxPoo3dConnection` | `MCC_MaxPool1dConnection`, `MCC_MaxPool2dConnection`, `MCC_MaxPool3dConnection` |
+  | `LocalConnection` | `MCC_LocalConnection` |
+  | `LocalConnection1D`, `LocalConnection2D`, `LocalConnection3D` | `MCC_LocalConnection1D`, `MCC_LocalConnection2D`, `MCC_LocalConnection3D` |
+
+  The rules `PostPre`, `WeightDependentPostPre`, `Hebbian`, `DiehlAndCook`, `MSTDP`,
+  `MSTDPET`, `Rmax` and `NoOp` of `bindsnet.learning` are replaced by the rules of the
+  same names in `bindsnet.learning.MCC_learning`.
+
+  The base classes `AbstractConnection` and `bindsnet.learning.LearningRule` go too.
+  Affects connections and rules of your own: make them subclasses of a shape in
+  `bindsnet.network.shapes`, and of `bindsnet.learning.MCC_learning.MCC_LearningRule`.
 - The spike encoders (`single`, `bernoulli`, `poisson`, `rank_order`, their `Encoder`
-  classes and loaders) will return `torch.bool` instead of `torch.uint8` from 0.4.0.
+  classes and loaders) will return `torch.bool` instead of `torch.uint8` from 0.5.0.
   Until then they return `torch.uint8` and raise a `FutureWarning` unless you pass
   the new `spike_dtype` argument. Spike values are the same with either type, but
   arithmetic differs: with `torch.bool`, `1 - spikes` raises an error and
@@ -533,6 +613,27 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   connection before its layers too: add the layers first.
 
 ### Changed
+- `TwoLayerNetwork`, `DiehlAndCook2015v2`, `IncreasingInhibitionNetwork` and
+  `LocallyConnectedNetwork` are built with the `MCC_` functions and `MCC_learning.PostPre`.
+  Their constructor arguments are the same, and so are their numbers, except for
+  `LocallyConnectedNetwork` and the defaults of `IncreasingInhibitionNetwork`, both under
+  Results changes; new ones are under Added. Code of your own that
+  looks into the connections has to follow: they are `MulticompartmentConnection`s, so
+  `isinstance(c, Connection)` is false, and `c.kernel_size`, `c.conv_size` and so on are at
+  `c.topology`. In a `state_dict` the weights are now called `X_to_Y.feature.w`, not
+  `X_to_Y.w`. A `state_dict` saved by an older version loads; a file saved by this version
+  does not load into an older one. `network.parameters()` no longer lists the weights,
+  which never had a gradient: read them from the connections or from `state_dict()`.
+- The examples build their networks with the `MCC_` functions and the rules of
+  `MCC_learning`. With the same seed and one sample per batch they give the same spikes and
+  weights as before on a CPU, except that `MSTDP` (`breakout_stdp.py`) can differ in the
+  last digits. On a GPU the numbers are equal up to rounding. `bindsnet_scaling.py` and `benchmark.py` now time `MCC_Connection`.
+- `ann_to_snn` builds its connections with `MCC_Connection`, `MCC_Conv2dConnection` and
+  `MCC_MaxPool2dConnection`. The spikes are the same. The connections are
+  `MulticompartmentConnection`s, with the differences named above. To load a `state_dict`
+  of a converted network that an older version saved, first give its entries the present
+  names of the connections (`0_to_1.w` is now under `Input_to_1`, see Fixed); the new
+  connections read the rest of the old names.
 - A `MulticompartmentConnection` refuses what can only give a wrong number, with an error
   that names the argument. Before, each of these ran, and gave wrong weights, NaN or no
   learning without a message:
@@ -618,6 +719,14 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
     every step writes again: `clone()` it to keep it.
 
 ### Fixed
+- `ann_to_snn` converts `Permute` and `nn.ConstantPad2d` layers. Before, it stopped with an
+  error, because `PermuteConnection` and `ConstantPad2dConnection` could not be built.
+  Both now have no `nu` and `weight_decay` arguments. `Permute` must keep the batch
+  dimension first. Padding with a value other than 0 is refused.
+- `ann_to_snn` converts a `Conv2d` without a bias, and convolutions and max pooling with a
+  dilation above 1. Before, the layers behind them got a wrong size or bias, and nearly every
+  such network stopped with an error when it was built or run. If it ran, for example with
+  a dilated layer whose true output is one pixel, the spikes change.
 - `ann_to_snn` gives its connections the names of the layers they connect. Before, the
   first one was called `("0", "1")`, although the input layer is called `"Input"`, and
   after a module that is skipped, such as `nn.ReLU`, the source had a name that no layer
@@ -738,6 +847,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - A feature linked to another one with a direct call to `link` can be updated and reset.
   Before, `link` gave it a rule class made for the old connections, and the next learning
   step raised an error. Features linked with `parent_feature=` already worked.
+- `bindsnet.analysis.visualization.summary` works on a network with a connection that has
+  no weights, such as max pooling. Before, it raised an error.
 
 ## [0.3.5] - 2026-10-29
 

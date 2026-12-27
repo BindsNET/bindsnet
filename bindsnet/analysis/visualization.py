@@ -173,9 +173,9 @@ def summary(net) -> str:
         total_neurons += net.layers[l].n
         for c in net.connections:
             if c[0] == l:
-                w_size = 1
-                for dim in net.connections[c[0], c[1]].w.shape:
-                    w_size *= dim
+                # A connection without weights, such as max pooling, has no synapses.
+                w = getattr(net.connections[c[0], c[1]], "w", None)
+                w_size = 0 if w is None else w.numel()
                 out += (
                     "       \033[94m·connected to '"
                     + c[1]

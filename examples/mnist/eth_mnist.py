@@ -17,7 +17,7 @@ from bindsnet.analysis.plotting import (
     plot_weights,
 )
 from bindsnet.datasets import MNIST
-from bindsnet.encoding import PoissonEncoder
+from bindsnet.encoding import PoissonEncoder, poisson
 from bindsnet.evaluation import all_activity, assign_labels, proportion_weighting
 from bindsnet.models import DiehlAndCook2015
 from bindsnet.network.monitors import Monitor
@@ -40,6 +40,7 @@ parser.add_argument("--progress_interval", type=int, default=10)
 parser.add_argument("--update_interval", type=int, default=250)
 parser.add_argument("--train", dest="train", action="store_true")
 parser.add_argument("--test", dest="train", action="store_false")
+parser.add_argument("--conductance", action="store_true")
 parser.add_argument("--plot", dest="plot", action="store_true")
 parser.add_argument("--gpu", dest="gpu", action="store_true")
 parser.set_defaults(plot=False, gpu=True)
@@ -96,6 +97,7 @@ network = DiehlAndCook2015(
     norm=78.4,
     theta_plus=theta_plus,
     inpt_shape=(1, 28, 28),
+    conductance=args.conductance,
 )
 
 # Directs network to GPU
@@ -157,6 +159,27 @@ weights_im = None
 assigns_im = None
 perf_ax = None
 voltage_axes, voltage_ims = None, None
+
+
+def show(inputs, image):
+    """
+    Shows a digit to the network. With conductances, a digit with fewer than five spikes is
+    shown again with a highest rate that is 32 Hz higher, as in Diehl & Cook (2015): there
+    the thresholds come so near to the reversal potential that a weak input gives no spike.
+    """
+    network.run(inputs=inputs, time=time)
+    for again in range(1, 20 if args.conductance else 1):
+        if spikes["Ae"].get("s").sum() >= 5:
+            break
+        network.reset_state_variables()
+        stronger = 1 + 32 * again / intensity
+        rates = (stronger * image).clamp(max=1000 / dt)
+        again_inputs = poisson(
+            datum=rates, dt=dt, time=int(time / dt), spike_dtype=torch.bool
+        )
+        inputs["X"] = again_inputs.view(int(time / dt), 1, 1, 28, 28).to(device)
+        network.run(inputs=inputs, time=time)
+
 
 # Train the network.
 print("\nBegin training.\n")
@@ -239,7 +262,7 @@ for epoch in range(n_epochs):
         labels.append(batch["label"])
 
         # Run the network on the input.
-        network.run(inputs=inputs, time=time)
+        show(inputs, batch["image"])
 
         # Get voltage recording.
         exc_voltages = exc_voltage_monitor.get("v")
@@ -310,7 +333,7 @@ for step, batch in enumerate(test_dataset):
         inputs = {k: v.cuda() for k, v in inputs.items()}
 
     # Run the network on the input.
-    network.run(inputs=inputs, time=time)
+    show(inputs, batch["image"])
 
     # Add to spikes recording.
     spike_record[0] = spikes["Ae"].get("s").squeeze()

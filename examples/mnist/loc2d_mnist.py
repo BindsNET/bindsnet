@@ -10,11 +10,11 @@ from tqdm import tqdm
 from bindsnet.analysis.plotting import plot_local_connection_2d_weights
 from bindsnet.datasets import MNIST
 from bindsnet.encoding import PoissonEncoder
-from bindsnet.learning import PostPre
+from bindsnet.learning.MCC_learning import PostPre
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.network import Network
 from bindsnet.network.nodes import AdaptiveLIFNodes, Input
-from bindsnet.network.topology import Connection, LocalConnection2D
+from bindsnet.network.topology import MCC_Connection, MCC_LocalConnection2D
 
 # Hyperparameters
 in_channels = 1
@@ -61,7 +61,7 @@ output_layer = AdaptiveLIFNodes(
     tc_theta_decay=tc_theta_decay,
 )
 
-input_output_conn = LocalConnection2D(
+input_output_conn = MCC_LocalConnection2D(
     input_layer,
     output_layer,
     kernel_size=kernel_size,
@@ -84,7 +84,7 @@ for c in range(n_filters):
             w_inh_LC[c, w1, w2, c, w1, w2] = 0
 
 w_inh_LC = w_inh_LC.reshape(output_layer.n, output_layer.n)
-recurrent_conn = Connection(output_layer, output_layer, w=w_inh_LC)
+recurrent_conn = MCC_Connection(output_layer, output_layer, w=w_inh_LC)
 
 network.add_layer(input_layer, name="X")
 network.add_layer(output_layer, name="Y")

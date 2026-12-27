@@ -9,6 +9,7 @@ from typing import Iterable, Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 
+from .._deprecation import REMOVED, announce
 from ..network.nodes import SRM0Nodes
 from ..network.shapes.base import (
     DEFAULT_REDUCTIONS,
@@ -48,14 +49,11 @@ def multicompartment_rule(rule: Optional[type]) -> type:
             f"{name} is not a multicompartment learning rule: a rule of your own must "
             "be a subclass of bindsnet.learning.MCC_learning.MCC_LearningRule"
         )
-    if twin is not NoOp:
-        warnings.warn(
-            f"bindsnet.learning.{name} is the rule of the old connection classes. Its "
-            f"multicompartment version, bindsnet.learning.MCC_learning.{name}, is used "
-            "here; pass that class instead.",
-            FutureWarning,
-            stacklevel=3,
-        )
+    announce(
+        f"bindsnet.learning.{name} is the rule of the old connection classes, and will "
+        f"be removed with them in BindsNET {REMOVED}. Its multicompartment version, "
+        f"bindsnet.learning.MCC_learning.{name}, is used here; pass that class instead."
+    )
     return twin
 
 

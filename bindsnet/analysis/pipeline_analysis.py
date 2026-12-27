@@ -99,9 +99,9 @@ class PipelineAnalyzer(ABC):
     ) -> None:
         # language=rst
         """
-        Plot a connection weight matrix of a ``Conv2dConnection``.
+        Plot the weights of a two-dimensional convolution.
 
-        :param weights: Weight matrix of ``Conv2dConnection`` object.
+        :param weights: The ``w`` of an ``MCC_Conv2dConnection`` (or ``Conv2dConnection``).
         :param tag: A unique tag to associate the data with.
         :param step: The step of the pipeline.
         """
@@ -267,9 +267,9 @@ class MatplotlibAnalyzer(PipelineAnalyzer):
     ) -> None:
         # language=rst
         """
-        Plot a connection weight matrix of a ``Conv2dConnection``.
+        Plot the weights of a two-dimensional convolution.
 
-        :param weights: Weight matrix of ``Conv2dConnection`` object.
+        :param weights: The ``w`` of an ``MCC_Conv2dConnection`` (or ``Conv2dConnection``).
         :param tag: A unique tag to associate the data with.
         :param step: The step of the pipeline.
         """
@@ -391,9 +391,9 @@ class TensorboardAnalyzer(PipelineAnalyzer):
     ) -> None:
         # language=rst
         """
-        Plot a connection weight matrix of a ``Conv2dConnection``.
+        Plot the weights of a two-dimensional convolution.
 
-        :param weights: Weight matrix of ``Conv2dConnection`` object.
+        :param weights: The ``w`` of an ``MCC_Conv2dConnection`` (or ``Conv2dConnection``).
         :param tag: A unique tag to associate the data with.
         :param step: The step of the pipeline.
         """

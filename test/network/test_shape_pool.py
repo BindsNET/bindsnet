@@ -439,6 +439,22 @@ def test_file_from_before_the_first_step_loads():
     assert not _counts(new).any()
 
 
+def test_file_of_an_old_network_that_never_ran_loads():
+    """An old class that was built before its layer joined the network, and never ran,
+    saves counts of shape ``(0,)``. They mean no counts: the present ones become 0.
+
+    Caught: a size mismatch; the counts of an earlier run kept.
+    """
+    file = _network("2d", new=False).state_dict()
+    (key,) = (k for k in file if k.endswith("firing_rates"))
+    file[key] = torch.zeros(0)
+    new = _network("2d")
+    _run(new, _input(new, STEPS))
+    assert _counts(new).any()
+    new.load_state_dict(file)
+    assert _counts(new).shape[1:] == new.layers["in"].shape and not _counts(new).any()
+
+
 def test_counts_stay_in_single_precision():
     """In half precision a count would stop at 2048 spikes, also after a reset.
 

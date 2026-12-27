@@ -416,6 +416,7 @@ def MCC_MeanFieldConnection(
         several = any(limit.numel() > 1 for limit in limits)
         w = w.expand(target.shape).clone() if several else w.reshape(())
     shape = Mean(shared=w.dim() == 0)
+    reduction = kwargs.pop("reduction", None)
     return from_old_arguments(
-        source, target, shape, nu, None, weight_decay, w_dtype, w=w, **kwargs
+        source, target, shape, nu, reduction, weight_decay, w_dtype, w=w, **kwargs
     )

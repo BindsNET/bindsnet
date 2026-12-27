@@ -38,7 +38,7 @@ GPU runs follow different learning trajectories (see [Determinism](#determinism)
 | Supervised MNIST (label-clamped) | `DiehlAndCook2015` | `examples/mnist/supervised_mnist.py` | `CUDA_VISIBLE_DEVICES= python supervised_mnist.py --n_neurons 100 --time 250 --intensity 32 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.64**, proportion-weighting **0.64**. 2.06 h. | MNIST |
 | Convolutional SNN on MNIST | (in-script conv network) | `examples/mnist/conv_mnist.py` | `CUDA_VISIBLE_DEVICES= python conv_mnist.py --time 50 --batch_size 1 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.12**, proportion-weighting **0.14**. It learns early (0.27 / 0.28 after 1,000 images) and then declines; see [conv_mnist over training](#conv_mnist-over-training). 1.58 h. | MNIST |
 | Reservoir / liquid-state MNIST | (in-script reservoir) | `examples/mnist/reservoir.py` | `python reservoir.py --n_neurons 500 --n_epochs 100 --time 250 --seed 0` | `--seed 0` | CPU. Readout accuracy on 500 held-out test images: **53.00 %** (trained on 500 images, the script's default `--examples`). 5.8 min. | MNIST |
-| Scaling benchmark (Hazan et al. 2018, DOI `10.3389/fninf.2018.00089`) | `Input` + `LIFNodes` via `Connection` | `examples/benchmark/bindsnet_scaling.py`, `examples/benchmark/benchmark.py` | `python examples/benchmark/bindsnet_scaling.py --csv bindsnet_scaling.csv` | `--seed 0` | Simulation time for 1,000 ms; see [Scaling benchmark](#scaling-benchmark). | synthetic Poisson drive (DATA.md) |
+| Scaling benchmark (Hazan et al. 2018, DOI `10.3389/fninf.2018.00089`) | `Input` + `LIFNodes` via `MCC_Connection` | `examples/benchmark/bindsnet_scaling.py`, `examples/benchmark/benchmark.py` | `python examples/benchmark/bindsnet_scaling.py --csv bindsnet_scaling.csv` | `--seed 0` | Simulation time for 1,000 ms; see [Scaling benchmark](#scaling-benchmark). | synthetic Poisson drive (DATA.md) |
 | Atari Breakout (ANN→SNN demo) | trained ANN + SNN pipeline | `examples/breakout/play_breakout_from_ANN.py` | `cd examples/breakout && python play_breakout_from_ANN.py` | `@@seed 42` (default) | GPU (RTX 2070). Reward per episode over the default 10 episodes: 5, 5, 9, 5, 5, 4, 5, 6, 4, 6 (mean **5.4**), identical in two runs. 73 min (the two runs ran at the same time). Writes `play-breakout_results.csv` in the working directory. | Atari Breakout (DATA.md) |
 
 Times are wall-clock times for training plus testing. The four CPU runs and the GPU run
@@ -110,6 +110,9 @@ PyTorch 2.14.1 CPU build, numpy 2.3.5), each run with the machine to itself.
 | ANNarchy CPU, 1 thread (its default) | 1.33 s | 36.60 s | 163.54 s |
 | ANNarchy CPU, 64 threads (a test with `benchmark.py` changed to 64 threads, not the committed code) | 5.33 s | 149.30 s | 341.38 s |
 
+The BindsNET times were measured with the older `Connection` class; both scripts now
+build the network with `MCC_Connection`.
+
 Each simulator ran with its default thread setting, except NEST with every core; none
 was tuned, so the table shows these settings on this machine rather than a ranking of
 the simulators. ANNarchy was also tried with all 64 threads, which was slower here and
@@ -138,11 +141,60 @@ recorded spikes per image went from 36.3 to 20.4 and the neurons that fired at a
 from 400 to 353. In `DiehlAndCookNodes.forward` (`bindsnet/network/nodes.py`) every
 neuron that crosses threshold is reset and raises `theta` before `one_spike` keeps a
 single spike per time step, so neurons whose spike is not kept also raise their
-threshold. Charging only the neuron that fires was measured with seeds 0, 1 and 2
+threshold. Charging only the neuron that fires (now `charge_losers=False`) was measured with seeds 0, 1 and 2
 (20,000 training images, 10,000 test images, all-activity accuracy). `conv_mnist`
 averaged 0.17 against 0.15 with the current order, and `eth_mnist` averaged 0.74
 against 0.77, lower on every seed. This release keeps the current order; the
 `conv_mnist` threshold growth remains open.
+
+### The models against their papers
+Three tests of the changes that bring the models closer to their papers (100 neurons or
+filters, seeds 0, 1 and 2, CPU, MNIST, 10,000 test images; mean over the seeds).
+
+`LocallyConnectedNetwork`, set-up of Saunders et al. (2019), Sect. 4.1: images cropped to
+20 x 20, kernel 12, stride 4, 250 ms, 60,000 training images, votes by pairs of spikes. The
+paper reports 0.917. `norm` and `inh` were tuned for each version alike, on images kept out
+of the training; the best `inh` was the highest value tried (50) for every version.
+
+| Version | Tuned | Default `norm`, `inh` |
+|---------|-------|-----------------------|
+| before: one spike per step in the layer, old constants | 0.892 | 0.777 |
+| one spike per step and field, old constants | 0.883 | 0.823 |
+| one spike per step in the layer, constants of the paper | 0.892 | 0.825 |
+| now: both | 0.919 | 0.877 |
+| both, and `charge_losers=False` | 0.926 | 0.904 |
+
+`examples/mnist/SOM_LM-SNNs.py` with voltage jumps (60,000 training images, all-activity
+accuracy): 0.83 with the old, stronger inhibition and the repaired second showing of a
+digit, 0.54 with the schedule of Hazan et al. (2018). The example before both changes
+stopped with an error in all three runs. It now uses conductances; the last table below has
+the accuracy of its model with them, measured with a script of our own.
+
+`examples/mnist/eth_mnist.py`, 20,000 training images, all-activity accuracy: 0.79 with the
+default synapses. With `--conductance`, but without the second showing of a digit with
+fewer than five spikes, 0.41, and 0.27 with `--inh 17.5`: the thresholds come near to the
+reversal potential, and half of the digits gave no spike. The same trained networks reach
+0.81 and 0.74 if such a digit is shown again with a stronger input, as in Diehl & Cook
+(2015), and the neurons get their labels anew (0.81 for the default synapses). The example
+now shows such digits again with `--conductance`.
+
+Conductances against voltage jumps, all trained and tested with that second showing (100
+neurons, 250 ms, 50,000 training images, all-activity accuracy). The inhibition was tuned
+for each version alike, on images kept out of the training, among 17.5, 60, 120 and 240.
+
+| Model | Synapses | Tuned inhibition | Seeds 0, 1, 2 | Mean |
+|-------|----------|------------------|---------------|------|
+| `DiehlAndCook2015` | voltage jumps | 240 | 0.885, 0.857, 0.869 | 0.870 |
+| `DiehlAndCook2015` | conductances | 120 | 0.822, 0.833, 0.821 | 0.825 |
+| `IncreasingInhibitionNetwork`, schedule of 2018 | voltage jumps | 240 | 0.854, 0.858, 0.853 | 0.855 |
+| `IncreasingInhibitionNetwork`, schedule of 2018 | conductances | 17.5 | 0.820, 0.848, 0.836 | 0.835 |
+
+With the 17.5 of the paper, `IncreasingInhibitionNetwork` reaches 0.670 with voltage jumps
+and 0.835 with conductances, and `DiehlAndCook2015` 0.593 and 0.827. The value 240 is the highest and 17.5 the lowest that was
+tried, so a wider search may find better ones. Hazan et al. (2018), Table II, report 0.807
+for a fixed inhibition and 0.811 for one with two levels, and give no number for the growing
+schedule. With conductances a digit is shown about five times, and the training took four to
+six times as long.
 
 ### Data
 All datasets and synthetic stimuli these scripts use are declared in

@@ -1,4 +1,4 @@
-### Toy example to test Conv3dConnection (the dataset used is MNIST but with a dimension replicated
+### Toy example to test MCC_Conv3dConnection (the dataset used is MNIST but with a dimension replicated
 ### for each image (each sample has size (28, 28, 28))
 
 import argparse
@@ -11,11 +11,11 @@ from tqdm import tqdm
 
 from bindsnet.datasets import MNIST
 from bindsnet.encoding import PoissonEncoder
-from bindsnet.learning import PostPre
+from bindsnet.learning.MCC_learning import PostPre
 from bindsnet.network import Network
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import DiehlAndCookNodes, Input
-from bindsnet.network.topology import Connection, Conv3dConnection
+from bindsnet.network.topology import MCC_Connection, MCC_Conv3dConnection
 
 print()
 
@@ -87,7 +87,7 @@ conv_layer = DiehlAndCookNodes(
     traces=True,
 )
 
-conv_conn = Conv3dConnection(
+conv_conn = MCC_Conv3dConnection(
     input_layer,
     conv_layer,
     kernel_size=kernel_size,
@@ -120,7 +120,7 @@ w = w.view(
     n_filters * conv_size * conv_size * conv_size,
     n_filters * conv_size * conv_size * conv_size,
 )
-recurrent_conn = Connection(conv_layer, conv_layer, w=w)
+recurrent_conn = MCC_Connection(conv_layer, conv_layer, w=w)
 
 network.add_layer(input_layer, name="X")
 network.add_layer(conv_layer, name="Y")
