@@ -1,5 +1,5 @@
 from itertools import product
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterator, Optional, Tuple
 
 import torch
 from sklearn.linear_model import LogisticRegression
@@ -202,6 +202,23 @@ def proportion_weighting(
     return predictions
 
 
+def _ngrams(activity: torch.Tensor, n: int) -> Iterator[Tuple[int, ...]]:
+    # language=rst
+    """
+    Lists the n-grams of one example: every way to take one spiking neuron from each of
+    ``n`` successive time steps with spikes. Neurons that fire in the same step have no
+    order, so they are never in one n-gram. Silent steps are skipped.
+
+    :param activity: Spikes of shape ``(time, n_neurons)``.
+    :param n: The size of the n-grams.
+    :return: The n-grams as tuples of neuron indices, one for each time it occurs.
+    """
+    steps = [torch.nonzero(step.reshape(-1)).view(-1).tolist() for step in activity]
+    steps = [step for step in steps if step]
+    for successive in zip(*(steps[k:] for k in range(n))):
+        yield from product(*successive)
+
+
 def ngram(
     spikes: torch.Tensor,
     ngram_scores: Dict[Tuple[int, ...], torch.Tensor],
@@ -210,10 +227,11 @@ def ngram(
 ) -> torch.Tensor:
     # language=rst
     """
-    Predicts between ``n_labels`` using ``ngram_scores``.
+    Predicts between ``n_labels`` using ``ngram_scores``. It reads the same n-grams that
+    ``update_ngram_scores`` stores.
 
     :param spikes: Spikes of shape ``(n_examples, time, n_neurons)``.
-    :param ngram_scores: Previously recorded scores to update.
+    :param ngram_scores: Scores recorded by ``update_ngram_scores``.
     :param n_labels: The number of target labels in the data.
     :param n: The max size of n-gram to use.
     :return: Predictions per example.
@@ -222,17 +240,9 @@ def ngram(
     for activity in spikes:
         score = torch.zeros(n_labels, device=spikes.device)
 
-        # Aggregate all of the firing neurons' indices
-        fire_order = []
-        for t in range(activity.size()[0]):
-            ordering = torch.nonzero(activity[t].view(-1))
-            if ordering.numel() > 0:
-                fire_order += ordering[:, 0].tolist()
-
-        # Consider all n-gram sequences.
-        for j in range(len(fire_order) - n):
-            if tuple(fire_order[j : j + n]) in ngram_scores:
-                score += ngram_scores[tuple(fire_order[j : j + n])]
+        for sequence in _ngrams(activity, n):
+            if sequence in ngram_scores:
+                score += ngram_scores[sequence]
 
         predictions.append(torch.argmax(score))
 
@@ -249,7 +259,8 @@ def update_ngram_scores(
     # language=rst
     """
     Updates ngram scores by adding the count of each spike sequence of length n from the
-    past ``n_examples``.
+    past ``n_examples``. A sequence has one spiking neuron from each of ``n`` successive
+    time steps with spikes.
 
     :param spikes: Spikes of shape ``(n_examples, time, n_neurons)``.
     :param labels: The ground truth labels of shape ``(n_examples)``.
@@ -259,24 +270,10 @@ def update_ngram_scores(
     :return: Dictionary mapping n-grams to vectors of per-class spike counts.
     """
     for i, activity in enumerate(spikes):
-        # Obtain firing order for spiking activity.
-        fire_order = []
+        for sequence in _ngrams(activity, n):
+            if sequence not in ngram_scores:
+                ngram_scores[sequence] = torch.zeros(n_labels, device=spikes.device)
 
-        # Aggregate all of the firing neurons' indices.
-        for t in range(spikes.size(1)):
-            # Gets the indices of the neurons which fired on this timestep.
-            ordering = torch.nonzero(activity[t]).view(-1)
-            if ordering.numel() > 0:  # If there was more than one spike...
-                # Add the indices of spiked neurons to the fire ordering.
-                ordering = ordering.tolist()
-                fire_order.append(ordering)
-
-        # Check every sequence of length n.
-        for order in zip(*(fire_order[k:] for k in range(n))):
-            for sequence in product(*order):
-                if sequence not in ngram_scores:
-                    ngram_scores[sequence] = torch.zeros(n_labels, device=spikes.device)
-
-                ngram_scores[sequence][int(labels[i])] += 1
+            ngram_scores[sequence][int(labels[i])] += 1
 
     return ngram_scores

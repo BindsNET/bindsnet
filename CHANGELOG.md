@@ -326,6 +326,13 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   loader one of these: the spikes now lie on that device, where the random numbers are
   others, or come from the approximate computation. To get the old numbers, leave the
   option out.
+- `evaluation.ngram` reads the same n-grams that `update_ngram_scores` stores. Before, it
+  left out the last n-gram of every sample, so a sample with only one got label 0 (first
+  seen in #715). It also read neurons that fired in the same step as a sequence, in the
+  order of their numbers, and missed most of the pairs across steps: with 100 neurons that
+  fire at random at 10 Hz it found 41% of the stored 2-grams. Affects predictions with
+  `ngram`; the stored scores are the same as before. Nothing else in BindsNET calls it.
+  The old numbers cannot be restored with an option.
 
 ### Added
 - `DiehlAndCookNodes(one_spike_groups=...)`: one spike per step for each of several groups
