@@ -266,7 +266,7 @@ class Dense(Topology):
         if alpha == 0.0:
             return
         large = abs(alpha) > 1.0
-        if len(p_plus) == 1 and not large:
+        if p_plus.size(0) == 1 and not large:
             w.addmm_(p_plus.t(), s_post, alpha=alpha)
             w.addmm_(s_pre.t(), p_minus, alpha=alpha)
             return

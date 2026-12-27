@@ -1247,15 +1247,15 @@ class MSTDP(MCC_LearningRule):
         """
         c, f = self.connection, self.feature
         s_pre, s_post = c.pre("s"), c.post("s")
-        reward = _read_reward(self, kwargs, len(s_pre))
+        reward = _read_reward(self, kwargs, s_pre.size(0))
         _update_decays(self)
         past = self._prev_source_s
-        if past is not None and len(past) != len(s_pre):  # another batch size
+        if past is not None and past.size(0) != s_pre.size(0):  # another batch size
             self.p_plus = self.p_minus = None
             self._prev_source_s = self._prev_target_s = None
-        if self.p_plus is None or len(self.p_plus) != len(s_pre):
+        if self.p_plus is None or self.p_plus.size(0) != s_pre.size(0):
             self.p_plus = torch.zeros_like(s_pre)
-        if self.p_minus is None or len(self.p_minus) != len(s_post):
+        if self.p_minus is None or self.p_minus.size(0) != s_post.size(0):
             self.p_minus = torch.zeros_like(s_post)
         if self.zero_lag:
             self._remember(s_pre, s_post, kwargs)

@@ -1379,7 +1379,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         else:
             out = self.topology.apply(s, fold.a, fold.bias)
         out = out if fold.offset is None else out + fold.offset
-        if len(out) != len(s):
+        if out.size(0) != s.size(0):
             raise ValueError(
                 f"a feature has values for {len(out)} samples, the batch has {len(s)}"
             )
