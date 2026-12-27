@@ -1,0 +1,505 @@
+"""
+Large dense weights on a CPU, one sample, few spikes: a pair rule then changes only the
+weights of the neurons that spiked, and holds only those within the limits
+(``MCC_LearningRule._few`` and ``_step_of_few``). These tests hold that way against the
+formula on the whole matrix, and check when it is taken.
+"""
+
+import copy
+import pickle
+
+import pytest
+import torch
+
+from bindsnet.learning import MCC_learning as M
+from bindsnet.network import Network
+from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
+from bindsnet.network.topology import MulticompartmentConnection
+from bindsnet.network.topology_features import Weight
+
+N_IN, N_OUT = 30, 20
+RULES = ["PostPre", "Hebbian", "WeightDependentPostPre", "DiehlAndCook", "MSTDP"]
+X_TAR, MU, REWARD = 0.2, 0.5, 0.7
+
+
+@pytest.fixture
+def taken(monkeypatch):
+    """Every network counts as large and every number of spikes as few, but a test may
+    change that. The list gets one entry per step that took the way for few spikes."""
+    steps = []
+    way = M.MCC_LearningRule._step_of_few
+
+    def counted(self, *args):
+        steps.append(type(self).__name__)
+        return way(self, *args)
+
+    monkeypatch.setattr(M.MCC_LearningRule, "_step_of_few", counted)
+    monkeypatch.setattr(M.MCC_LearningRule, "_few_from", 0)
+    monkeypatch.setattr(M.MCC_LearningRule, "_few_part", float("inf"))
+    return steps
+
+
+def _limits(kind, g):
+    wide = torch.rand(N_IN, N_OUT, generator=g) * 0.1
+    return {
+        "none": None,
+        "numbers": (0.2, 0.6),
+        "per weight": (wide + 0.1, wide + 0.5),
+        "per source": (wide[:, :1] + 0.1, wide[:, :1] + 0.5),
+        "per target": (wide[0] + 0.1, wide[0] + 0.5),
+    }[kind]
+
+
+def _connection(rule, limits, g, **options):
+    source = Input(n=N_IN, traces=True, traces_additive=rule == "Rmax")
+    nodes = SRM0Nodes if rule == "Rmax" else LIFNodes
+    target = nodes(n=N_OUT, traces=True)
+    if rule == "DiehlAndCook":
+        options = dict(x_tar=X_TAR, mu=MU, **options)
+    weight = Weight(
+        "w",
+        torch.rand(N_IN, N_OUT, generator=g) * 0.3 + 0.2,
+        range=limits,
+        learning_rule=getattr(M, rule),
+        **{"nu": [0.05, 0.08], **options},
+    )
+    conn = MulticompartmentConnection(source, target, "cpu", [weight])
+    conn.dt = 1.0
+    return conn, weight
+
+
+def _spikes(n, how_many, g):
+    return (torch.rand(1, n, generator=g).argsort(1) < how_many).float()
+
+
+def _show(conn, g, n_pre, n_post, values=False):
+    """One time step of activity: ``n_pre`` and ``n_post`` neurons spike."""
+    s_pre, s_post = _spikes(N_IN, n_pre, g), _spikes(N_OUT, n_post, g)
+    if values:  # an Input layer passes any number on
+        s_pre = s_pre * torch.rand(1, N_IN, generator=g) * 2
+    conn.source.s = s_pre if values else s_pre.bool()
+    conn.target.s = s_post.bool()
+    conn.source.x = torch.rand(1, N_IN, generator=g)
+    conn.target.x = torch.rand(1, N_OUT, generator=g)
+
+
+def _formula(rule, w, conn, past, nu, low, high):
+    """The weights after one step, before the limits, as each rule's docstring says, on
+    the whole matrix in double precision."""
+    x_pre, x_post = conn.source.x.double(), conn.target.x.double()
+    s_pre, s_post = conn.source.s.double(), conn.target.s.double()
+    w = w.double()
+    before, after = s_pre.t() @ x_post * nu[0], x_pre.t() @ s_post * nu[1]
+    if rule == "PostPre":
+        return w - before + after
+    if rule == "Hebbian":
+        return w + before + after
+    if rule == "WeightDependentPostPre":
+        return w - before * (w - low) + after * (high - w)
+    if rule == "DiehlAndCook":
+        room = (high - w).clamp(min=0) ** MU
+        return w + nu[1] * ((x_pre - X_TAR).t() @ s_post) * room
+    return w if past is None else w + nu[0] * REWARD * past
+
+
+ENDS = ["none", "numbers", "per weight", "per source", "per target"]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("ends", ENDS)
+@pytest.mark.parametrize("rule", RULES)
+def test_a_step_is_the_formula_on_the_whole_matrix(
+    rule, ends, threads, taken, monkeypatch
+):
+    """Each rule, one step after another, with no, one, a few and all neurons spiking, on
+    either side, and with spikes that are numbers. Every step starts from the weights that
+    the last one left, so rounding does not add up. The columns are read in one way with
+    one or two threads, and in another with more.
+
+    Caught: the columns without the change by source spikes; the rows written after the
+    columns; limits of other neurons; a limit not transposed for the columns; the spikes
+    counted as 1; the room to a limit from the weights after the first term.
+    """
+    if ends == "none" and rule in ("WeightDependentPostPre", "DiehlAndCook"):
+        pytest.skip("needs limits")
+    monkeypatch.setattr(torch, "get_num_threads", lambda: threads)
+    g = torch.Generator().manual_seed(3)
+    limits, nu = _limits(ends, g), (0.05, 0.08)
+    conn, weight = _connection(rule, limits, g)
+    low, high = (-torch.inf, torch.inf) if limits is None else limits
+    decay = torch.exp(torch.tensor(-1.0 / 20.0)).double()
+    p_plus = torch.zeros(1, N_IN).double()
+    p_minus, past, largest = torch.zeros(1, N_OUT).double(), None, 0.0
+    sides = [(3, 2), (0, 0), (1, 0), (0, 1), (5, 1), (N_IN, 0), (0, N_OUT), (4, 3)]
+    for i, (n_pre, n_post) in enumerate(sides + [(N_IN, N_OUT)] + sides):
+        _show(conn, g, n_pre, n_post, values=i % 3 == 2)
+        w = weight.value.clone()
+        want = _formula(rule, w, conn, past, nu, low, high)
+        want = want if limits is None else want.clamp(low, high)
+        conn.update(learning=True, reward=REWARD)
+        assert torch.allclose(weight.value.double(), want, rtol=0, atol=2e-7), i
+        largest = max(largest, float((weight.value - w).abs().max()))
+        # Florian 2007, eqs. 3.9 to 3.12: a reward meets the spikes of the step before.
+        p_plus = p_plus * decay + conn.source.s.double()
+        p_minus = p_minus * decay - conn.target.s.double()
+        past = p_plus.t() @ conn.target.s.double()
+        past = past + conn.source.s.double().t() @ p_minus
+    assert largest > 0.01
+    # The first step of MSTDP has no past: nothing to do.
+    assert len(taken) == 17 - (rule == "MSTDP")
+
+
+@pytest.mark.parametrize("rule", ["PostPre", "WeightDependentPostPre", "MSTDP"])
+@pytest.mark.parametrize("nu", [[0.0, 0.08], [0.05, 0.0], [0.0, 0.0]])
+def test_a_rate_of_zero(rule, nu, taken):
+    """A side whose rate is 0 changes nothing, whoever spiked there.
+
+    Caught: the neurons of a side with rate 0 taken all the same (they were looked up in
+    None, an error); the two rates exchanged.
+    """
+    g = torch.Generator().manual_seed(5)
+    conn, weight = _connection(rule, (0.2, 0.6), g, nu=nu)
+    for _ in range(4):
+        _show(conn, g, 4, 3)
+        w = weight.value.clone()
+        conn.update(learning=True, reward=REWARD)
+        if rule == "MSTDP":  # only nu[0] is read
+            assert nu[0] or torch.equal(weight.value, w)
+            continue
+        want = _formula(rule, w, conn, None, nu, 0.2, 0.6).clamp(0.2, 0.6)
+        assert torch.allclose(weight.value.double(), want, rtol=0, atol=2e-7)
+    assert taken or nu == [0.0, 0.0]
+
+
+def _write(conn, weight):
+    weight.value[7, 5] = 9.0
+
+
+def _write_past_torch(conn, weight):
+    # torch does not count it; the end of a run makes the connection look again.
+    weight.value.data[7, 5] = 9.0
+    conn.normalize()
+
+
+def _replace(conn, weight):
+    weight.value = weight.value.clone()
+    weight.value[7, 5] = 9.0
+
+
+def _load(conn, weight):
+    state = {k: v.clone() for k, v in conn.state_dict().items()}
+    state["feature.w"][7, 5] = 9.0
+    conn.load_state_dict(state)
+
+
+def _new_range(conn, weight):
+    weight.range = [0.2, 0.3]
+
+
+def _new_limit_in_place(conn, weight):
+    weight.range[1][7, 5] = 0.25
+
+
+def _new_limit_past_torch(conn, weight):
+    weight.range[1].data[7, 5] = 0.25
+    conn.normalize()
+
+
+CHANGES = [_write, _write_past_torch, _replace, _load, _new_range]
+
+
+@pytest.mark.parametrize("silent", [True, False])
+@pytest.mark.parametrize("rule", ["PostPre", "MSTDP", "DiehlAndCook"])
+@pytest.mark.parametrize(
+    "change", [*CHANGES, _new_limit_in_place, _new_limit_past_torch]
+)
+def test_limits_hold_after_a_change_from_outside(change, rule, silent, taken):
+    """A weight or a limit that something else changed between two steps: the next step
+    brings every weight within the limits, also of neurons that did not spike.
+
+    Caught: only the weights of the neurons that spiked are held within the limits,
+    whatever happened since the last step; the memory of that not cleared by
+    ``normalize``; the limits not compared.
+    """
+    g = torch.Generator().manual_seed(6)
+    limits = (torch.full((N_IN, N_OUT), 0.2), torch.full((N_IN, N_OUT), 0.6))
+    conn, weight = _connection(rule, limits, g)
+    for _ in range(3):
+        _show(conn, g, 3, 2)
+        conn.update(learning=True, reward=REWARD)
+    change(conn, weight)
+    low, high = weight.range
+    assert ((weight.value < low) | (weight.value > high)).any()
+    for _ in range(2):
+        _show(conn, g, 3 * (not silent), 2 * (not silent))
+        conn.source.s[0, 7] = conn.target.s[0, 5] = False
+        conn.update(learning=True, reward=REWARD)
+        assert (weight.value >= low).all() and (weight.value <= high).all()
+    assert len(taken) >= 4
+
+
+@pytest.mark.parametrize("rule", ["PostPre", "MSTDP"])
+def test_only_the_weights_of_the_spiking_neurons_are_written(rule, taken, monkeypatch):
+    """Between two steps with nothing changed from outside, the limits are held only where
+    a neuron spiked: that is most of what this way saves. ``MSTDP`` rewards the spikes of
+    the step before.
+
+    Caught: every step ends with the clamp of the whole matrix; the neurons with a trace
+    taken in place of those that spiked.
+    """
+    g = torch.Generator().manual_seed(7)
+    conn, weight = _connection(rule, (0.2, 0.6), g)
+    sizes, clamp = [], torch.Tensor.clamp_
+
+    def seen(x, *args):
+        sizes[-1].append(x.numel())
+        return clamp(x, *args)
+
+    monkeypatch.setattr(torch.Tensor, "clamp_", seen)
+    for n_pre, n_post in [(3, 2), (3, 2), (0, 0), (2, 0), (0, 1), (0, 0)]:
+        _show(conn, g, n_pre, n_post)
+        sizes.append([])
+        conn.update(learning=True, reward=REWARD)
+    both, late = [3 * N_OUT, 2 * N_IN], rule == "MSTDP"
+    assert N_IN * N_OUT in sizes[0]
+    want = [both, both, [], [2 * N_OUT], [N_IN], []]
+    assert sizes[1:] == (want[:-1] if late else want[1:])
+
+
+@pytest.mark.parametrize("signs", [True, False])
+def test_mask_and_signs(signs, taken, monkeypatch):
+    """A weight that a mask holds at 0 stays there, and no weight takes the other sign.
+    The mask is written once: each step ends with it, as the network then knows.
+
+    Caught: the limits of the rows used for the columns; the network not told, so that it
+    writes the mask, and holds every limit, at every step.
+    """
+    g = torch.Generator().manual_seed(8)
+    mask = torch.rand(N_IN, N_OUT, generator=g) < 0.3
+    positive = torch.rand(N_IN, 1, generator=g) < 0.5
+    options = dict(enforce_polarity=positive) if signs else dict(mask=mask)
+    conn, weight = _connection("PostPre", (-0.5, 0.5), g, **options)
+    weight.value.copy_(torch.where(positive, 0.01, -0.01) if signs else weight.value)
+    writes, write = [], Weight.apply_mask
+    monkeypatch.setattr(Weight, "apply_mask", lambda f: (writes.append(1), write(f)))
+    for _ in range(20):
+        _show(conn, g, 4, 3)
+        conn.compute(conn.source.s)
+        conn.update(learning=True)
+        if signs:
+            assert (weight.value[positive[:, 0]] >= 0).all()
+            assert (weight.value[~positive[:, 0]] <= 0).all()
+        else:
+            assert (weight.value[mask] == 0).all()
+    assert len(taken) == 20 and (weight.value.abs() > 0.02).any()
+    assert len(writes) == (not signs)
+
+
+@pytest.mark.parametrize("how", ["deepcopy", "pickle"])
+def test_a_copy_looks_at_every_weight_first(how, taken):
+    """What a rule remembers about its limits belongs to one tensor: a copy starts afresh,
+    and the first one goes on by itself.
+
+    Caught: the memory copied with the feature.
+    """
+    g = torch.Generator().manual_seed(9)
+    conn, weight = _connection("PostPre", (0.2, 0.6), g)
+    net = Network()
+    net.add_layer(conn.source, "a"), net.add_layer(conn.target, "b")
+    net.add_connection(conn, "a", "b")
+    _show(conn, g, 3, 2)
+    conn.update(learning=True)
+    assert "_inside" in vars(weight)
+    twin = copy.deepcopy(net) if how == "deepcopy" else pickle.loads(pickle.dumps(net))
+    new = twin.connections["a", "b"]
+    assert "_inside" not in vars(new.pipeline[0])
+    new.w.data[7, 5] = 9.0
+    _show(new, g, 0, 0)
+    new.update(learning=True)
+    assert new.w.max() <= 0.6 and weight.value.max() <= 0.6
+
+
+def _no(**options):
+    return options
+
+
+@pytest.mark.parametrize(
+    ("rule", "options"),
+    [
+        ("PostPre", _no(nu=[torch.full((N_IN, N_OUT), 0.05)] * 2)),
+        ("PostPre", _no(average_update=2)),
+        ("PostPre", _no(decay=0.1)),
+        ("PostPre", _no(reduction=torch.amax)),
+        ("PostPre", _no(value_dtype=torch.float64)),
+        ("PostPre", _no(sparse=True)),
+        ("Hebbian", _no(enforce_polarity=True)),
+        ("MSTDP", _no(average_update=2)),
+        ("MSTDP", _no(nu=[torch.full((N_IN, N_OUT), 0.05)] * 2)),
+        ("MSTDPET", _no()),
+        ("Rmax", _no()),
+        ("NoOp", _no()),
+    ],
+)
+def test_other_cases_go_on_as_before(rule, options, taken, monkeypatch):
+    """What the way for few spikes cannot do takes the old way, with the same bits.
+
+    Caught: each question left out of ``_few`` (another result, or an error).
+    """
+    results = []
+    for least in (0, float("inf")):
+        monkeypatch.setattr(M.MCC_LearningRule, "_few_from", least)
+        g = torch.Generator().manual_seed(10)
+        conn, weight = _connection(rule, (0.2, 0.6), g, **options)
+        if rule == "Rmax":
+            conn.keep_delivered_trace = True
+            conn.target.s_prob = torch.rand(1, N_OUT, generator=g)
+        for _ in range(4):
+            _show(conn, g, 3, 2)
+            conn.compute(conn.source.s)
+            conn.update(learning=True, reward=REWARD)
+        results.append(weight.entries.clone())
+    assert not taken and torch.equal(*results)
+
+
+@pytest.mark.parametrize("reward", [torch.tensor([[[0.7]]]), torch.rand(N_OUT)])
+def test_a_reward_that_is_a_tensor_goes_on_as_before(reward, taken):
+    """Caught: a reward per target neuron given to every weight of a source neuron."""
+    g = torch.Generator().manual_seed(11)
+    conn, _ = _connection("MSTDP", (0.2, 0.6), g)
+    for _ in range(3):
+        _show(conn, g, 3, 2)
+        conn.update(learning=True, reward=reward)
+    assert not taken
+
+
+def test_several_samples_go_on_as_before(taken):
+    """Caught: the spikes of the first sample counted for the batch."""
+    g = torch.Generator().manual_seed(12)
+    conn, weight = _connection("PostPre", (0.0, 1.0), g)
+    s_pre, s_post = torch.rand(3, N_IN) < 0.2, torch.rand(3, N_OUT) < 0.2
+    conn.source.s, conn.target.s = s_pre, s_post
+    conn.source.x, conn.target.x = torch.rand(3, N_IN), torch.rand(3, N_OUT)
+    conn.update(learning=True)
+    assert not taken
+
+
+def test_a_gradient_goes_on_as_before(taken):
+    """Weights that autograd made keep their graph.
+
+    Caught: the question about gradients left out.
+    """
+    g = torch.Generator().manual_seed(13)
+    conn, weight = _connection("PostPre", (0.0, 1.0), g)
+    leaf = weight.value.clone().requires_grad_()
+    weight.value = leaf * 1.0
+    _show(conn, g, 3, 2)
+    conn.update(learning=True)
+    weight.value.sum().backward()
+    assert not taken and leaf.grad is not None
+
+
+def test_a_rule_or_a_shape_of_ones_own_goes_on_as_before(taken):
+    """A subclass that changes how a term is added, or what a shape correlates, is asked.
+
+    Caught: ``isinstance`` in place of the exact class of the shape; ``add`` not asked.
+    """
+    from bindsnet.network.shapes.dense import Dense
+
+    calls = []
+
+    class MyRule(M.PostPre):
+        def add(self, *args, **kwargs):
+            calls.append("rule")
+            super().add(*args, **kwargs)
+
+    class MyShape(Dense):
+        def add_corr_(self, *args, **kwargs):
+            calls.append("shape")
+            super().add_corr_(*args, **kwargs)
+
+    g = torch.Generator().manual_seed(14)
+    for rule, shape in ((MyRule, Dense()), (M.PostPre, MyShape())):
+        weight = Weight("w", torch.rand(N_IN, N_OUT), learning_rule=rule, nu=[0.1, 0.1])
+        source, target = Input(n=N_IN, traces=True), LIFNodes(n=N_OUT, traces=True)
+        conn = MulticompartmentConnection(
+            source, target, "cpu", [weight], topology=shape
+        )
+        _show(conn, g, 3, 2)
+        conn.update(learning=True)
+    assert calls == ["rule"] * 2 + ["shape"] * 2 and not taken
+
+
+def test_when_it_is_taken(monkeypatch):
+    """The sizes and the numbers of spikes as users have them: a small layer never, a
+    large one if few neurons spiked, and both depend on the number of threads.
+
+    Caught: the size asked the wrong way round; the spikes of one side not counted, or
+    counted with the size of its own side; a column counted once; the threads not asked.
+    """
+    steps, threads = [], [1]
+    way = M.MCC_LearningRule._step_of_few
+    monkeypatch.setattr(
+        M.MCC_LearningRule,
+        "_step_of_few",
+        lambda self, *a: (steps.append(1), way(self, *a))[1],
+    )
+    monkeypatch.setattr(torch, "get_num_threads", lambda: threads[0])
+
+    def step(n_in, n_out, pre, post, n=1):
+        steps.clear()
+        threads[0] = n
+        source, target = Input(n=n_in, traces=True), LIFNodes(n=n_out, traces=True)
+        weight = Weight(
+            "w",
+            torch.full((n_in, n_out), 0.5),
+            range=(0.0, 1.0),
+            learning_rule=M.PostPre,
+            nu=[0.1, 0.1],
+        )
+        conn = MulticompartmentConnection(source, target, "cpu", [weight])
+        source.s = (torch.arange(n_in) < pre)[None]
+        target.s = (torch.arange(n_out) < post)[None]
+        source.x, target.x = torch.ones(1, n_in), torch.ones(1, n_out)
+        conn.update(learning=True)
+        return bool(steps)
+
+    assert not step(100, 100, 1, 1)
+    assert step(784, 6400, 0, 0)
+    # At most 6% of the weights: 47 sources, or 192 targets, which count twice.
+    assert step(784, 6400, 47, 0) and not step(784, 6400, 48, 0)
+    assert step(784, 6400, 0, 192) and not step(784, 6400, 0, 193)
+    assert step(784, 6400, 23, 96) and not step(784, 6400, 24, 97)
+    # 3% with four threads, and enough weights for nine.
+    assert step(784, 6400, 23, 0, 4) and not step(784, 6400, 24, 0, 4)
+    assert step(784, 6400, 0, 0, 9) and not step(784, 6400, 0, 0, 10)
+
+
+def test_a_network_learns_the_same(taken, monkeypatch):
+    """A whole network, both ways: the same spikes, and weights that differ by rounding.
+
+    Caught: the limits of a run not held at its first step.
+    """
+    results = []
+    for least in (0, float("inf")):
+        monkeypatch.setattr(M.MCC_LearningRule, "_few_from", least)
+        torch.manual_seed(15)
+        net = Network(dt=1.0)
+        source, target = Input(n=N_IN, traces=True), LIFNodes(n=N_OUT, traces=True)
+        weight = Weight(
+            "w",
+            torch.rand(N_IN, N_OUT) * 3,
+            range=(0.0, 4.0),
+            norm=40.0,
+            learning_rule=M.PostPre,
+            nu=[0.01, 0.02],
+        )
+        net.add_layer(source, "a"), net.add_layer(target, "b")
+        conn = MulticompartmentConnection(source, target, "cpu", [weight])
+        net.add_connection(conn, "a", "b")
+        spikes = 0
+        for _ in range(3):
+            net.run({"a": torch.rand(60, 1, N_IN) < 0.2}, time=60)
+            spikes += int(target.s.sum()) + int(target.x.count_nonzero())
+        results.append((spikes, conn.w.clone()))
+    assert len(taken) == 180 and results[0][0] == results[1][0] > 0
+    assert torch.allclose(results[0][1], results[1][1], rtol=0, atol=2e-5)

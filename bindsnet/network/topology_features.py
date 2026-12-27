@@ -96,6 +96,7 @@ class AbstractFeature(ABC):
     _limits_seen = None  # see _check_limits
     _used = None  # see normalize
     _held = None  # see Weight.compute
+    _inside = None  # the same with the limits, see MCC_LearningRule._step_of_few
     _places = None  # see stored
     # The shape of its connection. A feature keeps it, so one that is copied, saved or
     # kept without the connection can still be normalized.
@@ -285,7 +286,8 @@ class AbstractFeature(ABC):
     def __getstate__(self) -> dict:
         # A change count means nothing in a copy, and the copied connection ties its
         # features to itself.
-        skip = ("_used", "_bounds", "_limits_seen", "_held", "_places", "_connection")
+        skip = ("_used", "_bounds", "_limits_seen", "_held", "_inside", "_places")
+        skip += ("_connection",)
         return {k: v for k, v in self.__dict__.items() if k not in skip}
 
     def __setstate__(self, state: dict) -> None:
