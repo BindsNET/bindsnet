@@ -1100,9 +1100,10 @@ class ShortTermPlasticity(AbstractFeature):
 
     Between spikes the two follow their exponentials, up to the rounding of ``float32``,
     whatever ``dt`` is. They are kept for each sample and each source neuron, so all
-    synapses of a neuron in this connection are alike; for another kind, make another
-    connection. The state is that of the spikes that have arrived. It ends with
-    ``reset_state_variables`` and with another number of samples, not with a run.
+    synapses of a neuron in this connection are alike. A connection to another target layer
+    may have others. The state is that of the spikes that have arrived. It ends with
+    ``reset_state_variables``, with another number of samples, and when the feature is put
+    into a pipeline, not with a run.
 
     Its place in the pipeline does not matter, and two of them multiply. What the other
     features add, such as a ``Bias``, is not scaled. Learning rules still read the layers'

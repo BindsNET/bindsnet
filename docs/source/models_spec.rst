@@ -357,16 +357,17 @@ responses follow
 * **The weight is** :math:`A`, the response to a spike that uses all resources. The first
   spike after a rest arrives as :math:`U` times the weight.
 * The papers' third state, resources that were released and are not yet inactive, is left
-  out, as eq. (2) of the 1997 paper leaves it out. For the values of the 1997 paper (:math:`U` 0.67, 800 ms,
-  inactivation 3 ms) this makes the steady response to regular spikes 0.1 % (1 Hz) to 0.4 %
-  (50 Hz) too large.
+  out, as in eq. (2) of the 1997 paper. For the values of that paper (:math:`U` 0.67,
+  800 ms, inactivation 3 ms) this makes the steady response to regular spikes 0.1 % (1 Hz)
+  to 0.4 % (50 Hz) too large.
 * Other papers let :math:`u` rest at :math:`U` and release with the value before its jump
   (Maass & Markram 2002, *Neural Networks* 15:155, eqs. (1) to (5)). Every spike then has the
   same size as here.
 * The decay between spikes is the exact exponential for every ``dt``, up to the rounding of
   ``float32``.
 * The state is that of the source neuron, one per sample: the synapses of one connection
-  that start at the same neuron are alike. It starts at rest after
+  that start at the same neuron are alike. A connection to another target layer may have
+  others. The state starts at rest after
   ``reset_state_variables`` and with another number of samples, and goes on from one run to
   the next. ``feature.u`` and ``feature.resources`` can be recorded with a ``Monitor``.
 * Learning rules read the plain spikes and traces of the layers. The papers do not say how
