@@ -457,8 +457,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 feature.range = [
                     fn(r) if isinstance(r, torch.Tensor) else r for r in bounds
                 ]
-                feature._bounds = feature._held = feature._inside = None
-                feature._places = None
+                feature._bounds = feature._held = feature._places = None
             rule = getattr(feature, "learning_rule", None)
             if rule is not None:
                 _move_tensors(rule, fn, skip=("_nu",), keep_type=True)
@@ -1588,7 +1587,6 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             # A limit or a weight may be changed through ``.data``, which is not counted.
             vars(f).pop("_bounds", None)
             vars(f).pop("_held", None)
-            vars(f).pop("_inside", None)
             f.normalize()
 
     def reset_state_variables(self) -> None:

@@ -15,11 +15,12 @@ from bindsnet.learning import MCC_learning as M
 from bindsnet.network import Network
 from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
 from bindsnet.network.topology import MulticompartmentConnection
-from bindsnet.network.topology_features import Weight
+from bindsnet.network.topology_features import Weight, change_count
 
 N_IN, N_OUT = 30, 20
 RULES = ["PostPre", "Hebbian", "WeightDependentPostPre", "DiehlAndCook", "MSTDP"]
 X_TAR, MU, REWARD = 0.2, 0.5, 0.7
+BIG = 2.0**24
 
 
 @pytest.fixture
@@ -145,8 +146,10 @@ def test_a_step_is_the_formula_on_the_whole_matrix(
         past = p_plus.t() @ conn.target.s.double()
         past = past + conn.source.s.double().t() @ p_minus
     assert largest > 0.01
-    # The first step of MSTDP has no past: nothing to do.
-    assert len(taken) == 17 - (rule == "MSTDP")
+    # The first step of MSTDP has no past: nothing to do. For the other one see
+    # test_diehl_and_cook_with_one_thread.
+    first = rule == "MSTDP" or (rule == "DiehlAndCook" and threads == 1)
+    assert len(taken) == 17 - first
 
 
 @pytest.mark.parametrize("rule", ["PostPre", "WeightDependentPostPre", "MSTDP"])
@@ -169,6 +172,78 @@ def test_a_rate_of_zero(rule, nu, taken):
         want = _formula(rule, w, conn, None, nu, 0.2, 0.6).clamp(0.2, 0.6)
         assert torch.allclose(weight.value.double(), want, rtol=0, atol=2e-7)
     assert taken or nu == [0.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    "rule, x_post", [("PostPre", BIG), ("Hebbian", 1), ("MSTDP", 1)]
+)
+def test_the_two_sides_are_added_in_the_old_order(rule, x_post, taken, monkeypatch):
+    """Where source and target both spiked, the last digits depend on which side comes
+    first. Traces of 2^24 make that visible: 1 + 2^24 - 2^24 is 0 in single precision.
+
+    Caught: the order of the two sides not passed on, or not used.
+    """
+    results = []
+    for least in (0, float("inf")):
+        monkeypatch.setattr(M.MCC_LearningRule, "_few_from", least)
+        g = torch.Generator().manual_seed(23)
+        conn, weight = _connection(rule, None, g, nu=[1.0, 1.0])
+        weight.value.fill_(1.0)
+        _show(conn, g, 4, 3)
+        conn.source.x.fill_(BIG), conn.target.x.fill_(x_post)
+        for _ in range(1 + (rule == "MSTDP")):  # its reward meets the spikes before
+            conn.update(learning=True, reward=1.0, a_plus=BIG, a_minus=-BIG)
+        results.append(weight.value.clone())
+    assert taken and torch.equal(*results)
+
+
+def test_a_reward_of_zero_writes_nothing(taken):
+    """Most steps have none.
+
+    Caught: the weights of the neurons that spiked written all the same.
+    """
+    g = torch.Generator().manual_seed(24)
+    conn, weight = _connection("MSTDP", (0.2, 0.6), g)
+    for reward in (REWARD, REWARD, 0.0, 0.0):
+        _show(conn, g, 3, 2)
+        before = change_count(weight.value)
+        conn.update(learning=True, reward=reward)
+        assert (change_count(weight.value) == before) == (not reward)
+    assert len(taken) == 3
+
+
+def test_a_step_on_the_whole_matrix_holds_every_limit(taken, monkeypatch):
+    """As before, also if torch did not count what was written.
+
+    Caught: the limits believed to hold after a step on the whole matrix; the step before
+    taken for this one.
+    """
+    g = torch.Generator().manual_seed(25)
+    conn, weight = _connection("PostPre", (0.2, 0.6), g, nu=[0.0, 0.0])
+    for least in (0, 0, float("inf")):
+        monkeypatch.setattr(M.MCC_LearningRule, "_few_from", least)
+        _show(conn, g, 3, 2)
+        weight.value.data[7, 5] = 9.0
+        conn.update(learning=True)
+    assert len(taken) == 2 and weight.value.max() <= 0.6
+
+
+class Tighter(Weight):
+    top = 0.6
+    bounds = property(lambda self: (0.2, self.top))
+
+
+def test_limits_that_a_feature_of_ones_own_makes(taken, monkeypatch):
+    """Caught: limits believed to hold that ``bounds`` of a subclass has changed."""
+    monkeypatch.setitem(globals(), "Weight", Tighter)
+    g = torch.Generator().manual_seed(26)
+    conn, weight = _connection("PostPre", (0.2, 0.6), g)
+    for top in (0.6, 0.6, 0.3):
+        weight.top = top
+        _show(conn, g, 3, 2)
+        conn.update(learning=True)
+        assert weight.value.max() <= top
+    assert len(taken) == 3
 
 
 def _write(conn, weight):
@@ -235,7 +310,7 @@ def test_limits_hold_after_a_change_from_outside(change, rule, silent, taken):
         conn.source.s[0, 7] = conn.target.s[0, 5] = False
         conn.update(learning=True, reward=REWARD)
         assert (weight.value >= low).all() and (weight.value <= high).all()
-    assert len(taken) >= 4
+    assert len(taken) >= 3
 
 
 @pytest.mark.parametrize("rule", ["PostPre", "MSTDP"])
@@ -272,7 +347,8 @@ def test_mask_and_signs(signs, taken, monkeypatch):
     The mask is written once: each step ends with it, as the network then knows.
 
     Caught: the limits of the rows used for the columns; the network not told, so that it
-    writes the mask, and holds every limit, at every step.
+    writes the mask, and holds every limit, at every step; a written mask taken for a
+    step that held the limits.
     """
     g = torch.Generator().manual_seed(8)
     mask = torch.rand(N_IN, N_OUT, generator=g) < 0.3
@@ -294,6 +370,12 @@ def test_mask_and_signs(signs, taken, monkeypatch):
     assert len(taken) == 20 and (weight.value.abs() > 0.02).any()
     assert len(writes) == (not signs)
 
+    weight.value[(~mask).nonzero()[0].tolist()] = 9.0
+    conn.compute(conn.source.s)  # writes the mask, and says nothing of the limits
+    _show(conn, g, 0, 0)
+    conn.update(learning=True)
+    assert weight.value.max() <= 0.5
+
 
 @pytest.mark.parametrize("how", ["deepcopy", "pickle"])
 def test_a_copy_looks_at_every_weight_first(how, taken):
@@ -309,10 +391,10 @@ def test_a_copy_looks_at_every_weight_first(how, taken):
     net.add_connection(conn, "a", "b")
     _show(conn, g, 3, 2)
     conn.update(learning=True)
-    assert "_inside" in vars(weight)
+    assert "_held" in vars(weight)
     twin = copy.deepcopy(net) if how == "deepcopy" else pickle.loads(pickle.dumps(net))
     new = twin.connections["a", "b"]
-    assert "_inside" not in vars(new.pipeline[0])
+    assert "_held" not in vars(new.pipeline[0])
     new.w.data[7, 5] = 9.0
     _show(new, g, 0, 0)
     new.update(learning=True)
@@ -323,6 +405,9 @@ def _no(**options):
     return options
 
 
+DOUBLE = torch.ones(N_IN, N_OUT, dtype=torch.float64)
+
+
 @pytest.mark.parametrize(
     ("rule", "options"),
     [
@@ -331,9 +416,11 @@ def _no(**options):
         ("PostPre", _no(decay=0.1)),
         ("PostPre", _no(reduction=torch.amax)),
         ("PostPre", _no(value_dtype=torch.float64)),
+        ("WeightDependentPostPre", _no(limits=(DOUBLE * 0.2, DOUBLE * 0.6))),
         ("PostPre", _no(sparse=True)),
         ("Hebbian", _no(enforce_polarity=True)),
         ("MSTDP", _no(average_update=2)),
+        ("MSTDP", _no(nu=2.0)),  # a factor above 1: the changes are added up first
         ("MSTDP", _no(nu=[torch.full((N_IN, N_OUT), 0.05)] * 2)),
         ("MSTDPET", _no()),
         ("Rmax", _no()),
@@ -349,7 +436,8 @@ def test_other_cases_go_on_as_before(rule, options, taken, monkeypatch):
     for least in (0, float("inf")):
         monkeypatch.setattr(M.MCC_LearningRule, "_few_from", least)
         g = torch.Generator().manual_seed(10)
-        conn, weight = _connection(rule, (0.2, 0.6), g, **options)
+        given = {"limits": (0.2, 0.6), **options}
+        conn, weight = _connection(rule, given.pop("limits"), g, **given)
         if rule == "Rmax":
             conn.keep_delivered_trace = True
             conn.target.s_prob = torch.rand(1, N_OUT, generator=g)
@@ -429,6 +517,126 @@ def test_a_rule_or_a_shape_of_ones_own_goes_on_as_before(taken):
     assert calls == ["rule"] * 2 + ["shape"] * 2 and not taken
 
 
+def test_a_trace_with_a_gradient_goes_on_as_before(taken):
+    """Caught: the activity left out of the question about gradients."""
+    g = torch.Generator().manual_seed(17)
+    conn, weight = _connection("PostPre", (0.2, 0.6), g)
+    _show(conn, g, 3, 2)
+    trace = conn.source.x = conn.source.x.requires_grad_()
+    conn.update(learning=True)
+    weight.value.sum().backward()
+    assert not taken and trace.grad is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_gpu_goes_on_as_before(taken):
+    """Caught: the device not asked."""
+    g = torch.Generator().manual_seed(18)
+    conn, _ = _connection("PostPre", (0.2, 0.6), g)
+    net = Network()
+    net.add_layer(conn.source, "a"), net.add_layer(conn.target, "b")
+    net.add_connection(conn, "a", "b")
+    net.to("cuda").run({"a": torch.ones(5, 1, N_IN).cuda()}, time=5)
+    assert not taken
+
+
+@pytest.mark.parametrize("rule", RULES)
+def test_a_rule_built_by_hand(rule, taken):
+    """A rule without a feature takes the way too, and holds its own limits.
+
+    Caught: what only a feature has asked of the bare value.
+    """
+    g = torch.Generator().manual_seed(19)
+    conn, _ = _connection("NoOp", None, g)
+    more = dict(x_tar=X_TAR, mu=MU) if rule == "DiehlAndCook" else {}
+    w = torch.rand(N_IN, N_OUT, generator=g)
+    rule = getattr(M, rule)(
+        connection=conn, feature_value=w, range=(0.0, 0.7), nu=[0.1, 0.1], **more
+    )
+    for _ in range(3):
+        _show(conn, g, 3, 2)
+        rule.update(reward=REWARD)
+        assert rule.feature_value.max() <= 0.7
+    assert len(taken) >= 2
+
+
+def test_weights_made_in_inference_mode(taken):
+    """They learn outside it, as before.
+
+    Caught: the columns written through ``w.t()``, which torch refuses there.
+    """
+    with torch.inference_mode():
+        value = torch.rand(N_IN, N_OUT)
+    source, target = Input(n=N_IN, traces=True), LIFNodes(n=N_OUT, traces=True)
+    weight = Weight(
+        "w", value, range=(0.0, 1.0), learning_rule=M.PostPre, nu=[0.1, 0.1]
+    )
+    conn = MulticompartmentConnection(source, target, "cpu", [weight])
+    g = torch.Generator().manual_seed(20)
+    _show(conn, g, 3, 2)
+    conn.update(learning=True)
+    assert not taken
+
+
+class Tenth(M.WeightDependentPostPre):
+    def learning_rate(self, i):
+        return super().learning_rate(i) * 0.1
+
+
+class NuTenth(M.PostPre):
+    nu = M.PostPre.nu.getter(lambda self: self._nu * 0.1)
+
+
+class Counts(M.MCC_LearningRule):
+    calls = 0
+
+    def update(self, **kwargs):
+        Counts.calls += 1
+        super().update(**kwargs)
+
+
+class Both(M.PostPre, Counts):
+    pass
+
+
+class Writes(M.PostPre):
+    def update(self, **kwargs):
+        self.feature.value.data.add_(0.05)  # torch does not count it
+        super().update(**kwargs)
+
+
+@pytest.mark.parametrize("rule", [Tenth, NuTenth, Both, Writes])
+def test_what_a_rule_of_ones_own_overrides_counts(rule, taken, monkeypatch):
+    """Rates, a second base class, and a write that torch does not count.
+
+    Caught: the rates read from ``_nu``; the step ended without ``super().update``; the
+    limits believed to hold in a rule of one's own.
+    """
+    results, Counts.calls = [], 0
+    monkeypatch.setattr(M, rule.__name__, rule, raising=False)
+    for least in (0, float("inf")):
+        monkeypatch.setattr(M.MCC_LearningRule, "_few_from", least)
+        g = torch.Generator().manual_seed(21)
+        conn, weight = _connection(rule.__name__, (0.2, 0.6), g)
+        for _ in range(8):
+            _show(conn, g, 3, 2)
+            conn.update(learning=True)
+        results.append(weight.value.clone())
+    assert len(taken) == 8 and Counts.calls == 16 * (rule is Both)
+    assert torch.allclose(*results, rtol=0, atol=1e-6)
+
+
+def test_a_changed_add_of_one_object_is_asked(taken):
+    """Caught: only the class asked for its ``add``."""
+    g = torch.Generator().manual_seed(22)
+    conn, weight = _connection("PostPre", (0.2, 0.6), g)
+    calls = []
+    weight.learning_rule.add = lambda *a: calls.append(1)
+    _show(conn, g, 3, 2)
+    conn.update(learning=True)
+    assert not taken and len(calls) == 2
+
+
 def test_when_it_is_taken(monkeypatch):
     """The sizes and the numbers of spikes as users have them: a small layer never, a
     large one if few neurons spiked, and both depend on the number of threads.
@@ -474,10 +682,29 @@ def test_when_it_is_taken(monkeypatch):
     assert step(784, 6400, 0, 0, 9) and not step(784, 6400, 0, 0, 10)
 
 
+def test_diehl_and_cook_with_one_thread(taken, monkeypatch):
+    """It works on the columns of the neurons that spiked anyway, so only known limits make
+    the other way faster: not the first step, nor the first of every run.
+
+    Caught: the limits not asked; the threads not asked.
+    """
+    threads = [1]
+    monkeypatch.setattr(torch, "get_num_threads", lambda: threads[0])
+    g = torch.Generator().manual_seed(27)
+    conn, _ = _connection("DiehlAndCook", (0.2, 0.6), g)
+    for n, new_run, steps in ((1, 0, 0), (1, 0, 1), (1, 1, 1), (1, 0, 2), (2, 1, 3)):
+        threads[0] = n
+        if new_run:
+            conn.normalize()  # as the end of a run does
+        _show(conn, g, 3, 2)
+        conn.update(learning=True)
+        assert len(taken) == steps
+
+
 def test_a_network_learns_the_same(taken, monkeypatch):
     """A whole network, both ways: the same spikes, and weights that differ by rounding.
 
-    Caught: the limits of a run not held at its first step.
+    Caught: the limits not held after the normalization that ends a run.
     """
     results = []
     for least in (0, float("inf")):
@@ -487,8 +714,8 @@ def test_a_network_learns_the_same(taken, monkeypatch):
         source, target = Input(n=N_IN, traces=True), LIFNodes(n=N_OUT, traces=True)
         weight = Weight(
             "w",
-            torch.rand(N_IN, N_OUT) * 3,
-            range=(0.0, 4.0),
+            torch.rand(N_IN, N_OUT) * 1.5,
+            range=(0.0, 1.5),
             norm=40.0,
             learning_rule=M.PostPre,
             nu=[0.01, 0.02],

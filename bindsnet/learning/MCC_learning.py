@@ -127,7 +127,7 @@ class _BareValue:
     _make_bounds = AbstractFeature._make_bounds
     _check_limits = AbstractFeature._check_limits
     fix_signs = AbstractFeature.fix_signs
-    positive = _bounds = _limits_seen = None
+    positive = _bounds = _limits_seen = _held = None
     name = "value"
 
     def __init__(self, value, range) -> None:
@@ -528,105 +528,128 @@ class MCC_LearningRule(ABC):
     _few_from = 2**19
     _few_part = 0.06
 
+    _stepped = False  # see update
+
     def _huge(self) -> bool:
-        # Whether it is worth asking ``_few``: a rule asks this first.
         weights = self.feature.value.numel()
         return weights >= self._few_from * torch.get_num_threads()
 
-    def _few(self, by_source, by_target) -> Optional[tuple]:
-        # For a rule that changes a weight only if its source neuron spiked (``by_source``)
-        # or its target neuron (``by_target``): the source and the target neurons that
-        # did, if a step on their weights alone is the faster way, else None. Each side is
-        # the ``(pre, post)`` of its term, or None if its rate is 0.
+    def _step_if_few(
+        self, by_source, by_target, rates, sign=1.0, rooms=(None, None), order=(0, 1)
+    ) -> bool:
+        # The step ``w += rate * pre^T post * room``, summed over two sides, of a rule that
+        # changes a weight only if its source neuron spiked (``by_source``) or its target
+        # neuron (``by_target``): on the weights of those neurons alone, if that is faster.
+        # False, and nothing done, if not. ``update`` of this class ends the step.
+        # A side is its ``(pre, post)``, or None if its rate is 0; ``sign`` belongs to the
+        # first. ``room(weights, part)`` is a factor from before the step, where
+        # ``part(x)`` cuts a limit to these weights. ``order`` is the one in which the rule
+        # adds the two sides, for the last digits.
+        if not self._huge():
+            return False
         w, sides = self.feature.value, (by_source, by_target)
-        activity = [x for side in sides if side is not None for x in side]
+        neurons = self._few(w, sides, rates)
+        if neurons is None:
+            return False
+        self._step_of_few(w, neurons, sides, rates, (sign, 1.0), rooms, order)
+        return True
+
+    def _few(self, w, sides, rates) -> Optional[tuple]:
+        # The source and the target neurons that spiked, if ``_step_of_few`` can do the
+        # step and is the faster way, else None. What refuses most often is asked first:
+        # after a step on the whole matrix every question costs some microseconds.
+        if not w.is_cpu or w.dim() != 2:  # a sparse weight has a third, for the copies
+            return None
+        left = self._few_part * w.numel() / math.sqrt(torch.get_num_threads())
+        costs, activity = (w.size(1), 2 * w.size(0)), []
+        for i, side in enumerate(sides):
+            if side is None:
+                continue
+            if side[0].size(0) != 1 or side[1].size(0) != 1:
+                return None
+            left -= side[i].count_nonzero().item() * costs[i]
+            if left < 0:
+                return None
+            activity += side
         if (
-            not w.is_cpu
-            or w.dim() != 2  # a sparse weight has a third, for the copies
-            or w.dtype != torch.float32
-            or any(len(x) != 1 for x in activity)
-            or self._nu.dim() != 1
+            w.dtype != torch.float32
+            or w.is_inference()  # torch writes into its columns only in that mode
+            or any(getattr(rate, "ndim", 0) for rate in rates)
             or self.decay != 1.0
             or self.average_update
             or self.reduction not in DEFAULT_REDUCTIONS
             or type(self.connection.topology) is not Dense
-            or type(self).add is not MCC_LearningRule.add
+            or getattr(self.add, "__func__", None) is not MCC_LearningRule.add
             or not self._plain(w, *self.feature.range, *activity)
         ):
             return None
-        spikes = [None if side is None else side[i] for i, side in enumerate(sides)]
-        rows, cols = (0 if s is None else int(s.count_nonzero()) for s in spikes)
-        most = self._few_part * w.numel() / math.sqrt(torch.get_num_threads())
-        if rows * w.size(1) + 2 * cols * w.size(0) > most:
-            return None
-        return tuple(None if s is None else s.nonzero()[:, 1] for s in spikes)
+        return tuple(
+            None if side is None else side[i].nonzero()[:, 1]
+            for i, side in enumerate(sides)
+        )
 
-    def _step_if_few(self, sign: float, room_down=None, room_up=None) -> bool:
-        # The step ``w += sign * nu[0] * s_pre x_post * room_down + nu[1] * x_pre s_post *
-        # room_up``, if ``_few`` neurons spiked. False, and nothing done, if not.
-        c, (rate_pre, rate_post) = self.connection, self._nu
-        down = (c.pre("s"), c.post("x")) if self._on(0, rate_pre) else None
-        up = (c.pre("x"), c.post("s")) if self._on(1, rate_post) else None
-        neurons = self._few(down, up)
-        if neurons is None:
-            return False
-        if down is not None:
-            down = (down[0], down[1] * rate_pre, sign, room_down)
-        if up is not None:
-            up = (up[0], up[1] * rate_post, 1.0, room_up)
-        self._step_of_few(neurons, down, up)
-        return True
-
-    def _step_of_few(self, neurons, by_source, by_target) -> None:
-        # The whole step of a rule, with its limits, on the weights of the ``neurons`` that
-        # ``_few`` gave. Each side is None or ``(pre, post, factor, room)``: it adds
-        # ``factor * pre^T post``, times ``room(weights, part)`` from before the step if
-        # ``room`` is given, where ``part(limit)`` has the form of ``weights``.
-        f, w = self.feature, self.feature.value
-        low, high = f.bounds
+    def _step_of_few(self, w, neurons, sides, rates, signs, rooms, order) -> None:
+        low, high = self.feature.bounds
         limited = low is not None or high is not None
-        # Whether the last step left every weight within these very limits, and nothing
-        # has changed since.
-        kept = f._inside
-        inside = kept is not None and all(map(unchanged, (w, low, high), *kept))
+        inside = limited and self._limits_hold(w)
 
-        rows, cols = ([] if i is None else i for i in neurons)
-        terms, new = ([by_source] if len(rows) else []), []
-        for columns, i in enumerate((rows, cols)):
-            if not len(i):
+        terms, new = {}, [None, None]
+        for columns, i in enumerate(neurons):
+            if i is None or not len(i):
                 continue
-            if columns:  # with the change by source spikes: right where both spiked
-                terms = [*terms, by_target]
+            # The columns get the change by source spikes too, so they are right where
+            # both spiked, and are written last.
+            pre, post = sides[columns]
+            terms[columns] = pre, post * rates[columns], signs[columns], rooms[columns]
             part = partial(_cut, shape=w.shape, i=i, columns=columns)
             weights, change = part(w), None
-            for pre, post, factor, room in terms:
+            for pre, post, sign, room in [terms[k] for k in order if k in terms]:
                 a, b = (post, pre) if columns else (pre, post)
                 a = a.index_select(1, i).t()
                 if room is None:
-                    weights.addmm_(a, b, alpha=factor)
+                    weights.addmm_(a, b, alpha=sign)
                     continue
-                x = torch.mm(a, b).mul_(factor).mul_(room(weights, part))
+                x = torch.mm(a, b).mul_(room(weights, part)).mul_(sign)
                 change = x if change is None else change.add_(x)
             if change is not None:
                 weights.add_(change)
-            if limited and inside:
+            if inside:
                 weights.clamp_(part(low), part(high))
-            new.append(weights)
-        if len(rows):
-            w.index_copy_(0, rows, new[0])
-        if len(cols):  # last, see above
-            w.t()[cols] = new[-1]
-        if limited:
-            if not inside:
-                w.clamp_(low, high)
-            self._limits_hold(w, low, high)
+            new[columns] = weights
+        if new[0] is not None:
+            w.index_copy_(0, neurons[0], new[0])
+        if new[1] is not None:
+            w.t()[neurons[1]] = new[1]
+        self._stepped = True
+        if inside:
+            self._hold_limits(w)
 
-    def _limits_hold(self, w, low, high) -> None:
-        # At the end of a step. The limits hold a mask too: see ``Weight.compute``.
-        seen = w, low, high
-        counts = tuple(map(change_count, seen))
-        self.feature._held = w, counts[0]
-        self.feature._inside = seen, counts
+    def _limits_hold(self, w) -> bool:
+        # Whether the last step left every weight within these very limits, and nothing has
+        # changed since. Not asked of a rule of one's own: it may write past torch
+        # (``feature.value.data``), which is not counted.
+        f, held = self.feature, self.feature._held
+        return (
+            held is not None
+            and held[2] is f._bounds
+            and unchanged(w, *held[:2])
+            and type(self).__module__ == __name__
+            and type(f).bounds is AbstractFeature.bounds
+        )
+
+    def _hold_limits(self, w) -> None:
+        # At the end of a step. The bounds hold a mask too: see ``Weight.compute``.
+        f = self.feature
+        f._held = w, change_count(w), f._bounds
+
+    def _pairs(self, rates) -> list:
+        # The two sides of pair STDP, ``(source spikes, target trace)`` and ``(source
+        # trace, target spikes)``: None where the rate is 0.
+        c, names = self.connection, (("s", "x"), ("x", "s"))
+        return [
+            (c.pre(a), c.post(b)) if self._on(i, rates[i]) else None
+            for i, (a, b) in enumerate(names)
+        ]
 
     def __getstate__(self) -> dict:
         # Neither a file nor a copy needs what is overwritten at every step.
@@ -660,13 +683,15 @@ class MCC_LearningRule(ABC):
         One learning step. A rule ends its own with ``super().update(**kwargs)``: the
         decay, then the bounds, which also hold the sign of each source neuron.
         """
-        w = self.feature.entries
+        w, few = self.feature.entries, self._stepped
+        self._stepped = False
         if self.decay != 1.0:
             w.mul_(self.decay)
         low, high = self.feature.bounds
         if low is not None or high is not None:
-            w.clamp_(low, high)
-            self._limits_hold(w, low, high)
+            if not (few and self._limits_hold(w)):
+                w.clamp_(low, high)
+                self._hold_limits(w)
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -904,14 +929,13 @@ class PostPre(MCC_LearningRule):
         """
         ``w += -nu[0] * s_pre x_post + nu[1] * x_pre s_post``.
         """
-        c = self.connection
-        rate_pre, rate_post = self.nu
-        if self._huge() and self._step_if_few(-1.0):
-            return
-        if self._on(0, rate_pre):
-            self.add(c.pre("s"), c.post("x"), rate_pre, -1.0, "_pre")
-        if self._on(1, rate_post):
-            self.add(c.pre("x"), c.post("s"), rate_post, 1.0, "_post")
+        rates = self.nu.unbind()
+        down, up = self._pairs(rates)
+        if not self._step_if_few(down, up, rates, -1.0):
+            if down is not None:
+                self.add(*down, rates[0], -1.0, "_pre")
+            if up is not None:
+                self.add(*up, rates[1], 1.0, "_post")
         super().update(**kwargs)
 
 
@@ -978,11 +1002,11 @@ class WeightDependentPostPre(MCC_LearningRule):
         c, f = self.connection, self.feature
         w, stored = f.entries, f.stored
         low, high = self.min, self.max
-        if self._huge() and self._step_if_few(
-            -1.0,
-            lambda w, part: w - part(low),
-            lambda w, part: part(high) - w,
-        ):
+        rates = self.learning_rate(0), self.learning_rate(1)
+        sides = self._pairs(rates)
+        rooms = lambda w, part: w - part(low), lambda w, part: part(high) - w
+        if self._step_if_few(*sides, rates, -1.0, rooms):
+            super().update(**kwargs)
             return
         if stored is not None:
             form = f.value.shape[1:]
@@ -990,19 +1014,18 @@ class WeightDependentPostPre(MCC_LearningRule):
                 x.expand(form)[stored] if isinstance(x, torch.Tensor) else x
                 for x in (low, high)
             )
-        rate_pre, rate_post = self.learning_rate(0), self.learning_rate(1)
         if self._large_dense(w) and self._step_in_kept_memory(
-            w, (low, high), (rate_pre, rate_post)
+            w, (low, high), rates, sides
         ):
             super().update(**kwargs)
             return
         self._kept = down = up = None
-        if self._on(0, rate_pre):
-            corr = c.topology.corr_sum(c.pre("s"), c.post("x"), self.reduction, stored)
-            down = _times(corr.mul_(rate_pre), w - low)
-        if self._on(1, rate_post):
-            corr = c.topology.corr_sum(c.pre("x"), c.post("s"), self.reduction, stored)
-            up = _times(corr.mul_(rate_post), high - w)
+        if sides[0] is not None:
+            corr = c.topology.corr_sum(*sides[0], self.reduction, stored)
+            down = _times(corr.mul_(rates[0]), w - low)
+        if sides[1] is not None:
+            corr = c.topology.corr_sum(*sides[1], self.reduction, stored)
+            up = _times(corr.mul_(rates[1]), high - w)
         if up is not None and down is not None:
             w.add_(up.sub_(down))
         elif up is not None:
@@ -1011,19 +1034,19 @@ class WeightDependentPostPre(MCC_LearningRule):
             w.sub_(down)
         super().update(**kwargs)
 
-    def _step_in_kept_memory(self, w, ends, rates) -> bool:
+    def _step_in_kept_memory(self, w, ends, rates, sides) -> bool:
         # The step of ``update`` where ``_large_dense``. False, and nothing done, where kept
         # memory cannot be used.
         c = self.connection
-        traces = [(c.pre(a), c.post(b)) for a, b in (("s", "x"), ("x", "s"))]
-        if not self._plain(w, *ends, *rates, *traces[0], *traces[1]):
+        traces = [x for side in sides if side is not None for x in side]
+        if not self._plain(w, *ends, *rates, *traces):
             return False
         # Both terms are subtracted: the one that raises a weight has the sign of
         # ``w - w_max``. So the room to either end is made in one operation.
         terms = []
         for i, name in enumerate(("down", "up")):
-            if self._on(i, rates[i]):
-                pre, post = traces[i]
+            if sides[i] is not None:
+                pre, post = sides[i]
                 out = self._memory("corr", c.topology.param_shape, pre.dtype)
                 corr = c.topology.corr_sum(pre, post, self.reduction, None, out)
                 room = self._memory(name, w.shape, w.dtype)
@@ -1065,13 +1088,15 @@ class Hebbian(MCC_LearningRule):
         ``w += nu[0] * s_pre x_post + nu[1] * x_pre s_post``.
         """
         c, positive = self.connection, self.feature.positive
-        if positive is None and self._huge() and self._step_if_few(1.0):
+        down, up = (c.pre("s"), c.post("x")), (c.pre("x"), c.post("s"))
+        if positive is None and self._step_if_few(down, up, self.nu):
+            super().update(**kwargs)
             return
         if positive is not None:
             self.feature.entries.abs_()
         try:
-            self.add(c.pre("s"), c.post("x"), self.nu[0], 1.0)
-            self.add(c.pre("x"), c.post("s"), self.nu[1], 1.0)
+            self.add(*down, self.nu[0], 1.0)
+            self.add(*up, self.nu[1], 1.0)
         finally:
             if positive is not None:
                 self.feature.entries.mul_(positive * 2.0 - 1.0)
@@ -1136,33 +1161,28 @@ class DiehlAndCook(MCC_LearningRule):
         ``w += nu[1] * (x_pre - x_tar) s_post * (w_max - w) ** mu``.
         """
         self._check_ends()
-        rate = self.learning_rate(1)
-        if self._huge() and self._step_if_few_targets(rate):
-            return
-        if self._on(1, rate):
-            self._add_change(rate)
-        super().update(**kwargs)
-
-    def _step_if_few_targets(self, rate) -> bool:
-        # The step of ``update`` where ``_few`` target neurons spiked. False, and nothing
-        # done, if not.
-        c, high, up = self.connection, self.max, None
-        if self._on(1, rate):
-            up = c.pre("x") - self.x_tar, c.post("s")
-        neurons = self._few(None, up)
-        if neurons is None:
-            return False
+        rate, high, c = self.learning_rate(1), self.max, self.connection
 
         def room(w, part):
             x = part(high) - w
             return x if self.mu == 1.0 else x.clamp_(min=0.0).pow_(self.mu)
 
-        self._step_of_few(neurons, None, up and (*up, rate, room))
-        return True
+        if self._on(1, rate):
+            pre, post = c.pre("x") - self.x_tar, c.post("s")
+            sides, rates = (None, (pre, post)), (None, rate)
+            if not self._step_if_few(*sides, rates, rooms=(None, room)):
+                self._add_change(rate, pre, post)
+        super().update(**kwargs)
 
-    def _add_change(self, rate) -> None:
-        c, f, w = self.connection, self.feature, self.feature.entries
-        pre, post, high = c.pre("x") - self.x_tar, c.post("s"), self.max
+    def _few(self, w, *args) -> Optional[tuple]:
+        # With one thread ``_step_of_large`` too works on the columns of the neurons that
+        # spiked, with less work. So only the limits can be saved.
+        if torch.get_num_threads() == 1 and not self._limits_hold(w):
+            return None
+        return super()._few(w, *args)
+
+    def _add_change(self, rate, pre, post) -> None:
+        f, w, high = self.feature, self.feature.entries, self.max
         if self._large_dense(w) and self._plain(w, high, rate, pre, post):
             return self._step_of_large(w, high, rate, pre, post)
         self._kept = None
@@ -1413,9 +1433,8 @@ class MSTDP(MCC_LearningRule):
             self._remember(s_pre, s_post, kwargs)
 
         rate = self.learning_rate(0)
-        few = self._huge() and self._step_if_few(rate, reward)
-        if few:
-            pass  # the whole step is done
+        if self._step_of_reward(rate, reward):
+            pass
         elif self.average_update:
             if self._prev_target_s is None:
                 form = c.topology.param_shape if f.stored is None else f.entries.shape
@@ -1437,30 +1456,24 @@ class MSTDP(MCC_LearningRule):
 
         if not self.zero_lag:
             self._remember(s_pre, s_post, kwargs)
-        if not few:
-            super().update(**kwargs)
+        super().update(**kwargs)
 
-    def _step_if_few(self, rate, reward) -> bool:
-        # The step of ``update`` if ``_few`` neurons spiked at the step that the reward
-        # meets. False, and nothing done, if not.
+    def _step_of_reward(self, rate, reward) -> bool:
+        # ``_step_if_few`` for the spikes that the reward meets. Not for a factor above 1:
+        # see ``Dense.add_rewarded_``.
         if (
-            self._prev_target_s is None
+            not self._huge()
+            or self._prev_target_s is None
             or rate.dim()
             or isinstance(reward, torch.Tensor)
+            or not abs(factor := float(rate) * reward) <= 1.0
         ):
             return False
         p_plus, s_post, s_pre, p_minus = self._past()
-        factor = float(rate) * reward
-        down = up = None
-        if factor:
-            down, up = (s_pre, p_minus), (p_plus, s_post)
-        neurons = self._few(down, up)
-        if neurons is None:
-            return False
-        self._step_of_few(
-            neurons, down and (*down, factor, None), up and (*up, factor, None)
-        )
-        return True
+        down, up = (s_pre, p_minus), (p_plus, s_post)
+        if not factor:
+            down = up = None
+        return self._step_if_few(down, up, (factor, factor), order=(1, 0))
 
     def _remember(self, s_pre, s_post, kwargs) -> None:
         _step_traces(self, s_pre, s_post, kwargs)

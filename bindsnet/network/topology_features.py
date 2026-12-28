@@ -95,8 +95,7 @@ class AbstractFeature(ABC):
     _bounds = None
     _limits_seen = None  # see _check_limits
     _used = None  # see normalize
-    _held = None  # see Weight.compute
-    _inside = None  # the same with the limits, see MCC_LearningRule._step_of_few
+    _held = None  # see Weight.compute and MCC_LearningRule._limits_hold
     _places = None  # see stored
     # The shape of its connection. A feature keeps it, so one that is copied, saved or
     # kept without the connection can still be normalized.
@@ -286,8 +285,7 @@ class AbstractFeature(ABC):
     def __getstate__(self) -> dict:
         # A change count means nothing in a copy, and the copied connection ties its
         # features to itself.
-        skip = ("_used", "_bounds", "_limits_seen", "_held", "_inside", "_places")
-        skip += ("_connection",)
+        skip = ("_used", "_bounds", "_limits_seen", "_held", "_places", "_connection")
         return {k: v for k, v in self.__dict__.items() if k not in skip}
 
     def __setstate__(self, state: dict) -> None:
@@ -1193,7 +1191,7 @@ class Weight(AbstractFeature):
         # A learning step ends with the masked weights at 0. Any other write into the
         # weights, such as ``conn.w.fill_(1)``, may have changed them.
         return self.mask is None or bool(
-            self._held and unchanged(self.value, *self._held)
+            self._held and unchanged(self.value, *self._held[:2])
         )
 
     def initialize_value(self) -> torch.Tensor:
@@ -1251,7 +1249,7 @@ class Weight(AbstractFeature):
                 value.data.masked_fill_(self.mask, 0)
             else:
                 self.mask_(self.mask)
-            self._held = value, change_count(value)
+            self._held = value, change_count(value), None  # says nothing of limits
 
     def load_mask(self, mask: Optional[torch.Tensor]) -> None:
         # language=rst
