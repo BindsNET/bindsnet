@@ -229,6 +229,18 @@ first, and then adds a bias:
 A bias of shape :code:`[100, 1000]` has one value per synapse: target neuron :code:`j` gets the sum of column :code:`j` at every
 time step, whether or not a spike arrived. For one value per target neuron, give the bias the shape :code:`[1000]`.
 
+A feature may also change the spikes before they reach the weights. With :code:`ShortTermPlasticity` in the list, synapses
+tire with use and recover; with :code:`tc_facil` above 0 they also strengthen for a short time. The first spike after a rest
+arrives as :code:`U` times the weight:
+
+.. code-block:: python
+
+    from bindsnet.network.topology_features import ShortTermPlasticity
+
+    # Time constants in ms. There are no defaults: synapses differ.
+    tiring = ShortTermPlasticity(name='short_term', U=0.5, tc_rec=800.0, tc_facil=0.0)
+    connection.insert_pipeline(tiring, 0)
+
 How the weights lie between the two layers is set by the connection's :code:`topology`, an object of
 :py:mod:`bindsnet.network.shapes`. The default, :code:`Dense`, has one weight for every pair of neurons. A connection
 with a new geometry is a subclass of :py:class:`bindsnet.network.shapes.base.Topology`; a new computation on each synapse

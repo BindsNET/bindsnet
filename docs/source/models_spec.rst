@@ -332,6 +332,49 @@ The ``MeanField`` feature replaces every spike by the same mean and keeps one we
 pair of neurons: :math:`\langle s_b\rangle \sum_i w_{ij}`. The two are equal when
 :math:`w_{ij} = w_j / n_\text{source}`.
 
+Short-term plasticity
+~~~~~~~~~~~~~~~~~~~~~
+The ``ShortTermPlasticity`` feature makes synapses that tire with use and recover, and that
+strengthen for a short time. It follows Tsodyks, Pawelzik & Markram (1998), *Neural
+Computation* 10:821, eqs. (2.1) to (2.3). Each source neuron has resources :math:`x` and a
+share :math:`u` of them that a spike uses. At rest :math:`x = 1` and :math:`u = 0`. Between
+spikes both return to rest, :math:`x` with ``tc_rec`` and :math:`u` with ``tc_facil``. At a
+spike
+
+.. math::
+
+   u \leftarrow u + U (1 - u), \qquad r = u\,x, \qquad x \leftarrow x - r,
+
+and the spike reaches the weights with the size :math:`r`. With ``tc_facil=0`` this is
+eq. (2) of Tsodyks & Markram (1997), *PNAS* 94:719: for a spike every :math:`\Delta t`, the
+responses follow
+
+.. math::
+
+   E_{n+1} = E_n (1 - U)\, e^{-\Delta t/\tau_\text{rec}}
+   + A\,U (1 - e^{-\Delta t/\tau_\text{rec}}).
+
+* **The weight is** :math:`A`, the response to a spike that uses all resources. The first
+  spike after a rest arrives as :math:`U` times the weight.
+* The papers' third state, resources that were released and are not yet inactive, is left
+  out, as in both equations above. For the values of the 1997 paper (:math:`U` 0.67, 800 ms,
+  inactivation 3 ms) this makes the steady response to regular spikes 0.1 % (1 Hz) to 0.4 %
+  (50 Hz) too large.
+* Other papers let :math:`u` rest at :math:`U` and release with the value before its jump
+  (Maass & Markram 2002, *Neural Networks* 15:155, eqs. (1) to (5)). Every spike then has the
+  same size as here.
+* The decay between spikes is the exact exponential, for every ``dt``.
+* The state is that of the source neuron, one per sample: the synapses of one connection
+  that start at the same neuron are alike. It starts at rest after
+  ``reset_state_variables`` and with another number of samples, and goes on from one run to
+  the next. ``feature.u`` and ``feature.resources`` can be recorded with a ``Monitor``.
+* Learning rules read the plain spikes and traces of the layers. The papers do not say how
+  the two kinds of plasticity meet. ``MCC_learning.Rmax`` warns: eq. (8) of its paper
+  contains what each spike released.
+
+Checked against both equations, and on random spike trains against a loop over single spikes,
+for every connection shape, in ``test/network/test_short_term_plasticity.py``.
+
 Known deviations from the papers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 * ``PostPre`` is not the Diehl & Cook (2015) rule (see the note above). The

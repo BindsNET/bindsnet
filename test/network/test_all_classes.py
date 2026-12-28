@@ -512,6 +512,10 @@ FEATURE_PIPELINES = {
         tf.Degradation("d", _rand(SRC_N, TGT_N), degrade_function=lambda v: v / 2),
     ],
     "MeanField": lambda w: [tf.MeanField(), w],
+    "ShortTermPlasticity": lambda w: [
+        tf.ShortTermPlasticity("s", U=0.5, tc_rec=800.0, tc_facil=50.0),
+        w,
+    ],
     "AdaptationBaseSynapsHistory": lambda w: [
         w,
         tf.AdaptationBaseSynapsHistory("a", _rand(SRC_N, TGT_N), ann_values=_ann()),

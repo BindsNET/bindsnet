@@ -776,6 +776,10 @@ LARGE_PIPELINES = {
         tf.MeanField("f"),
         tf.Bias("b", _uniform(BIG[1])),
     ],
+    "short-term plasticity": lambda n: [
+        tf.ShortTermPlasticity("f", U=0.5, tc_rec=9.0, tc_facil=5.0),
+        _large_weight(learning_rule=M.PostPre, nu=NU),
+    ],
     "one matrix per sample": lambda n: [
         tf.Weight("w", _sparse(n, *BIG), sparse=True, learning_rule=M.PostPre, nu=NU),
         tf.Weight("f", _sparse(*BIG), sparse=True),

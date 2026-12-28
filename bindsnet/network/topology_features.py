@@ -61,7 +61,8 @@ class AbstractFeature(ABC):
     # How this feature folds in the connection's affine pipeline (see
     # :meth:`MulticompartmentConnection.compute`): ``"mul"`` (elementwise multiply,
     # the default), ``"add"`` or ``"sub"`` (elementwise add/subtract of the value
-    # returned by :meth:`compute`).
+    # returned by :meth:`compute`), or ``"spikes"`` (:meth:`compute` returns the spikes
+    # as they are to meet the weights, once per step).
     op = "mul"
 
     # Read once, by :meth:`prime_feature`, which hands them to the learning rule.
@@ -1067,6 +1068,188 @@ class MeanField(AbstractFeature):
         super()._check_supported(topology)
         if isinstance(topology, Mean):
             self._refuse(topology, "this shape already takes the mean of the spikes")
+
+
+class ShortTermPlasticity(AbstractFeature):
+    # language=rst
+    """
+    Synapses that tire with use and recover, and that strengthen for a short time, after
+    `(Tsodyks, Pawelzik & Markram 1998) <https://doi.org/10.1162/089976698300017502>`_,
+    eqs. 2.1 to 2.3, with an inactivation that takes no time (their eq. 3.1). The first
+    without the second, ``tc_facil=0``, is eq. 2 of `(Tsodyks & Markram 1997)
+    <https://doi.org/10.1073/pnas.94.2.719>`_.
+
+    Each source neuron has resources :math:`x`, 1 at rest, and uses the share :math:`u`
+    of them at a spike:
+
+    .. math::
+
+        \\dot u = -\\frac{u}{\\tau_{facil}} + U (1 - u^-)\\, \\delta(t - t_{sp}),
+        \\qquad \\dot x = \\frac{1 - x}{\\tau_{rec}} - u^+ x^-\\, \\delta(t - t_{sp})
+
+    with :math:`u^-, x^-` the values just before a spike and :math:`u^+` the one just
+    after. The spike arrives with the size :math:`u^+ x^-`. So the first one after a rest
+    arrives as ``U`` times the weight: a weight is what a spike would cause that uses all
+    resources (:math:`A_{SE}` of the papers). A model with a ``u`` that rests at ``U`` and
+    releases with the value before its jump (Maass & Markram 2002) gives the same sizes.
+
+    Between spikes the two follow their exponentials exactly, whatever ``dt`` is. They are
+    kept for each sample and each source neuron, so all synapses of a neuron in this
+    connection are alike; for another kind, make another connection. The state is that of
+    the spikes that have arrived. It ends with ``reset_state_variables`` and with another
+    number of samples, not with a run.
+
+    Its place in the pipeline does not matter. What the other features add, such as a
+    ``Bias``, is not scaled. Learning rules still read the layers' own spikes and traces.
+    """
+
+    op = "spikes"
+    is_static = False
+    _rewrites = "keeps state"
+    # What follows from the spikes: ``[batch, *source.shape]``, always in ``float32``.
+    state = ("depleted", "u")
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        U: Union[torch.Tensor, float],
+        tc_rec: Union[torch.Tensor, float],
+        tc_facil: Union[torch.Tensor, float],
+    ) -> None:
+        # language=rst
+        """
+        Every parameter is one number, or a tensor in the shape of the source layer. None
+        has a default, for they differ from synapse to synapse: 0.5, 800 and 0 for one that
+        tires, 0.03, 130 and 530 for one that strengthens (Fig. 1 of the 1998 paper).
+
+        :param name: Name of the feature.
+        :param U: Share of the resources that the first spike uses, above 0 and up to 1.
+        :param tc_rec: Time constant of the recovery of the resources, in ms; 0 for
+            resources that are always full.
+        :param tc_facil: Time constant of the decay of ``u``, in ms; 0 for no
+            strengthening.
+        """
+        U, self.tc_rec, self.tc_facil = (
+            _read_tensor(key, given, dtype=torch.float32).detach().clone()
+            for key, given in (("U", U), ("tc_rec", tc_rec), ("tc_facil", tc_facil))
+        )
+        if not ((U > 0) & (U <= 1)).all():
+            raise ValueError(f"feature {name!r}: U takes numbers above 0 and up to 1")
+        for key in ("tc_rec", "tc_facil"):
+            if not (getattr(self, key) >= 0).all():
+                raise ValueError(f"feature {name!r}: {key} takes numbers of 0 or more")
+        super().__init__(name=name, value=U, range=[0.0, 1.0])
+
+    @property
+    def resources(self) -> torch.Tensor:
+        # language=rst
+        """
+        :math:`x`, the share of the resources that is ready, ``[batch, *source.shape]``.
+        """
+        return 1 - self.depleted
+
+    def compute(self, s) -> torch.Tensor:
+        # language=rst
+        """
+        The spikes of one step as they arrive, ``[batch, *source.shape]``. Activity that is
+        not 0 or 1 counts as one spike of that size.
+        """
+        if s.shape != self.depleted.shape:
+            s = self._in_source_form(s)
+        keep_x, keep_u = self._factors()
+        fired = s if s.dtype == torch.bool else s != 0
+        u = self.value.float() * fired  # the jump of a ``u`` of 0
+        released = u
+        if keep_u is not None:
+            before = self.u * keep_u
+            u = before + u * (1 - before)
+            released = u * fired
+        # The share that is used up is kept, and not what is left: it only decays, and
+        # small numbers have more digits than those close to 1.
+        depleted = self.depleted * keep_x
+        released = released * (1 - depleted)
+        # New tensors, so that a run in inference mode can be followed by one outside.
+        self.depleted, self.u = depleted + released, u
+        return released if s.dtype == torch.bool else released * s
+
+    def _in_source_form(self, s) -> torch.Tensor:
+        shape = self.depleted.shape[1:]
+        if s.dim() < 2 or s.shape[1:].numel() != shape.numel():
+            raise ValueError(
+                f"feature {self.name!r}: activity of shape {tuple(s.shape)} from a source "
+                f"layer of shape {tuple(shape)}"
+            )
+        if len(s) != len(self.depleted):
+            self._rest(len(s), shape)
+        return s.reshape(len(s), *shape)
+
+    def _factors(self) -> tuple:
+        # exp(-dt / tc) for x and for u, None for a ``u`` that is gone within a step.
+        # Worked out on the CPU, so that every device takes the same numbers.
+        dt, constants = self.connection.dt, (self.tc_rec, self.tc_facil)
+        if dt is None:
+            raise RuntimeError(
+                f"feature {self.name!r} needs the time step: add the connection to a "
+                "Network, or set connection.dt"
+            )
+        held = self._held
+        if (
+            held is None
+            or held[0] != dt
+            or not all(unchanged(tc, *was) for tc, was in zip(constants, held[1]))
+        ):
+            rec, facil = (torch.exp(-float(dt) / tc.double().cpu()) for tc in constants)
+            device = self.value.device
+            factors = (
+                rec.float().to(device),
+                facil.float().to(device) if facil.any() else None,
+            )
+            self._held = held = (
+                dt,
+                [(tc, change_count(tc)) for tc in constants],
+                factors,
+            )
+        return held[2]
+
+    def _rest(self, batch_size: int, shape: tuple) -> None:
+        self.depleted, self.u = (
+            torch.zeros(batch_size, *shape, device=self.value.device) for _ in range(2)
+        )
+
+    def reset_state_variables(self) -> None:
+        super().reset_state_variables()
+        self._rest(len(self.depleted), self.depleted.shape[1:])
+
+    def prime_feature(self, connection, device, **kwargs) -> None:
+        placed = connection is self.connection
+        super().prime_feature(connection, device, **kwargs)
+        if not placed:
+            self.tc_rec, self.tc_facil = (
+                tc.to(self.value.device) for tc in (self.tc_rec, self.tc_facil)
+            )
+            self._rest(1, connection.source.shape)
+
+    def _check_shape(self, topology) -> None:
+        shape = tuple(topology.source.shape)
+        for key, x in (
+            ("U", self.value),
+            ("tc_rec", self.tc_rec),
+            ("tc_facil", self.tc_facil),
+        ):
+            if x.dim() and tuple(x.shape) != shape:
+                raise ValueError(
+                    f"feature {self.name!r}: {key} of shape {tuple(x.shape)} is neither "
+                    f"one number nor one per source neuron, {shape}"
+                )
+
+    # Saved in the state_dict by MulticompartmentConnection (``feature.<name>.<key>``).
+    def extra_state_tensors(self) -> dict:
+        return {k: getattr(self, k) for k in ("tc_rec", "tc_facil", *self.state)}
+
+    def load_extra_state_tensors(self, tensors: dict) -> None:
+        for key, x in tensors.items():
+            setattr(self, key, x.detach().clone().to(getattr(self, key)))
 
 
 class Weight(AbstractFeature):

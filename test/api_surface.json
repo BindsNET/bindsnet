@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "ConductanceNodes, eqs. (1) and (2) of Diehl & Cook 2015, and the option conductance of the three models that use them; Nodes.splits_input for the layers that need excitation and inhibition apart",
-  "date": "2026-12-25",
-  "commit": "1f0ad60",
+  "reason": "short-term plasticity for multicompartment connections: the new feature ShortTermPlasticity",
+  "date": "2026-12-28",
+  "commit": "7d91272",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -176,6 +176,11 @@
    "date": "2026-12-25",
    "commit": "1f0ad60",
    "reason": "ConductanceNodes, eqs. (1) and (2) of Diehl & Cook 2015, and the option conductance of the three models that use them; Nodes.splits_input for the layers that need excitation and inhibition apart"
+  },
+  {
+   "date": "2026-12-28",
+   "commit": "7d91272",
+   "reason": "short-term plasticity for multicompartment connections: the new feature ShortTermPlasticity"
   }
  ],
  "surface": {
@@ -695,6 +700,12 @@
   "bindsnet.network.topology_features.Probability.compute": "(self, s)",
   "bindsnet.network.topology_features.Probability.initialize_value": "(self)",
   "bindsnet.network.topology_features.Probability.sparse_bernoulli": "(self)",
+  "bindsnet.network.topology_features.ShortTermPlasticity": "(name, *, U, tc_rec, tc_facil)",
+  "bindsnet.network.topology_features.ShortTermPlasticity.compute": "(self, s)",
+  "bindsnet.network.topology_features.ShortTermPlasticity.extra_state_tensors": "(self)",
+  "bindsnet.network.topology_features.ShortTermPlasticity.load_extra_state_tensors": "(self, tensors)",
+  "bindsnet.network.topology_features.ShortTermPlasticity.prime_feature": "(self, connection, device, **kwargs)",
+  "bindsnet.network.topology_features.ShortTermPlasticity.reset_state_variables": "(self)",
   "bindsnet.network.topology_features.Updating": "(name, parent_feature)",
   "bindsnet.network.topology_features.Updating.compute": "(self, s)",
   "bindsnet.network.topology_features.Weight": "(name, value=None, value_dtype=torch.float32, range=None, norm=None, norm_frequency='sample', learning_rule=None, nu=None, reduction=None, enforce_polarity=False, decay=0.0, sparse=False, batch_size=1, mask=None, **kwargs)",

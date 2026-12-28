@@ -89,7 +89,13 @@ from bindsnet.network.topology import (
     MCC_Conv3dConnection,
     MulticompartmentConnection,
 )
-from bindsnet.network.topology_features import Bias, Mask, MeanField, Weight
+from bindsnet.network.topology_features import (
+    Bias,
+    Mask,
+    MeanField,
+    ShortTermPlasticity,
+    Weight,
+)
 
 
 def _dense_net(rule, batch_size=1, n_in=40, n_out=25, dt=1.0, seed=0, **kwargs):
@@ -1033,6 +1039,10 @@ def _features(name, shape, batch):
         return [Weight("w", value()), Bias("b", torch.tensor(0.1))]
     if name == "offset per sample":
         return [Weight("w", value()), Bias("b", value(batch))]
+    if name.endswith("short-term"):
+        front = [ShortTermPlasticity("s", U=0.6, tc_rec=20.0, tc_facil=5.0)]
+        front += [MeanField()] if name.startswith("mean") else []
+        return [*front, Weight("w", value())]
     mean = [MeanField()] if name.startswith("mean") else []
     offset = [Bias("b", value())] if name.endswith("offset") else []
     return [*mean, Weight("w", value()), *offset, Mask("m", value() > 0)]
@@ -1046,6 +1056,7 @@ def _features(name, shape, batch):
         *((Dense, n) for n in ("weight", "offset", "number", "sparse")),
         *((Dense, n) for n in ("weight per sample", "offset per sample")),
         *((Dense, n) for n in ("mean", "mean and offset")),
+        *((Dense, n) for n in ("short-term", "mean, short-term")),
         *((Mean, n) for n in ("weight", "offset", "weight per sample")),
         pytest.param(lambda: Mean(shared=True), "offset", id="one mean-offset"),
     ],

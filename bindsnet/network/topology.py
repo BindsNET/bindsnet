@@ -336,6 +336,8 @@ class AbstractMulticompartmentConnection(ABC, Module):
         feature that a step changes, by learning or by ``decay``, has one place, or it
         would change more than once per step.
         """
+        from ..learning.MCC_learning import Rmax
+
         per_target = None
         for i, f in enumerate(self.pipeline):
             how = getattr(f, "_rewrites", None)
@@ -356,6 +358,14 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 raise ValueError(
                     f"sub-feature {f.name!r}: its parent feature {parent.name!r} "
                     "must be in the same pipeline"
+                )
+        rules = [type(getattr(f, "learning_rule", None)) for f in self.pipeline]
+        for f in self.pipeline:
+            if Rmax in rules and getattr(f, "op", None) == "spikes":
+                warnings.warn(
+                    f"feature {f.name!r}: Rmax reads the plain spikes, and eq. 8 of "
+                    "Vasilaki et al. 2009 asks for what each spike released, which this "
+                    "feature changes. The rule no longer follows the reward gradient"
                 )
 
     @abstractmethod
@@ -451,7 +461,8 @@ class AbstractMulticompartmentConnection(ABC, Module):
             if isinstance(value, torch.Tensor):
                 _write_data(value, fn(value.data))
                 self.device = value.device
-            _move_tensors(feature, fn, skip=("value",))
+            keep = hasattr(feature, "state")  # which stands still in half precision
+            _move_tensors(feature, fn, skip=("value",), keep_type=keep)
             bounds = getattr(feature, "range", None)
             if bounds is not None:
                 feature.range = [
@@ -739,6 +750,7 @@ class _Fold:
         "offset",  # offset per target from values per weight, added to the output
         "averaged",  # whether the spikes of a sample are replaced by their mean
         "deferred",  # called after the output is computed
+        "on_spikes",  # the features that change the spikes before they meet ``a``
         # (feature, value, change count) of the constant features. The count is None for
         # what is not a tensor, and where ``a`` is the value itself.
         "made_from",
@@ -1143,7 +1155,9 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             extras = {}
             for name, now in getattr(f, "extra_state_tensors", dict)().items():
                 t = take(f"{key}.{name}")
-                if t is not None and t.shape != now.shape:
+                # A state may be that of another number of samples.
+                first = name in getattr(f, "state", ())
+                if t is not None and t.shape[first:] != now.shape[first:]:
                     error_msgs.append(
                         f"size mismatch for {key}.{name}: the checkpoint has shape "
                         f"{tuple(t.shape)}, the current one {tuple(now.shape)}."
@@ -1365,6 +1379,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         fold = self._fold_cache
         if fold is None or not fold.fresh(self.pipeline):
             fold = self._fold(s.flatten(1))
+        for f in fold.on_spikes:
+            s = f.compute(s)
         out = self._output(s, fold)
         for fn in fold.deferred:
             fn()
@@ -1395,9 +1411,13 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         """
         topology, shape = self.topology, self.topology.param_shape
         a = b = bias = None  # A and B of compute(), and an offset given per target
-        deferred, made_from, constant = (), [], True
+        deferred, on_spikes, made_from, constant = (), (), [], True
         averaged = may_learn = large = False
         for f in self.pipeline:
+            op = getattr(f, "op", "mul")
+            if op == "spikes":  # has no part in ``a``, so it does not make it stale
+                on_spikes += (f,)
+                continue
             factor = f.compute(s)
             # Side effects of a step (weight normalization at every time step) run
             # after the output is computed.
@@ -1415,7 +1435,6 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 may_learn = may_learn or getattr(f, "_may_learn", lambda: True)()
             else:
                 constant = False
-            op = getattr(f, "op", "mul")
             averaged = averaged or op == "mean"
             if factor is None:  # sub-features only have side effects
                 continue
@@ -1480,8 +1499,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             # One weight and nothing else: ``a`` is its own tensor, which shows a change
             # in place by itself.
             made_from = [(*made_from[0][:2], None)]
-            if len(self.pipeline) == 1:
-                may_learn = not self.pipeline[0].value_only
+            if len(self.pipeline) == 1 + len(on_spikes):
+                may_learn = not made_from[0][0].value_only
         elif any(n is None and isinstance(v, torch.Tensor) for _, v, n in made_from):
             # Made in inference mode: torch does not count its changes, so nothing would
             # show that the result is out of date.
@@ -1498,7 +1517,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         fold.pipeline = self.pipeline[:]  # a list or a tuple, as it was given
         fold.a, fold.bias, fold.offset, fold.averaged = a, bias, offset, averaged
         fold.deferred, fold.made_from, fold.may_learn = deferred, made_from, may_learn
-        fold.masked = masked
+        fold.on_spikes, fold.masked = on_spikes, masked
         self.__dict__["_fold_cache"] = fold if constant else None
         return fold
 
@@ -1516,7 +1535,14 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         :param s: Incoming spikes, shape ``[batch, *source.shape]``.
         """
         name = "s_w" if self._old_habits else "out_w"
-        new = s if self._old_habits else self.compute(s)
+        if self._old_habits:
+            new, fold = s, self._fold_cache
+            if fold is None or not fold.fresh(self.pipeline):
+                fold = self._fold(s.flatten(1))
+            for f in fold.on_spikes:
+                new = f.compute(new)
+        else:
+            new = self.compute(s)
         past = getattr(self, name)
         if past is None or past.size(0) != s.size(0):
             past = torch.zeros(
@@ -1531,9 +1557,6 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         if not self._old_habits:
             return past
 
-        fold = self._fold_cache
-        if fold is None or not fold.fresh(self.pipeline):
-            fold = self._fold(s.flatten(1))
         if fold.offset is None and fold.a.dim() == len(self.topology.param_shape):
             out = self._output(past.flatten(0, 1), fold).unflatten(0, past.shape[:2])
         else:  # weights or offsets that may differ per sample

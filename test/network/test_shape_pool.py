@@ -378,6 +378,9 @@ def _features():
         "Probability": lambda: tf.Probability("p", torch.ones(3, 3)),
         "Intensity": lambda: tf.Intensity("i", torch.ones(3, 3)),
         "MeanField": lambda: tf.MeanField(),
+        "ShortTermPlasticity": lambda: tf.ShortTermPlasticity(
+            "s", U=0.5, tc_rec=800.0, tc_facil=0.0
+        ),
         "Normalization": lambda: tf.Normalization("n", w()),
         "Updating": lambda: tf.Updating("u", w()),
     }
