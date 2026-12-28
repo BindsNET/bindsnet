@@ -62,7 +62,7 @@ class AbstractFeature(ABC):
     # :meth:`MulticompartmentConnection.compute`): ``"mul"`` (elementwise multiply,
     # the default), ``"add"`` or ``"sub"`` (elementwise add/subtract of the value
     # returned by :meth:`compute`), or ``"spikes"`` (:meth:`compute` returns the spikes
-    # as they are to meet the weights, once per step).
+    # as they are to meet the weights, once per step; ``defer`` is not read).
     op = "mul"
 
     # Read once, by :meth:`prime_feature`, which hands them to the learning rule.
@@ -98,6 +98,9 @@ class AbstractFeature(ABC):
     _used = None  # see normalize
     _held = None  # see Weight.compute
     _places = None  # see stored
+    # Those of ``extra_state_tensors`` that hold one state per sample. They may be loaded
+    # for another number of samples; a feature that has some keeps the type of its tensors.
+    _per_sample = ()
     # The shape of its connection. A feature keeps it, so one that is copied, saved or
     # kept without the connection can still be normalized.
     _shape = Dense()
@@ -497,7 +500,9 @@ class AbstractFeature(ABC):
         Return this feature's ``[source.n, target.n]`` value, given pre-synaptic
         spikes ``s`` of shape ``[batch, source.n]``. How the value folds into the
         connection is set by :attr:`op` -- a multiplicative factor (``"mul"``, the
-        default), or an additive/subtractive offset (``"add"``/``"sub"``).
+        default), or an additive/subtractive offset (``"add"``/``"sub"``). With
+        ``"spikes"`` it is given the spikes in the form the connection was, and returns
+        what is to meet the weights in their place.
         """
         pass
 
@@ -1075,8 +1080,8 @@ class ShortTermPlasticity(AbstractFeature):
     """
     Synapses that tire with use and recover, and that strengthen for a short time, after
     `(Tsodyks, Pawelzik & Markram 1998) <https://doi.org/10.1162/089976698300017502>`_,
-    eqs. 2.1 to 2.3, with an inactivation that takes no time (their eq. 3.1). The first
-    without the second, ``tc_facil=0``, is eq. 2 of `(Tsodyks & Markram 1997)
+    eqs. 2.1 to 2.3, with an inactivation that takes no time. The first without the second,
+    ``tc_facil=0``, is eq. 2 of `(Tsodyks & Markram 1997)
     <https://doi.org/10.1073/pnas.94.2.719>`_.
 
     Each source neuron has resources :math:`x`, 1 at rest, and uses the share :math:`u`
@@ -1093,21 +1098,20 @@ class ShortTermPlasticity(AbstractFeature):
     resources (:math:`A_{SE}` of the papers). A model with a ``u`` that rests at ``U`` and
     releases with the value before its jump (Maass & Markram 2002) gives the same sizes.
 
-    Between spikes the two follow their exponentials exactly, whatever ``dt`` is. They are
-    kept for each sample and each source neuron, so all synapses of a neuron in this
-    connection are alike; for another kind, make another connection. The state is that of
-    the spikes that have arrived. It ends with ``reset_state_variables`` and with another
-    number of samples, not with a run.
+    Between spikes the two follow their exponentials, up to the rounding of ``float32``,
+    whatever ``dt`` is. They are kept for each sample and each source neuron, so all
+    synapses of a neuron in this connection are alike; for another kind, make another
+    connection. The state is that of the spikes that have arrived. It ends with
+    ``reset_state_variables`` and with another number of samples, not with a run.
 
-    Its place in the pipeline does not matter. What the other features add, such as a
-    ``Bias``, is not scaled. Learning rules still read the layers' own spikes and traces.
+    Its place in the pipeline does not matter, and two of them multiply. What the other
+    features add, such as a ``Bias``, is not scaled. Learning rules still read the layers'
+    own spikes and traces.
     """
 
     op = "spikes"
-    is_static = False
     _rewrites = "keeps state"
-    # What follows from the spikes: ``[batch, *source.shape]``, always in ``float32``.
-    state = ("depleted", "u")
+    _per_sample = ("depleted", "u")  # ``[batch, *source.shape]``, always in ``float32``
 
     def __init__(
         self,
@@ -1130,16 +1134,27 @@ class ShortTermPlasticity(AbstractFeature):
         :param tc_facil: Time constant of the decay of ``u``, in ms; 0 for no
             strengthening.
         """
-        U, self.tc_rec, self.tc_facil = (
+        self.name = name
+        self.value, self.tc_rec, self.tc_facil = (
             _read_tensor(key, given, dtype=torch.float32).detach().clone()
             for key, given in (("U", U), ("tc_rec", tc_rec), ("tc_facil", tc_facil))
         )
-        if not ((U > 0) & (U <= 1)).all():
-            raise ValueError(f"feature {name!r}: U takes numbers above 0 and up to 1")
-        for key in ("tc_rec", "tc_facil"):
-            if not (getattr(self, key) >= 0).all():
-                raise ValueError(f"feature {name!r}: {key} takes numbers of 0 or more")
-        super().__init__(name=name, value=U, range=[0.0, 1.0])
+        self._check_values()
+        super().__init__(name=name, value=self.value, range=[0.0, 1.0])
+
+    @property
+    def U(self) -> torch.Tensor:
+        # language=rst
+        """
+        :math:`U`, the :attr:`value` of this feature. Like ``tc_rec`` and ``tc_facil`` it may
+        be set at any time.
+        """
+        return self.value
+
+    @U.setter
+    def U(self, U: Union[torch.Tensor, float]) -> None:
+        now = self.value
+        self.value = _read_tensor("U", U, dtype=now.dtype, device=now.device).clone()
 
     @property
     def resources(self) -> torch.Tensor:
@@ -1157,18 +1172,18 @@ class ShortTermPlasticity(AbstractFeature):
         """
         if s.shape != self.depleted.shape:
             s = self._in_source_form(s)
-        keep_x, keep_u = self._factors()
+        lost_x, lost_u = self._lost()
         spikes = s.dtype == torch.bool
         fired = (s if spikes else s != 0).float()  # once: a bool is slow to multiply
         u = self.value.float() * fired  # the jump of a ``u`` of 0
         released = u
-        if keep_u is not None:
-            before = self.u * keep_u
+        if lost_u is not None:
+            before = torch.addcmul(self.u, self.u, lost_u, value=-1)
             u = before + u * (1 - before)
             released = u * fired
         # The share that is used up is kept, and not what is left: it only decays, and
         # small numbers have more digits than those close to 1.
-        depleted = self.depleted * keep_x
+        depleted = torch.addcmul(self.depleted, self.depleted, lost_x, value=-1)
         released = released * (1 - depleted)
         # New tensors, so that a run in inference mode can be followed by one outside.
         self.depleted, self.u = depleted + released, u
@@ -1185,32 +1200,37 @@ class ShortTermPlasticity(AbstractFeature):
             self._rest(len(s), shape)
         return s.reshape(len(s), *shape)
 
-    def _factors(self) -> tuple:
-        # exp(-dt / tc) for x and for u, None for a ``u`` that is gone within a step.
-        # Worked out on the CPU, so that every device takes the same numbers.
-        dt, constants = self.connection.dt, (self.tc_rec, self.tc_facil)
+    def _lost(self) -> tuple:
+        # The share of the missing resources and of ``u`` that a step takes away,
+        # 1 - exp(-dt / tc); None for a ``u`` that is gone within a step. A product with
+        # exp(-dt / tc) would be off by up to 3e-8 to the same side at every step, which
+        # adds up when ``dt`` is small. Worked out on the CPU, so that every device takes
+        # the same numbers.
+        dt, held = self.connection.dt, self._held
         if dt is None:
             raise RuntimeError(
                 f"feature {self.name!r} needs the time step: add the connection to a "
                 "Network, or set connection.dt"
             )
-        held = self._held
+        now = self.value, self.tc_rec, self.tc_facil
         if (
             held is None
             or held[0] != dt
-            or not all(unchanged(tc, *was) for tc, was in zip(constants, held[1]))
+            or not all(unchanged(x, *was) for x, was in zip(now, held[1]))
         ):
-            rec, facil = (torch.exp(-float(dt) / tc.double().cpu()) for tc in constants)
             device = self.value.device
-            factors = (
-                rec.float().to(device),
-                facil.float().to(device) if facil.any() else None,
+            for key in ("tc_rec", "tc_facil"):  # which may have been set to a number
+                given = getattr(self, key)
+                x = _read_tensor(key, given, dtype=torch.float32, device=device)
+                setattr(self, key, x)
+            self._check_values()
+            self._check_shape(self.connection.topology)
+            now = self.value, self.tc_rec, self.tc_facil
+            rec, facil = (
+                -torch.expm1(-float(dt) / tc.double().cpu()).float() for tc in now[1:]
             )
-            self._held = held = (
-                dt,
-                [(tc, change_count(tc)) for tc in constants],
-                factors,
-            )
+            lost = rec.to(device), None if (facil == 1).all() else facil.to(device)
+            self._held = held = dt, [(x, change_count(x)) for x in now], lost
         return held[2]
 
     def _rest(self, batch_size: int, shape: tuple) -> None:
@@ -1223,13 +1243,22 @@ class ShortTermPlasticity(AbstractFeature):
         self._rest(len(self.depleted), self.depleted.shape[1:])
 
     def prime_feature(self, connection, device, **kwargs) -> None:
-        placed = connection is self.connection
         super().prime_feature(connection, device, **kwargs)
-        if not placed:
-            self.tc_rec, self.tc_facil = (
-                tc.to(self.value.device) for tc in (self.tc_rec, self.tc_facil)
+        # Also for one that was in a connection before, perhaps on another device.
+        self.value.data = self.value.data.to(device)
+        self.tc_rec, self.tc_facil = self.tc_rec.to(device), self.tc_facil.to(device)
+        self._rest(1, connection.source.shape)
+
+    def _check_values(self) -> None:
+        if not ((self.value > 0) & (self.value <= 1)).all():
+            raise ValueError(
+                f"feature {self.name!r}: U takes numbers above 0 and up to 1"
             )
-            self._rest(1, connection.source.shape)
+        for key in ("tc_rec", "tc_facil"):
+            if not (getattr(self, key) >= 0).all():
+                raise ValueError(
+                    f"feature {self.name!r}: {key} takes numbers of 0 or more"
+                )
 
     def _check_shape(self, topology) -> None:
         shape = tuple(topology.source.shape)
@@ -1246,7 +1275,7 @@ class ShortTermPlasticity(AbstractFeature):
 
     # Saved in the state_dict by MulticompartmentConnection (``feature.<name>.<key>``).
     def extra_state_tensors(self) -> dict:
-        return {k: getattr(self, k) for k in ("tc_rec", "tc_facil", *self.state)}
+        return {k: getattr(self, k) for k in ("tc_rec", "tc_facil", *self._per_sample)}
 
     def load_extra_state_tensors(self, tensors: dict) -> None:
         for key, x in tensors.items():

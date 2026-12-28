@@ -169,3 +169,8 @@ parameters|default|description
 --fcycle |100| number of episodes per save file
 --gpu |True| Utilize cuda
 --herrs |0| number of distraction dots
+
+***
+## Short-term plasticity example
+*/examples/short_term/*  
+```python response_against_rate.py```: the steady response of a synapse that tires and of one that strengthens for a short time, against the rate of regular spikes, beside the values of the equations (Tsodyks, Pawelzik & Markram 1998, https://doi.org/10.1162/089976698300017502). It runs in a few seconds. `--plot figure.png` draws the two curves.

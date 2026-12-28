@@ -147,13 +147,13 @@ def test_the_steady_response_against_the_rate():
     )
     last = step(conn, spikes)[-1].flatten()
     e = torch.exp(-torch.tensor(gaps, dtype=torch.float64) / 800)
-    close(last, 250 * 0.67 * (1 - e) / (1 - 0.33 * e), atol=0, rtol=5e-5)
+    close(last, 250 * 0.67 * (1 - e) / (1 - 0.33 * e), atol=0, rtol=1e-5)
     assert last[-1].item() == pytest.approx(250 / (100 * 0.8), rel=0.02)
 
 
 def test_recovery_after_a_pause():
     """After a burst the missing resources return along one exponential, and with them the
-    response. (Over 1,200 steps the rounding of the factor in ``float32`` adds up to 1e-5.)
+    response.
 
     Caught: recovery only in steps with a spike; twice the time constant.
     """
@@ -166,10 +166,31 @@ def test_recovery_after_a_pause():
     for pause in (400, 800, 1200):
         assert not step(conn, silence).any()
         left = 1 - missing * math.exp(-pause / 800)
-        assert feature.resources.item() == pytest.approx(left, abs=2e-5)
+        assert feature.resources.item() == pytest.approx(left, abs=5e-6)
     answer = conn.compute(torch.ones(1, 1, dtype=torch.bool)).item()
     left = 1 - missing * math.exp(-1201 / 800)
-    assert answer == pytest.approx(0.67 * left, abs=2e-5)
+    assert answer == pytest.approx(0.67 * left, abs=5e-6)
+
+
+def test_small_time_steps():
+    """After 10,000 steps of 0.01 ms, one time constant, both states are what one
+    exponential gives.
+
+    Caught: a product with ``exp(-dt / tc)`` at each step, which ``float32`` rounds to the
+    same side every time.
+    """
+    conn = connect(
+        stp(U=0.9, tc_rec=100.0, tc_facil=100.0),
+        tf.Weight("w", torch.ones(1, 1)),
+        dt=0.01,
+    )
+    feature = conn.pipeline[0]
+    conn.compute(torch.ones(1, 1, dtype=torch.bool))
+    silence = torch.zeros(1, 1, dtype=torch.bool)
+    for _ in range(10_000):
+        conn.compute(silence)
+    for state in (feature.depleted, feature.u):
+        assert state.item() == pytest.approx(0.9 * math.exp(-1), rel=2e-5)
 
 
 def test_facilitation():
@@ -188,7 +209,7 @@ def test_facilitation():
     e = math.exp(-50 / tc)
     assert responses[0].item() == pytest.approx(U, abs=1e-7)
     close(responses[1:], responses[:-1] * (1 - U) * e + U, atol=1e-6)
-    assert responses[-1].item() == pytest.approx(U / (1 - (1 - U) * e), abs=1e-6)
+    assert responses[-1].item() == pytest.approx(U / (1 - (1 - U) * e), rel=1e-5)
 
     gaps = [500, 200, 100, 65, 45, 30, 20, 10, 5]
     spikes = torch.cat([regular(g, 5001) for g in gaps], 1)
@@ -310,6 +331,7 @@ W = torch.rand(6, 4, generator=torch.Generator().manual_seed(5)) - 0.3
 )
 def test_other_forms_of_dense_weights(features, weights, options):
     """Caught: the plain spikes given to the shape."""
+    options = dict(options)
     sparse = options.pop("sparse", False)
     conn = connect(
         stp(**BOTH),
@@ -496,10 +518,12 @@ def test_activity_in_another_form(form):
 
 
 def test_a_change_between_two_steps_counts():
-    """U, the time constants and ``dt`` may change while a network runs, in place or by a
-    new tensor. After a run, a write through ``.data`` counts too, as for weights.
+    """U, the time constants and ``dt`` may change while a network runs, in place, by a new
+    tensor or by a number. After a run, a write through ``.data`` counts too, as for
+    weights. What would be refused at the start is refused here.
 
-    Caught: the factors worked out once and kept.
+    Caught: the factors worked out once and kept; ``feature.U = 0.9`` without effect; each
+    check left out.
     """
     spikes = random_spikes(20, 2, SOURCE, p=0.4)
     conn = connect(
@@ -516,7 +540,7 @@ def test_a_change_between_two_steps_counts():
 
     check()
     for name, write in {
-        "U": lambda: feature.value.fill_(0.9),
+        "U": lambda: feature.U.fill_(0.9),
         "tc_rec": lambda: feature.tc_rec.mul_(0).add_(300.0),
         "tc_facil": lambda: setattr(feature, "tc_facil", torch.tensor(0.0)),
         "dt": lambda: setattr(conn, "dt", 0.25),
@@ -524,10 +548,31 @@ def test_a_change_between_two_steps_counts():
         write()
         last[name] = {"U": 0.9, "tc_rec": 300.0, "tc_facil": 0.0, "dt": 0.25}[name]
         check()
-    feature.value.data.fill_(0.2)
+    for name in ("U", "tc_rec", "tc_facil"):
+        setattr(feature, name, 0.7)
+        last[name] = 0.7
+        check()
+    feature.tc_rec.data.fill_(20.0)
     conn.normalize()  # as each run ends
-    last["U"] = 0.2
+    last["tc_rec"] = 20.0
     check()
+
+    s = spikes[0]
+    for name, wrong, message in (
+        ("U", 3.0, "U.*above 0 and up to 1"),
+        ("tc_rec", -5.0, "tc_rec.*0 or more"),
+        ("tc_facil", torch.ones(3), r"tc_facil of shape \(3,\)"),
+    ):
+        before = getattr(feature, name)
+        setattr(feature, name, wrong)
+        with pytest.raises(ValueError, match=message):
+            conn.compute(s)
+        setattr(feature, name, before)
+    file = conn.state_dict()
+    file["feature.stp"] = torch.tensor(3.0)
+    conn.load_state_dict(file)
+    with pytest.raises(ValueError, match="U.*above 0 and up to 1"):
+        conn.compute(s)
 
 
 def test_a_connection_without_a_time_step():
@@ -645,11 +690,36 @@ def test_files_that_do_not_fit():
     close(step(conn, spikes), step(three, spikes), atol=0, rtol=0)
 
 
+def test_a_feature_of_a_user_with_a_state_of_its_own():
+    """A name like ``state`` on a feature is the user's: its tensors change their type, are
+    saved and are loaded as before.
+
+    Caught: ``feature.state`` read by the connection.
+    """
+
+    class Own(tf.Intensity):
+        def __init__(self):
+            super().__init__("own", torch.ones(1, 1))
+            self.state = torch.rand(3, 2)
+
+        def extra_state_tensors(self):
+            return {"state": self.state}
+
+        def load_extra_state_tensors(self, tensors):
+            self.state = tensors["state"].clone()
+
+    conn, other = (connect(Own(), tf.Weight("w", torch.ones(1, 1))) for _ in range(2))
+    other.load_state_dict(conn.state_dict())
+    assert torch.equal(other.pipeline[0].state, conn.pipeline[0].state)
+    assert conn.half().pipeline[0].state.dtype == torch.float16
+
+
 @needs_gpu
 def test_on_a_graphics_card():
     """Moved halfway, a network goes on; a feature that is added there works there.
 
-    Caught: a state or a factor left on the processor.
+    Caught: a state or a factor left on the processor; a feature that was out of the
+    connection during the move and stayed there.
     """
     spikes = random_spikes(60, 2, SOURCE, p=0.3)
     first, second = spikes.split(30)
@@ -669,6 +739,12 @@ def test_on_a_graphics_card():
     conn.remove_pipeline(conn.pipeline[0])
     conn.append_pipeline(stp(**PER_NEURON))
     close(arrived(net, spikes.cuda()), torch.cat(parts), atol=2e-5)
+    feature = conn.pipeline[1]
+    conn.remove_pipeline(feature)
+    net.to("cpu")
+    conn.append_pipeline(feature)
+    net.reset_state_variables()
+    close(arrived(net, spikes), torch.cat(parts), atol=2e-5)
 
 
 @pytest.mark.parametrize("kind", [torch.float64, torch.float16, torch.bfloat16])
@@ -716,9 +792,9 @@ def test_steps_in_and_out_of_inference_mode():
     assert torch.equal(torch.cat(parts), plain)
 
 
-def test_a_gradient_passes_through_the_state():
-    """Analog activity gets the gradient that finite differences give, also through what an
-    earlier step has used up. (Whether there was a spike has none.)
+def test_a_gradient_reaches_the_activity():
+    """The size of analog activity gets the released share times the weight as its gradient.
+    (Whether there was a spike has none, so none passes through the state.)
 
     Caught: a step without a gradient; the size used up as if it were resources.
     """
@@ -779,11 +855,15 @@ def test_rules_read_the_spikes_and_not_the_released_amount(rule):
 
 @pytest.mark.parametrize("last", [True, False])
 def test_rmax_warns(last):
-    """Eq. 8 of Vasilaki et al. holds the derivative of the voltage by the weight, which is
-    the released amount. The rule reads the plain spikes, and says so.
+    """Eq. 8 of Vasilaki et al. holds the derivative of the voltage by the weight. With this
+    feature it is in proportion to the released amount, which the rule does not read.
 
-    Caught: no warning when the feature comes first; one for ``PostPre``.
+    Caught: no warning when the feature comes first, or for a subclass; one for ``PostPre``.
     """
+
+    class Mine(M.Rmax):
+        pass
+
     source = Input(n=3, traces=True, traces_additive=True, tc_trace=10.0)
     target = SRM0Nodes(n=2, tc_decay=10.0)
     pipeline = [tf.Weight("w", torch.rand(3, 2), learning_rule=M.Rmax, nu=0.1)]
@@ -791,13 +871,16 @@ def test_rmax_warns(last):
         warnings.simplefilter("error")
         conn = T.MulticompartmentConnection(source, target, "cpu", pipeline)
         connect(stp(**BOTH), tf.Weight("w", torch.rand(1, 1), learning_rule=M.PostPre))
-    message = "'stp': Rmax.*Vasilaki.*released"
+    message = "'stp': Rmax.*released"
     with pytest.warns(UserWarning, match=message):
         conn.insert_pipeline(stp(**BOTH), last)
     pipeline = [tf.Weight("w", torch.rand(3, 2), learning_rule=M.Rmax, nu=0.1)]
     pipeline.insert(last, stp(**BOTH))
     with pytest.warns(UserWarning, match=message):
         T.MulticompartmentConnection(source, target, "cpu", pipeline)
+    pipeline = [tf.Weight("w", torch.rand(3, 2), learning_rule=Mine, nu=0.1)]
+    with pytest.warns(UserWarning, match=message):
+        T.MulticompartmentConnection(source, target, "cpu", [stp(**BOTH), *pipeline])
 
 
 @pytest.mark.parametrize(
@@ -851,6 +934,35 @@ def test_one_connection_each():
     conn.compute(torch.ones(1, 1))
     conn.remove_pipeline(feature)
     assert conn.compute(torch.ones(1, 1)).item() == 1.0
+
+
+def test_taken_out_and_put_back():
+    """It starts at rest, whether it comes back to the same connection or to another one, of
+    another size. Two of them in one pipeline multiply.
+
+    Caught: the state of before, which no reset had reached.
+    """
+    feature, spikes = stp(**BOTH), random_spikes(30, 2, SOURCE, p=0.4)
+    weight = lambda n: tf.Weight("w", W[:n].clone())
+    conn = connect(feature, weight(6), source=SOURCE, target=TARGET, batch=2)
+    first = step(conn, spikes)
+    conn.remove_pipeline(feature)
+    plain = step(conn, spikes)
+    assert not torch.equal(first, plain)
+    conn.insert_pipeline(feature, 0)
+    assert torch.equal(step(conn, spikes), first)
+    conn.remove_pipeline(feature)
+    other = connect(feature, weight(3), source=(3,), target=TARGET, batch=2)
+    close(
+        step(other, spikes[:, :, 0]),
+        reference(spikes[:, :, 0], **BOTH) @ W[:3].double(),
+        1e-5,
+    )
+    second = tf.ShortTermPlasticity("second", **DEPRESSING)
+    other.append_pipeline(second)
+    other.reset_state_variables()
+    both = reference(spikes[:, :, 0], **BOTH) * reference(spikes[:, :, 0], **DEPRESSING)
+    close(step(other, spikes[:, :, 0]), both @ W[:3].double(), 1e-5)
 
 
 def test_given_numbers_are_copied():

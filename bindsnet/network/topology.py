@@ -359,13 +359,15 @@ class AbstractMulticompartmentConnection(ABC, Module):
                     f"sub-feature {f.name!r}: its parent feature {parent.name!r} "
                     "must be in the same pipeline"
                 )
-        rules = [type(getattr(f, "learning_rule", None)) for f in self.pipeline]
+        rules = [getattr(f, "learning_rule", None) for f in self.pipeline]
+        reward = any(isinstance(rule, Rmax) for rule in rules)
         for f in self.pipeline:
-            if Rmax in rules and getattr(f, "op", None) == "spikes":
+            if reward and getattr(f, "op", None) == "spikes":
                 warnings.warn(
-                    f"feature {f.name!r}: Rmax reads the plain spikes, and eq. 8 of "
-                    "Vasilaki et al. 2009 asks for what each spike released, which this "
-                    "feature changes. The rule no longer follows the reward gradient"
+                    f"feature {f.name!r}: Rmax no longer follows the reward gradient. It "
+                    "holds the derivative of the voltage by the weight (Vasilaki et al. "
+                    "2009, eq. 8). With this feature that is in proportion to what each "
+                    "spike released, and the rule reads the plain spikes"
                 )
 
     @abstractmethod
@@ -461,7 +463,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
             if isinstance(value, torch.Tensor):
                 _write_data(value, fn(value.data))
                 self.device = value.device
-            keep = hasattr(feature, "state")  # which stands still in half precision
+            keep = bool(getattr(feature, "_per_sample", ()))
             _move_tensors(feature, fn, skip=("value",), keep_type=keep)
             bounds = getattr(feature, "range", None)
             if bounds is not None:
@@ -1155,8 +1157,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             extras = {}
             for name, now in getattr(f, "extra_state_tensors", dict)().items():
                 t = take(f"{key}.{name}")
-                # A state may be that of another number of samples.
-                first = name in getattr(f, "state", ())
+                first = name in getattr(f, "_per_sample", ())  # any number of samples
                 if t is not None and t.shape[first:] != now.shape[first:]:
                     error_msgs.append(
                         f"size mismatch for {key}.{name}: the checkpoint has shape "
@@ -1364,6 +1365,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         * ``mul`` factor ``a``: ``A <- a * A`` and ``B <- a * B``
         * ``add`` term  ``b``: ``B <- B + b``
         * ``sub`` term  ``b``: ``B <- B - b``
+
+        A feature with ``op = "spikes"`` changes ``s`` before it meets ``A``.
 
         ``B`` stays ``None`` (unallocated) unless an additive feature is present, so a
         purely multiplicative pipeline is exactly the shape's product of ``s`` and ``A``.

@@ -2,7 +2,7 @@
  "meta": {
   "reason": "short-term plasticity for multicompartment connections: the new feature ShortTermPlasticity",
   "date": "2026-12-28",
-  "commit": "7d91272",
+  "commit": "73246f8",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -179,7 +179,7 @@
   },
   {
    "date": "2026-12-28",
-   "commit": "7d91272",
+   "commit": "73246f8",
    "reason": "short-term plasticity for multicompartment connections: the new feature ShortTermPlasticity"
   }
  ],

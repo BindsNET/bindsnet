@@ -56,8 +56,10 @@ rate per weight.
   by 0.993 to 0.999 at `dt = 0.1`. With `one_step=True` and the source layer added before
   the target, a spike is delivered at once, and the two rules are equal.
 - **Rules do not see short-term plasticity.** Behind a `ShortTermPlasticity` feature the
-  rules still read the plain spikes and traces of the layers. For `MCC_learning.Rmax` this
-  leaves the paper: its eq. 8 contains what each spike released. It warns.
+  rules still read the plain spikes and traces of the layers. `MCC_learning.Rmax` then no
+  longer follows the gradient of the reward, and warns: eq. 8 of its paper holds the
+  derivative of the voltage by the weight, which is now in proportion to what each spike
+  released.
 - **Traces.** `traces_additive=False` (default) resets the trace to `trace_scale` on
   each spike (Morrison's saturating trace with A = 1); `traces_additive=True` adds
   `trace_scale` per spike (the accumulating trace, which is what Diehl & Cook use).

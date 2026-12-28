@@ -357,23 +357,25 @@ responses follow
 * **The weight is** :math:`A`, the response to a spike that uses all resources. The first
   spike after a rest arrives as :math:`U` times the weight.
 * The papers' third state, resources that were released and are not yet inactive, is left
-  out, as in both equations above. For the values of the 1997 paper (:math:`U` 0.67, 800 ms,
+  out, as eq. (2) of the 1997 paper leaves it out. For the values of the 1997 paper (:math:`U` 0.67, 800 ms,
   inactivation 3 ms) this makes the steady response to regular spikes 0.1 % (1 Hz) to 0.4 %
   (50 Hz) too large.
 * Other papers let :math:`u` rest at :math:`U` and release with the value before its jump
   (Maass & Markram 2002, *Neural Networks* 15:155, eqs. (1) to (5)). Every spike then has the
   same size as here.
-* The decay between spikes is the exact exponential, for every ``dt``.
+* The decay between spikes is the exact exponential for every ``dt``, up to the rounding of
+  ``float32``.
 * The state is that of the source neuron, one per sample: the synapses of one connection
   that start at the same neuron are alike. It starts at rest after
   ``reset_state_variables`` and with another number of samples, and goes on from one run to
   the next. ``feature.u`` and ``feature.resources`` can be recorded with a ``Monitor``.
 * Learning rules read the plain spikes and traces of the layers. The papers do not say how
-  the two kinds of plasticity meet. ``MCC_learning.Rmax`` warns: eq. (8) of its paper
-  contains what each spike released.
+  the two kinds of plasticity meet. ``MCC_learning.Rmax`` warns, because it no longer
+  follows the gradient of the reward: eq. (8) of its paper holds the derivative of the
+  voltage by the weight, which is now in proportion to what each spike released.
 
 Checked against both equations, and on random spike trains against a loop over single spikes,
-for every connection shape, in ``test/network/test_short_term_plasticity.py``.
+for every connection shape with weights, in ``test/network/test_short_term_plasticity.py``.
 
 Known deviations from the papers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
