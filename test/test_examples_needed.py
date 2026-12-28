@@ -6,10 +6,15 @@ Caught, one planted change at a time: training on the digits that are measured; 
 of the neurons from the measured digits; learning left on while digits are measured; the
 same seed for two parts of a run; input spikes from the generator that the layer uses; the
 clamped neuron one class too high; a table that takes the larger size, that mixes settings
-or counts a seed twice.
+or counts a seed twice. For plateaus: one before the digit, at every step or in the wrong
+class; weights that start at another sum. For learning inhibition: neurons that inhibit
+themselves; traces that do not add up; source and target the wrong way round; a start at
+another strength; a copy for measuring that has the inhibition of the start.
 """
 
 import importlib.util
+import json
+import math
 from pathlib import Path
 
 import pytest
@@ -48,11 +53,31 @@ def _data():
 
 
 def _run(
-    script, data=None, rule="PostPre", nu=(1e-4, 1e-2), clamp=False, seed=0, **args
+    script,
+    data=None,
+    rule="PostPre",
+    nu=(1e-4, 1e-2),
+    clamp=False,
+    seed=0,
+    options=None,
+    **args,
 ):
     rule = getattr(MCC_learning, rule)
     data = data or _data()
-    return script.run(rule, nu, args, clamp, 128, N, seed, "test", data)
+    options = options or {}
+    return script.run(rule, nu, args, clamp, 128, N, seed, "test", data, **options)
+
+
+def _needs(rule):
+    return pytest.mark.skipif(not hasattr(MCC_learning, rule), reason=f"no {rule} yet")
+
+
+def _same(a, b):
+    """Two results without their timings."""
+    timings = {"seconds_per_example", "seconds_per_example_label"}
+    return {k: a[k] for k in a.keys() - timings} == {
+        k: b[k] for k in b.keys() - timings
+    }
 
 
 def _watch(script, monkeypatch):
@@ -135,6 +160,182 @@ def test_the_clamped_neuron_belongs_to_the_label(script, monkeypatch):
             assert not kwargs
 
 
+PLATEAU = dict(rule="BTSP", options=dict(plateau_label=True))
+
+
+def _record(script, monkeypatch, *layers):
+    """The network that learns, the input of each of its runs, and what ``layers`` did."""
+    seen, build = [], script.build
+
+    def spy(*args, **kwargs):
+        net, spikes = build(*args, **kwargs)
+        run = net.run
+
+        def watched(x, time, **kw):
+            w = {key: c.w.clone() for key, c in net.connections.items()}
+            steps = {name: [] for name in layers}
+            for name in layers:
+                forward = net.layers[name].forward
+                net.layers[name].forward = lambda x, n=name, f=forward: (
+                    f(x),
+                    steps[n].append(net.layers[n].s[0].flatten().double()),
+                )
+            run(x, time=time, **kw)
+            for name in layers:
+                del net.layers[name].forward
+            after = {key: c.w.clone() for key, c in net.connections.items()}
+            spiked = {name: torch.stack(s) for name, s in steps.items()}
+            seen.append((net.learning, x, w, after, spiked))
+
+        net.run = watched
+        return net, spikes
+
+    monkeypatch.setattr(script, "build", spy)
+    return seen
+
+
+@_needs("BTSP")
+def test_a_plateau_follows_the_digit_in_the_neuron_that_would_be_clamped(
+    script, monkeypatch
+):
+    clamped = _watch(script, monkeypatch)
+    _run(script, clamp=True)
+    neurons = [int(kw["clamp"]["Ae"]) for on, *_, kw in clamped if on]
+    monkeypatch.undo()
+    monkeypatch.setitem(script.PROTOCOL, "steps", 60)
+    monkeypatch.setitem(script.PROTOCOL, "test_batch", 10)
+
+    seen = _record(script, monkeypatch)
+    _run(script, nu=(0.02, 0.02), **PLATEAU)
+    training = [s for s in seen if s[0]]
+    assert len(training) == 2 * N
+    for (_, x, *_), (_, end, *_), i in zip(training[::2], training[1::2], neurons):
+        assert "plateau" not in x and x["X"].any()
+        assert not end["X"].any() and end["plateau"].shape == (1, 1, 100)
+        assert end["plateau"].sum() == 1 and end["plateau"][0, 0, i] == 1
+    assert not any("plateau" in x for on, x, *_ in seen if not on)
+
+
+@_needs("BTSP")
+def test_weights_after_a_plateau_are_those_of_the_equations(script, monkeypatch):
+    # Madar et al. 2025, eqs. 11, 16 and 18, by hand: the plateau comes one step after the
+    # last step of the digit. The limit of a weight, 1, is not reached here.
+    seen = _record(script, monkeypatch)
+    _run(script, nu=(0.02, 0.02), **PLATEAU)
+    (_, x, before, *_), (_, end, _, after, _) = [s for s in seen if s[0]][:2]
+    w = before["X", "Ae"].double()
+    assert w.sum(0) == pytest.approx(78.4, rel=1e-5)
+    age = torch.arange(60, 0, -1).double()  # of the spikes of each step, in ms
+    p = (x["X"][:, 0].flatten(1).double() * torch.exp(-age / 1310)[:, None]).sum(0)
+    i = int(end["plateau"][0, 0].argmax())
+    grown = w[:, i] + 0.02 * p
+    w[:, i] = grown * w[:, i].sum() / grown.sum()
+    assert w[:, i].max() < 1
+    assert torch.allclose(after["X", "Ae"].double(), w, rtol=0, atol=1e-6)
+
+
+@_needs("BTSP")
+def test_plateaus_without_a_rate_change_nothing(script):
+    assert _run(script, nu=(0.0, 0.0), **PLATEAU)["weight_change"] < 1e-6
+    assert _run(script, nu=(0.02, 0.02), **PLATEAU)["weight_change"] > 1e-3
+
+
+def _inhibition(rate, start=120.0, largest=480.0):
+    learns = dict(strength=start, rate=rate, target_rate=5.0, largest=largest)
+    return dict(rule="DiehlAndCook", nu=(0.0, 1e-2), x_tar=0.1), dict(inhibition=learns)
+
+
+@_needs("InhibitorySTDP")
+def test_inhibition_that_learns_nothing_is_the_fixed_one(script):
+    # Although its two connections and one layer are built again.
+    rule, options = _inhibition(0.0)
+    a, b = _run(script, **rule), _run(script, **rule, options=options)
+    assert b.pop("inhibition_mean") == 120
+    assert b.pop("inhibition_at_0") == b.pop("inhibition_at_largest") == 0
+    assert _same(a, b) and a["weight_change"] > 1e-3
+    c = _run(script, **rule, options=_inhibition(2000.0)[1])  # enough to be felt
+    assert c["inhibition_mean"] != 120 and c["weight_change"] != a["weight_change"]
+    d = _run(script, **rule, options=_inhibition(2000.0, largest=121.0)[1])
+    assert d["inhibition_at_largest"] > 0 and d["inhibition_at_0"] > 0
+
+
+@_needs("InhibitorySTDP")
+def test_inhibition_after_a_digit_is_that_of_the_equations(script, monkeypatch):
+    # Agnes et al. 2020, eq. 17, by hand from the spikes of the two layers.
+    seen = _record(script, monkeypatch, "Ae", "Ai")
+    rule, options = _inhibition(5.0)
+    _run(script, **rule, options=options)
+    training = [s for s in seen if s[0]]
+    assert len(training) == N
+    others = 1 - torch.eye(100).double()
+    for k, (_, _, before, after, spiked) in enumerate(training):
+        size = -before["Ai", "Ae"].double()
+        assert torch.equal(size, 120 * others) == (k == 0)
+        keep = math.exp(-1 / 20)
+        alpha = 2 * 5 * 1e-3 / (1 - keep)
+        x_i, x_e = torch.zeros(100).double(), torch.zeros(100).double()
+        for s_i, s_e in zip(spiked["Ai"], spiked["Ae"]):
+            x_i, x_e = keep * x_i + s_i, keep * x_e + s_e
+            size += 5.0 * (torch.outer(x_i, s_e) + torch.outer(s_i, x_e - alpha))
+            size = size.clamp(0, 480) * others
+        assert torch.allclose(-after["Ai", "Ae"].double(), size, rtol=0, atol=2e-3)
+    measured = [s for s in seen if not s[0]]
+    for _, _, before, after, _ in measured:
+        for w in (before, after):
+            assert torch.equal(w["Ai", "Ae"], training[-1][3]["Ai", "Ae"])
+
+
+def test_strength_of_the_fixed_inhibition(script, monkeypatch):
+    at = lambda strength: dict(inhibition=dict(strength=strength))  # noqa: E731
+    seen = _record(script, monkeypatch)
+    a, b = _run(script), _run(script, options=at(120.0))
+    assert _same(a, b)
+    seen.clear()
+    _run(script, options=at(3.0))
+    assert all(w["Ai", "Ae"].min() == -3 for _, _, w, *_ in seen)
+
+
+def test_options_that_do_not_go_together(script):
+    with pytest.raises(ValueError, match="not as both"):
+        _run(script, clamp=True, options=dict(plateau_label=True))
+    with pytest.raises(ValueError, match="needs --rule DiehlAndCook"):
+        _run(script, options=_inhibition(1.0)[1])
+
+
+def test_command_line_writes_the_options_down(script, monkeypatch, tmp_path):
+    got = []
+    scores = dict.fromkeys(("all_activity", "proportion", "own_groups"), 0.5)
+    monkeypatch.setattr(script, "run", lambda *a, **kw: got.append(kw) or scores)
+    monkeypatch.setattr(script, "load", lambda root: None)
+    head = "x run --rule DiehlAndCook --nu 0 0.01 --rule_arg x_tar=0.1 --intensity 128"
+    head += f" --n_train 100 --seed 0 --measure_on test --data . --out {tmp_path}"
+    learns = dict(strength=30.0, rate=0.5, target_rate=5.0, largest=480.0)
+    for line, options, name in (
+        ("", {}, "DiehlAndCook_0_0.01_0.1_test"),
+        ("--inh 30", {"inhibition": {"strength": 30.0}}, "DiehlAndCook_0_0.01_0.1_30_"),
+        (
+            "--inh 30 --learn_inhibition 0.5 5 480",
+            {"inhibition": learns},
+            "DiehlAndCook_0_0.01_0.1_30_0.5_5_480_",
+        ),
+        (
+            "--plateau_label",
+            {"plateau_label": True},
+            "DiehlAndCook_plateau_0_0.01_0.1_",
+        ),
+    ):
+        monkeypatch.setattr("sys.argv", (head + " " + line).split())
+        before = set(tmp_path.iterdir())
+        script.main()
+        (file,) = set(tmp_path.iterdir()) - before
+        result = json.loads(file.read_text())
+        assert file.name.startswith(name) and got.pop() == options
+        assert {k: result[k] for k in script.OPTIONS if k in result} == options
+        with pytest.raises(SystemExit) as stop:  # a finished run is kept
+            script.main()
+        assert stop.value.code is None and not got
+
+
 def test_no_learning_keeps_the_weights(script):
     assert _run(script, nu=(0.0, 0.0))["weight_change"] < 1e-6
     assert _run(script)["weight_change"] > 1e-3
@@ -146,11 +347,11 @@ def test_number_of_digits_is_checked_first(script):
             script.run(None, (0, 0), {}, False, 128, n, 0, "test", _data())
 
 
-def _result(n, seed, accuracy, nu=(0.0, 0.1), arm="A", clamp=False):
+def _result(n, seed, accuracy, nu=(0.0, 0.1), arm="A", clamp=False, **options):
     scores = dict.fromkeys(("all_activity", "proportion", "own_groups"), accuracy)
     same = dict(rule="R", rule_args={}, intensity=128, protocol={}, measure_on="test")
     head = dict(arm=arm, nu=nu, clamp_label=clamp, n_train=n, seed=seed)
-    return dict(**head, **same, **scores, seconds_per_example=0.1)
+    return dict(**head, **same, **scores, **options, seconds_per_example=0.1)
 
 
 def test_table(script):
@@ -159,6 +360,7 @@ def test_table(script):
         _result(300, 1, 0.5),
         _result(1000, 0, 0.52),
         _result(100, 0, 0.9, clamp=True),
+        _result(100, 0, 0.8, arm="B", plateau_label=True),
     ]
     text = script.table(runs)
     free, clamped = text.split("## Rules that get the label")
@@ -166,6 +368,7 @@ def test_table(script):
     assert "0.450 (0.071; 0.400 to 0.500; 2)" in row and "0.550 (0.071" in row
     assert row.endswith("| 300 | not reached | not reached |")
     assert "0.900" not in free and "0.900" in clamped
+    assert "0.800" not in free and "0.800" in clamped
     assert script.digits_for(0.5, {100: 0.4, 300: 0.55, 1000: 0.45}) == "300*"
 
 
@@ -173,6 +376,7 @@ def test_table(script):
     "second, message",
     [
         (_result(100, 1, 0.5, nu=(0.0, 0.2)), "different settings"),
+        (_result(100, 1, 0.5, inhibition={"strength": 3.0}), "different settings"),
         (_result(100, 0, 0.5), "one seed more than once"),
     ],
 )
