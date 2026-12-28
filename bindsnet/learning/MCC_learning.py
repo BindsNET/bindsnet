@@ -573,6 +573,7 @@ class MCC_LearningRule(ABC):
             activity += side
         if (
             w.dtype != torch.float32
+            or w is not self.feature.entries
             or w.is_inference()  # torch writes into its columns only in that mode
             or any(getattr(rate, "ndim", 0) for rate in rates)
             or self.decay != 1.0
@@ -626,15 +627,16 @@ class MCC_LearningRule(ABC):
 
     def _limits_hold(self, w) -> bool:
         # Whether the last step left every weight within these very limits, and nothing has
-        # changed since. Not asked of a rule of one's own: it may write past torch
-        # (``feature.value.data``), which is not counted.
+        # changed since. Not believed of a rule, a feature or a bare tensor of one's own:
+        # what is written past torch (``value.data``) is not counted.
         f, held = self.feature, self.feature._held
         return (
             held is not None
+            and held[2] is not None
             and held[2] is f._bounds
             and unchanged(w, *held[:2])
             and type(self).__module__ == __name__
-            and type(f).bounds is AbstractFeature.bounds
+            and type(f).__module__ == AbstractFeature.__module__
         )
 
     def _hold_limits(self, w) -> None:

@@ -1581,13 +1581,17 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         """
         Normalize all features in the connection.
         """
-        # Normalize pipeline features
+        self._forget()
+        for f in self.pipeline:
+            f.normalize()
+
+    def _forget(self) -> None:
+        # A limit or a weight may be changed through ``.data``, which is not counted. So
+        # nothing remembered of them goes from one run into the next.
         self._fold_cache = None
         for f in self.pipeline:
-            # A limit or a weight may be changed through ``.data``, which is not counted.
             vars(f).pop("_bounds", None)
             vars(f).pop("_held", None)
-            f.normalize()
 
     def reset_state_variables(self) -> None:
         # language=rst

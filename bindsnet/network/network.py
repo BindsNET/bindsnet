@@ -670,6 +670,8 @@ class Network(torch.nn.Module):
             if hasattr(c, "_learning"):
                 # For an ``Updating`` sub-feature, which learns inside ``compute``.
                 c.__dict__["_learning"] = self.learning
+            if hasattr(c, "_forget"):
+                c._forget()  # a run that was stopped did not end with ``normalize``
 
         self._check_signs()
 
