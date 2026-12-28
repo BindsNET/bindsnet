@@ -9,7 +9,9 @@ clamped neuron one class too high; a table that takes the larger size, that mixe
 or counts a seed twice. For plateaus: one before the digit, at every step or in the wrong
 class; weights that start at another sum. For learning inhibition: neurons that inhibit
 themselves; traces that do not add up; source and target the wrong way round; a start at
-another strength; a copy for measuring that has the inhibition of the start.
+another strength; a copy for measuring that has the inhibition of the start. For parts
+that are left out: weights that start at another sum, a sum or a threshold that is still
+kept or raised, a copy for measuring without the option; traces of the other kind.
 """
 
 import importlib.util
@@ -17,6 +19,7 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -295,7 +298,71 @@ def test_strength_of_the_fixed_inhibition(script, monkeypatch):
     assert all(w["Ai", "Ae"].min() == -3 for _, _, w, *_ in seen)
 
 
+def _core(x, before, spiked, add):
+    """Weights after one digit by hand: only a target spike changes them, by the trace."""
+    w, trace = before["X", "Ae"].double(), torch.zeros(784).double()
+    for s_x, s_e in zip(x["X"][:, 0].flatten(1).double(), spiked["Ae"]):
+        trace = trace * math.exp(-1 / 20)
+        trace = trace + s_x if add else torch.where(s_x > 0, s_x, trace)
+        w = (w + 1e-2 * torch.outer(trace, s_e.double())).clamp(0, 1)
+    return w
+
+
+@pytest.mark.parametrize("add", [False, True])
+def test_a_network_without_normalization_or_adaptation(script, monkeypatch, add):
+    # Every weight of every digit by hand, so neither part is still there.
+    seen = _record(script, monkeypatch, "Ae")
+    options = dict(without=["normalization", "adaptation"])
+    options["input_traces"] = "add" if add else "set"
+    result = _run(script, nu=(0.0, 1e-2), options=options)
+    training, measured = [s for s in seen if s[0]], [s for s in seen if not s[0]]
+    assert training[0][2]["X", "Ae"].sum(0) == pytest.approx(78.4, rel=1e-5)
+    for _, x, before, after, spiked in training:
+        w = _core(x, before, spiked, add)
+        assert torch.allclose(after["X", "Ae"].double(), w, rtol=0, atol=1e-5)
+    last = training[-1][3]["X", "Ae"]
+    assert last.sum(0).max() > 79 and result["theta_mean"] == 0
+    assert all(torch.equal(s[2]["X", "Ae"], last) for s in measured)
+
+
+def test_each_part_can_be_left_out_alone(script, monkeypatch):
+    seen = _record(script, monkeypatch, "Ae")
+    a = _run(script, options=dict(without=["normalization"]))
+    sums = [s[3]["X", "Ae"].sum(0) for s in seen]
+    assert a["theta_mean"] > 0 and (sums[-1] - 78.4).abs().max() > 0.1
+    seen.clear()
+    b = _run(script, options=dict(without=["adaptation"]))
+    assert b["theta_mean"] == 0
+    assert all((s[3]["X", "Ae"].sum(0) - 78.4).abs().max() < 1e-3 for s in seen)
+    assert _same(_run(script), _run(script, options=dict(without=[])))
+
+
+def test_the_two_rules_meet_where_their_formulas_do(script):
+    # Without weakening, x_tar and mu the two formulas are one. In the network they still
+    # differ in the trace that they read, unless it is given.
+    pair = dict(rule="PostPre", nu=(0.0, 1e-2))
+    paper = dict(rule="DiehlAndCook", nu=(0.0, 1e-2), x_tar=0.0, mu=0.0)
+    run = lambda rule, **o: _run(script, **rule, options=o)  # noqa: E731
+    same, other = run(pair, input_traces="set"), run(pair, input_traces="add")
+    assert _same(run(pair), same) and _same(run(paper), other)
+    assert _same(run(paper, input_traces="set"), same)
+    assert same["weight_change"] != other["weight_change"]
+
+
+def test_weights_are_saved(script, monkeypatch, tmp_path):
+    seen = _record(script, monkeypatch)
+    _run(script, options=dict(weights_to=tmp_path / "w.npy"))
+    saved = torch.from_numpy(np.load(tmp_path / "w.npy"))
+    assert torch.equal(saved, seen[-1][3]["X", "Ae"])
+    assert [f.name for f in tmp_path.iterdir()] == ["w.npy"]
+
+
 def test_options_that_do_not_go_together(script):
+    for wrong in (dict(without=["inhibition"]), dict(input_traces="both")):
+        with pytest.raises(ValueError, match="without="):
+            _run(script, options=wrong)
+    with pytest.raises(ValueError, match="keeps the sum"):
+        _run(script, options=dict(plateau_label=True, without=["normalization"]))
     with pytest.raises(ValueError, match="not as both"):
         _run(script, clamp=True, options=dict(plateau_label=True))
     with pytest.raises(ValueError, match="needs --rule DiehlAndCook"):
@@ -322,6 +389,11 @@ def test_command_line_writes_the_options_down(script, monkeypatch, tmp_path):
             "--plateau_label",
             {"plateau_label": True},
             "DiehlAndCook_plateau_0_0.01_0.1_",
+        ),
+        (
+            "--no_normalization --no_adaptation --input_traces set --arm A",
+            {"without": ["normalization", "adaptation"], "input_traces": "set"},
+            "A_0_0.01_0.1_test",
         ),
     ):
         monkeypatch.setattr("sys.argv", (head + " " + line).split())

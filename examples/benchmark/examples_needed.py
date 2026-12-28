@@ -45,6 +45,16 @@ built in another way here::
 
     python examples_needed.py run --rule DiehlAndCook --learn_inhibition 0.1 5 480 ...
 
+Three options take the network apart, to see what a rule does by itself.
+``--no_normalization``: the input weights of a neuron add up to ``norm`` at the start and
+then go where the rule takes them. ``--no_adaptation``: spikes do not raise the threshold.
+``--input_traces``: a spike sets the trace of its input to 1 (``set``) or adds 1 to it
+(``add``). Left out, the network chooses: ``add`` for ``DiehlAndCook``, as in the paper,
+and ``set`` for the other rules, so two rules differ in this too. ``--save_weights`` keeps
+the learned weights ``[784, neuron]`` beside the result, as ``.npy``::
+
+    python examples_needed.py run --rule PostPre --no_normalization --input_traces add ...
+
 The digits and the first weights of a run depend only on ``--seed`` and ``--n_train``, and
 its input spikes on ``--intensity`` too: rules with the same three numbers get the same
 ones. Seeds, and sizes with one seed, are drawn independently, but from the same 50,000
@@ -79,6 +89,7 @@ from bindsnet.network.topology_features import Weight
 
 LEVELS = (0.5, 0.6, 0.7)
 N_CLASSES = 10
+PARTS = ("normalization", "adaptation")  # of the network, that can be left out
 # The same for every rule: the settings of examples/mnist/eth_mnist.py.
 PROTOCOL = dict(
     n_neurons=100,
@@ -144,7 +155,17 @@ def learn_inhibition(net, strength, rate, target_rate, largest):
         net.add_connection(connection, source=source, target=target)
 
 
-def build(rule, nu, rule_args, batch_size, norm, inhibition=None, plateau_label=False):
+def build(
+    rule,
+    nu,
+    rule_args,
+    batch_size,
+    norm,
+    inhibition=None,
+    plateau_label=False,
+    without=(),
+    input_traces=None,
+):
     p = PROTOCOL
     inhibition = inhibition or dict(strength=p["inh"])
     if plateau_label:
@@ -155,7 +176,7 @@ def build(rule, nu, rule_args, batch_size, norm, inhibition=None, plateau_label=
         n_neurons=p["n_neurons"],
         exc=p["exc"],
         inh=inhibition["strength"],
-        theta_plus=p["theta_plus"],
+        theta_plus=0.0 if "adaptation" in without else p["theta_plus"],
         norm=norm,
         nu=nu,
         inpt_shape=(1, 28, 28),
@@ -163,6 +184,8 @@ def build(rule, nu, rule_args, batch_size, norm, inhibition=None, plateau_label=
         learning_rule=rule,
         learning_rule_kwargs=rule_args,
     )
+    if input_traces:
+        net.layers["X"].traces_additive = input_traces == "add"
     if plateau_label:
         net.add_layer(plateau, name="plateau")
     if "rate" in inhibition:
@@ -229,13 +252,22 @@ def run(
     data,
     inhibition=None,
     plateau_label=False,
+    without=(),
+    input_traces=None,
+    weights_to=None,
 ):
     """One rule, one number of digits, one seed: see the top of this file.
 
     ``inhibition``: None for that of the protocol, or its ``strength``, and if it learns
-    also ``rate``, ``target_rate`` and ``largest``.
+    also ``rate``, ``target_rate`` and ``largest``. ``without``: some of ``PARTS``.
+    ``input_traces``: "set", "add" or None for the choice of the network. ``weights_to``: a
+    file for the learned weights.
     """
     p = PROTOCOL
+    if not set(without) <= set(PARTS) or input_traces not in (None, "set", "add"):
+        raise ValueError(f"without={without}, input_traces={input_traces}")
+    if plateau_label and "normalization" in without:
+        raise ValueError("BTSP keeps the sum of the weights itself")
     if clamp_label and plateau_label:
         raise ValueError(
             "the label comes as clamped spikes or as plateaus, not as both"
@@ -259,12 +291,18 @@ def run(
 
     # 1. Training. The first weights, then the draws of the layer "Ae" while it runs.
     torch.manual_seed(seeds["network"])
-    options = dict(inhibition=inhibition, plateau_label=plateau_label)
-    norm = None if plateau_label else p["norm"]  # BTSP keeps the sum itself
+    options = dict(
+        inhibition=inhibition,
+        plateau_label=plateau_label,
+        without=without,
+        input_traces=input_traces,
+    )
+    # BTSP keeps the sum of the weights itself.
+    norm = None if plateau_label or "normalization" in without else p["norm"]
     net, spikes = build(rule, nu, rule_args, 1, norm, **options)
     first = net.connections["X", "Ae"].w.clone()
     first *= p["norm"] / first.sum(0)  # as the network does after the first digit
-    if plateau_label:
+    if norm is None:
         net.connections["X", "Ae"].w.copy_(first)
     train_spikes, pick = make("train"), np.random.default_rng(seeds["clamp"])
     per_class = p["n_neurons"] // N_CLASSES
@@ -301,6 +339,10 @@ def run(
         "own_groups": all_activity(counts[:, None], groups, N_CLASSES),
     }
     w = net.connections["X", "Ae"].w
+    if weights_to is not None:
+        with open(f"{weights_to}.part", "wb") as f:
+            np.save(f, w.numpy())
+        os.replace(f"{weights_to}.part", weights_to)
     learned = {}
     if inhibition and "rate" in inhibition:
         others_only = ~torch.eye(p["n_neurons"], dtype=torch.bool)
@@ -329,7 +371,7 @@ def run(
 
 SETTINGS = ("rule", "nu", "rule_args", "clamp_label", "intensity", "protocol")
 # In a result only if they were given.
-OPTIONS = ("inhibition", "plateau_label")
+OPTIONS = ("inhibition", "plateau_label", "without", "input_traces")
 
 
 def settings_of(result):
@@ -414,6 +456,16 @@ def table(results):
                     f"  - {n:,}: {r['rule']}, nu {r['nu']}, {r['rule_args']}, "
                     f"{r['intensity']:g} Hz"
                     + (f", inhibition {r['inhibition']}" if "inhibition" in r else "")
+                    + (
+                        f", without {' and '.join(r['without'])}"
+                        if "without" in r
+                        else ""
+                    )
+                    + (
+                        f", input traces: {r['input_traces']}"
+                        if "input_traces" in r
+                        else ""
+                    )
                 )
         lines.append("")
     return "\n".join(lines)
@@ -444,6 +496,10 @@ def main():
     p.add_argument(
         "--learn_inhibition", type=float, nargs=3, metavar=("RATE", "HZ", "LARGEST")
     )
+    for part in PARTS:
+        p.add_argument(f"--no_{part}", action="store_true")
+    p.add_argument("--input_traces", choices=("set", "add"))
+    p.add_argument("--save_weights", action="store_true")
     p.add_argument("--intensity", type=float, required=True, help="Hz of a white pixel")
     p.add_argument("--n_train", type=int, required=True)
     p.add_argument("--seed", type=int, required=True)
@@ -475,6 +531,10 @@ def main():
             options["inhibition"].update(zip(names, args.learn_inhibition))
     if args.plateau_label:
         options["plateau_label"] = True
+    if without := [part for part in PARTS if getattr(args, f"no_{part}")]:
+        options["without"] = without
+    if args.input_traces:
+        options["input_traces"] = args.input_traces
     result = dict(
         arm=arm,
         rule=args.rule,
@@ -500,6 +560,8 @@ def main():
         old = json.loads(file.read_text())
         same = settings_of(old) == settings_of(result)
         sys.exit(None if same else f"{file} has other settings: give another --arm")
+    if args.save_weights:  # written before the result, so a finished run has both
+        options["weights_to"] = file.with_suffix(".npy")
     result.update(
         run(
             getattr(learning_rules, args.rule),
