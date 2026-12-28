@@ -1158,7 +1158,8 @@ class ShortTermPlasticity(AbstractFeature):
         if s.shape != self.depleted.shape:
             s = self._in_source_form(s)
         keep_x, keep_u = self._factors()
-        fired = s if s.dtype == torch.bool else s != 0
+        spikes = s.dtype == torch.bool
+        fired = (s if spikes else s != 0).float()  # once: a bool is slow to multiply
         u = self.value.float() * fired  # the jump of a ``u`` of 0
         released = u
         if keep_u is not None:
@@ -1171,7 +1172,7 @@ class ShortTermPlasticity(AbstractFeature):
         released = released * (1 - depleted)
         # New tensors, so that a run in inference mode can be followed by one outside.
         self.depleted, self.u = depleted + released, u
-        return released if s.dtype == torch.bool else released * s
+        return released if spikes else released * s
 
     def _in_source_form(self, s) -> torch.Tensor:
         shape = self.depleted.shape[1:]

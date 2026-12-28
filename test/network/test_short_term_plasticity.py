@@ -673,19 +673,24 @@ def test_on_a_graphics_card():
 
 @pytest.mark.parametrize("kind", [torch.float64, torch.float16, torch.bfloat16])
 def test_weights_of_another_type(kind):
-    """``.double()`` and ``.half()`` change the weights and the parameters, not the state,
-    which would stand still in half precision: a step recovers less than its last digit.
+    """``.double()`` and ``.half()`` change the weights and ``U``, not the state, in which
+    half precision would lose digits, and not the time constants, which it may not hold.
 
-    Caught: the state in the type of the weights; a parameter in double precision that takes
-    the state along.
+    Caught: the state in the type of the weights; a ``U`` in double precision that takes the
+    state along.
     """
-    values = {**PER_NEURON, "tc_rec": torch.full(SOURCE, 4000.0)}
+    values = {**PER_NEURON, "tc_rec": torch.full(SOURCE, 70_000.0)}
     conn = connect(
         stp(**values), tf.Weight("w", W.clone()), source=SOURCE, target=TARGET, batch=2
-    ).to(kind)
+    )
     feature = conn.pipeline[0]
     spikes = random_spikes(400, 2, SOURCE, p=0.02)
-    out = step(conn, spikes)
+    first = step(conn, spikes[:200])
+    before = feature.extra_state_tensors()
+    conn.to(kind)
+    for name, now in feature.extra_state_tensors().items():
+        assert torch.equal(now, before[name]) and now.dtype == torch.float32
+    out = torch.cat((first.to(kind), step(conn, spikes[200:])))
     assert out.dtype == conn.w.dtype == feature.value.dtype == kind
     assert feature.depleted.dtype == feature.u.dtype == torch.float32
     want = reference(spikes, **values).flatten(2) @ W.double()
