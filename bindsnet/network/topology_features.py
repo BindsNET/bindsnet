@@ -89,6 +89,10 @@ class AbstractFeature(ABC):
 
     # A function the connection calls after each step's output is computed.
     defer = None
+    # What the connection asks every feature at every step: whether it is a ``Delay``, and
+    # whether it makes its parent learn (``Updating``). An attribute that is missing takes
+    # ten times as long to ask for.
+    _moves = drives_update = False
 
     # True where the source neuron is excitatory, False where it is inhibitory; None
     # without ``enforce_polarity``. Broadcasts to ``value``.
@@ -612,10 +616,12 @@ class AbstractFeature(ABC):
         """
         Whether this feature has a learning rule that changes its value.
         """
+        rule = self.learning_rule
+        if rule is None:
+            return False
         from ..learning.MCC_learning import NoOp
 
-        rule = self.learning_rule
-        return not (rule is None or rule is NoOp or type(rule) is NoOp)
+        return not (rule is NoOp or type(rule) is NoOp)
 
     @property
     def _rewrites(self) -> Optional[str]:
@@ -1321,7 +1327,7 @@ class Delay(AbstractFeature):
     op = "spikes"
     _rewrites = "keeps state"
     _moves = True  # changes when a spike arrives, and not its size
-    # The last steps, ``[batch, steps, source.n]``: what :meth:`compute` was given, and
+    # The last steps, see _keep(): what :meth:`compute` was given, and
     # ``source.x`` at that time; and ``source.s`` and ``source.x`` in the connection's
     # update(). The two pairs differ by a step, or by none (one_step). ``resized``: what
     # was sent after another feature changed its size, see the connection's _arrive().
@@ -1408,8 +1414,21 @@ class Delay(AbstractFeature):
         if self.resized is None and self.sent is not None:
             # What was sent before such a feature joined arrives in its own size.
             self.resized = self.sent.clone()
-            self._at["resized"] = self._at["sent"] - 1  # this step is written again
+            # This step is written again.
+            self._at["resized"] = self._at["sent"] + 1
         return self.late("resized", now)
+
+    # A ring has twice as many rows as steps are kept, and is written backwards. So the last
+    # steps are mostly one piece of it, the present one first, and what a neuron reads is at
+    # the same place of that piece at every step. A row is ``[batch, source.n]``; many
+    # samples on a CPU are read faster from rows of ``[source.n, batch]`` ("turned").
+
+    def _ring(self, key: str, batch: int, length: int, like: torch.Tensor) -> tuple:
+        each = isinstance(self._held[2][0], torch.Tensor) and not self.per_synapse
+        self._turned[key] = turned = each and batch >= 8 and like.is_cpu
+        row = (self._n, batch) if turned else (batch, self._n)
+        self._at[key] = 0
+        return like.new_zeros(2 * length, *row)
 
     def _keep(self, key: str, now: torch.Tensor, length: int) -> None:
         if now.requires_grad:
@@ -1417,35 +1436,64 @@ class Delay(AbstractFeature):
                 f"feature {self.name!r}: no gradient passes through a delay; detach the "
                 "activity first"
             )
-        flat, past = now.flatten(1), getattr(self, key)
-        if past is None or past.shape != (len(flat), length, self._n):
+        flat, past = now if now.dim() == 2 else now.flatten(1), getattr(self, key)
+        row = flat.t() if self._turned[key] else flat
+        if past is None or len(past) != 2 * length or past.shape[1:] != row.shape:
             if flat.size(1) != self._n:
                 raise ValueError(
                     f"feature {self.name!r}: activity of shape {tuple(now.shape)} from a "
                     f"source layer of {self._n} neurons"
                 )
-            past = flat.new_zeros(len(flat), length, self._n)
-        dtype = torch.promote_types(past.dtype, flat.dtype)
-        if past.dtype != dtype:
-            past = past.to(dtype)
-        elif past.is_inference() and not torch.is_inference_mode_enabled():
+            past = self._ring(key, len(flat), length, flat)
+            row = flat.t() if self._turned[key] else flat
+            setattr(self, key, past)
+        elif past.dtype != flat.dtype:
+            past = past.to(torch.promote_types(past.dtype, flat.dtype))
+            setattr(self, key, past)
+        if past.is_inference() and not torch.is_inference_mode_enabled():
             past = past.clone()  # one that was made in inference mode is read-only here
-        self._at[key] = at = (self._at[key] + 1) % length
-        past[:, at] = flat
-        setattr(self, key, past)
+            setattr(self, key, past)
+        self._at[key] = at = (self._at[key] or len(past)) - 1
+        past[at] = row
+
+    def _last(self, key: str) -> torch.Tensor:
+        # The steps that are kept, the present one first: a piece of the ring, or a copy.
+        past, at = getattr(self, key), self._at[key]
+        length = len(past) // 2
+        if at + length <= len(past):
+            return past[at : at + length]
+        rows = torch.arange(at, at + length, device=past.device) % len(past)
+        return past.index_select(0, rows)
 
     def _look_back(self, key: str, steps, shape) -> torch.Tensor:
-        past = getattr(self, key)
-        if self.per_synapse:  # every step, the present one first
-            at, length = self._at[key], past.size(1)
-            rows = torch.arange(at, at - length, -1, device=past.device) % length
-            return past.index_select(1, rows).flatten(1)
+        past, at = getattr(self, key), self._at[key]
+        turned, length = self._turned[key], len(past) // 2
         if isinstance(steps, int):
-            found = past[:, (self._at[key] - steps) % past.size(1)].clone()
+            row = past[(at + steps) % len(past)]
+            return (row.t() if turned else row).reshape(shape).clone()
+        last = self._last(key)
+        if at + length > len(
+            past
+        ):  # it ends at the front of the ring: put it in one piece
+            past[length:], self._at[key] = last, length
+        batch = past.size(2 if turned else 1)
+        if self.per_synapse:
+            if batch == 1:
+                return last.view(1, -1).clone()
+            return last.transpose(0, 1).reshape(batch, -1)
+        places, kind = self._held[3], (batch, turned)
+        if kind not in places:
+            n, device = self._n, past.device
+            place = steps.view(-1) * n + torch.arange(n, device=device)
+            if not turned:
+                place = steps.view(-1) * n * batch + torch.arange(n, device=device)
+                place = place + torch.arange(batch, device=device).view(-1, 1) * n
+            places[kind] = place
+        if turned:
+            found = last.flatten(0, 1).index_select(0, places[kind]).t()
         else:
-            row = (self._at[key] - steps) % past.size(1)
-            found = past.gather(1, row.expand(len(past), 1, -1))
-        return found.view(shape)
+            found = last.take(places[kind])
+        return found if found.shape == shape else found.reshape(shape)
 
     def _steps(self) -> tuple:
         # The delay in steps, one number or ``[1, 1, source.n]``, and how many steps are
@@ -1475,7 +1523,8 @@ class Delay(AbstractFeature):
                 steps = int(steps[0])
             else:
                 steps = steps.view(1, 1, -1).to(self.value.device)
-            held = dt, (self.value, change_count(self.value)), (steps, length)
+            # At last the places that the neurons read, see _look_back().
+            held = dt, (self.value, change_count(self.value)), (steps, length), {}
             self._held = held
         return held[2]
 
@@ -1545,6 +1594,7 @@ class Delay(AbstractFeature):
     def _rest(self) -> None:
         self.__dict__.update(dict.fromkeys(self._per_sample))
         self._at = dict.fromkeys(self._per_sample, 0)  # where the last step is
+        self._turned = dict.fromkeys(self._per_sample, False)
 
     def reset_state_variables(self) -> None:
         super().reset_state_variables()
@@ -1618,9 +1668,10 @@ class Delay(AbstractFeature):
     def extra_state_tensors(self) -> dict:
         state = {"max_delay": torch.tensor(self.max_delay, dtype=torch.float64)}
         for key in self._per_sample:
-            past = getattr(self, key)
-            if past is not None:
-                state[key] = past.roll(past.size(1) - 1 - self._at[key], 1)
+            if getattr(self, key) is not None:
+                last = self._last(key).flip(0)
+                order = (2, 0, 1) if self._turned[key] else (1, 0, 2)
+                state[key] = last.permute(order).contiguous()
         return state
 
     def load_extra_state_tensors(self, tensors: dict) -> None:
@@ -1641,8 +1692,15 @@ class Delay(AbstractFeature):
                     f"here {length} steps of {self._n} are kept: the time step differs, "
                     "or the source layer"
                 )
-            setattr(self, key, past.detach().clone().to(self.value.device))
-            self._at[key] = past.size(1) - 1
+            past = past.detach().to(self.value.device)
+            if length is None:  # no time step yet, so neither the form of the ring
+                self._turned[key] = False
+                ring = past.new_zeros(2 * past.size(1), len(past), self._n)
+            else:
+                ring = self._ring(key, len(past), length, past)
+            order = (1, 2, 0) if self._turned[key] else (1, 0, 2)
+            ring[: past.size(1)] = past.flip(1).permute(order)
+            setattr(self, key, ring)
 
 
 class Weight(AbstractFeature):

@@ -373,8 +373,10 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 )
 
     _delay = None  # the ``Delay`` of the pipeline
+    _searched = None  # the pipeline it was looked for in
 
     def _find_delay(self) -> None:
+        self.__dict__["_searched"] = None  # also if this raises
         delays = [f for f in self.pipeline if getattr(f, "_moves", False)]
         if len(delays) > 1:
             raise ValueError(
@@ -398,6 +400,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
             shape.plain.sparse_compute = shape.sparse_compute
             self.topology = shape.plain
             self._new_source_size(shape.length * self.source.n, self.source.n)
+        self.__dict__["_searched"] = self.pipeline[:]
 
     def _new_source_size(self, before: int, now: int) -> None:
         # A rule that keeps one value per entry of ``pre``, ``[batch, entries]``, starts
@@ -1449,7 +1452,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         # The spikes as they reach the weights, and the features combined.
         fold = self._fold_cache
         stale = fold is None or not fold.fresh(self.pipeline)
-        if stale:
+        if stale and self._searched != self.pipeline:
             self._find_delay()
         delay = self._delay
         if delay is not None:

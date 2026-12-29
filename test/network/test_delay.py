@@ -381,7 +381,7 @@ def test_runs_in_parts_reset_and_other_samples():
     connection(net).w = W
     late = moved(spikes[:, :1].repeat(1, 3, 1, 1), MIXED).flatten(2).float()
     assert not run(net, spikes[:20, :1].repeat(1, 3, 1, 1))[0].any()
-    assert late.shape[1] == connection(net).pipeline[0].sent.shape[0] == 3
+    assert late.shape[1] == connection(net).pipeline[0].sent.shape[1] == 3
 
 
 def _by_pickle(net):
@@ -421,6 +421,70 @@ def test_a_copy_goes_on_from_the_same_state(how, rule):
     assert torch.equal(results[0][1], results[1][1])
     assert connection(other)._delay is connection(other).pipeline[0]
     assert connection(other)._delay is not connection(net)._delay
+
+
+@pytest.mark.parametrize("batch", [1, 7, 8, 12])
+@pytest.mark.parametrize("rule", [None, M.PostPre])
+def test_any_number_of_samples(rule, batch):
+    """Many samples are kept in another form on a processor. Through several turns of the
+    ring, with a file and a copy in the middle, all as with input moved by hand.
+
+    Caught: samples and neurons exchanged; the ring not put in one piece when its last
+    steps go over its end, or put there in another order; a file of one form read as the
+    other.
+    """
+    spikes, results = random_spikes(90, batch, SOURCE), []
+    for given, d in ((moved(spikes, MIXED), None), (spikes, (MIXED,))):
+        net = network(d, batch, rule=rule)
+        whole = [run(net, given[:50])]
+        others = network(d, batch, rule=rule), copy.deepcopy(net)
+        others[0].load_state_dict(net.state_dict())
+        for n in (net, *others):
+            for monitor in n.monitors.values():
+                monitor.reset_state_variables()
+            whole += [run(n, given[50:]), connection(n).w]
+        results.append(whole)
+    for by_hand, delayed in zip(*results, strict=True):
+        torch.testing.assert_close(by_hand, delayed, rtol=1e-6, atol=1e-6)
+    turned = connection(net).pipeline[0]._turned
+    assert turned["sent"] == (batch >= 8)
+
+
+@pytest.mark.parametrize("batch", [1, 12])
+def test_one_delay_for_all_becomes_one_for_each(batch):
+    """And back, in the middle of the ring, with the spikes under way.
+
+    Caught: the form of the ring taken from the present delays and not from when it was
+    made; places of the last delays used again.
+    """
+    spikes = random_spikes(80, batch, SOURCE)
+    every = [3.0, MIXED, 7.0, MIXED.flip(1), 0.0, MIXED]
+    for first in range(3):
+        conn, plan = connection(network((every[first], 7.0), batch)), every[first:]
+        late = [moved(spikes, d).flatten(2).float() @ W for d in plan]
+        for t, s in enumerate(spikes):
+            which = min(t // 11, len(plan) - 1)
+            if t % 11 == 0:
+                conn.pipeline[0].value = plan[which]
+            torch.testing.assert_close(conn.compute(s), late[which][t])
+
+
+def test_what_was_read_stays_as_it_was():
+    """A rule of your own may keep what it read.
+
+    Caught: a piece of the ring handed out, which later steps write into.
+    """
+    kept = []
+
+    class Keeps(M.MCC_LearningRule):
+        def update(self, **kwargs):
+            for x in (self.connection.pre("s"), self.connection.pre("x")):
+                kept.append((x, x.clone()))
+
+    for delay in (3.0, MIXED, torch.arange(24.0).view(6, 4) % 8):
+        for batch in (1, 12):
+            run(network((delay,), batch, rule=Keeps), random_spikes(40, batch, SOURCE))
+    assert len(kept) == 480 and all(torch.equal(x, then) for x, then in kept)
 
 
 def test_a_saved_state_stays_as_it_was():
@@ -645,8 +709,9 @@ def test_one_delay_per_connection_and_no_gradient():
         connection(net).append_pipeline(tf.Delay("more", 1.0))
     assert len(connection(net).pipeline) == 2
     connection(net).pipeline.append(tf.Delay("more", 1.0))  # past the check
-    with pytest.raises(ValueError, match="one Delay"):
-        run(net, random_spikes(2, 2, SOURCE))
+    for _ in range(2):  # the second time too
+        with pytest.raises(ValueError, match="one Delay"):
+            run(net, random_spikes(2, 2, SOURCE))
     connection(net).pipeline.pop()
     with pytest.raises(ValueError, match="gradient"):
         connection(net).compute(torch.ones(2, *SOURCE, requires_grad=True))
