@@ -7,6 +7,7 @@ moved by hand. Each docstring names the deliberate wrong changes that its test w
 catch.
 """
 
+import contextlib
 import copy
 
 import pytest
@@ -458,6 +459,20 @@ def test_which_way(batch, used, rate, output, change, monkeypatch):
             torch.testing.assert_close(shape.apply(pre, a), out)
 
 
+def test_weights_for_each_sample(way):
+    """One set for all of them may also have a sample dimension.
+
+    Caught: that set taken for the first sample only; a wrong number of sets let through.
+    """
+    shape, pre, _ = _arrivals(6, 4, 5, 5, 3, 0.5)
+    a = torch.rand(3, 6, 4)
+    each = [shape.apply(pre[k : k + 1], a[k]) for k in range(3)]
+    torch.testing.assert_close(shape.apply(pre, a), torch.cat(each))
+    torch.testing.assert_close(shape.apply(pre, a[:1]), shape.apply(pre, a[0]))
+    with pytest.raises(ValueError, match="weights for 2 samples, and a batch of 3"):
+        shape.apply(pre, a[:2])
+
+
 def test_the_large_matrix_follows_the_weights(monkeypatch):
     """Also through ``.data`` and NumPy, which torch does not count as a change.
 
@@ -487,13 +502,17 @@ def test_the_large_matrix_follows_the_weights(monkeypatch):
 
 
 def test_runs_in_parts_reset_and_other_samples():
-    """Caught: a buffer that ends with its run; one that outlives a reset."""
+    """Caught: a buffer that ends with its run; one that outlives a reset; an error where
+    a rule reads before the first step."""
     spikes = random_spikes(60, 2, SOURCE)
     whole = run(network((EACH,), rule=M.MSTDP), spikes, reward=0.5)
     net = network((EACH,), rule=M.MSTDP)
     parts = [run(net, part, reward=0.5) for part in spikes.split([25, 35])]
     torch.testing.assert_close(torch.cat(parts), whole)
     net.reset_state_variables()
+    for var in ("s", "x"):
+        before = connection(net).pre(var)
+        assert before.shape == (2, 8 * 6) and not before.any()
     quiet = torch.zeros(12, 2, *SOURCE, dtype=torch.bool)
     assert not run(net, quiet, reward=0.5).any()
     more = random_spikes(20, 3, SOURCE)
@@ -842,6 +861,11 @@ def test_what_is_refused(monkeypatch):
         T.MulticompartmentConnection(
             *layers, "cpu", [tf.Delay("d", EACH), tf.Weight("w", W)], topology=Own()
         )
+    shape = Dense()
+    for error in (contextlib.nullcontext(), pytest.raises(ValueError, match="shape")):
+        with error:  # a shape belongs to one connection, also behind a delay
+            features = [tf.Delay("d", EACH), tf.Weight("w", W.clone())]
+            T.MulticompartmentConnection(*layers, "cpu", features, topology=shape)
     for rule in (M.MSTDP, M.MSTDPET):
         with pytest.raises(ValueError, match="one tc_plus for all"):
             network((EACH,), rule=rule, tc_plus=torch.linspace(5, 20, 6))
@@ -870,12 +894,14 @@ def test_what_is_refused(monkeypatch):
 def test_one_target_and_a_source_in_a_column():
     """``[n, 1]`` is the form of both kinds; they are the same then.
 
-    Caught: a delay for every neuron refused, or read as something else.
+    Caught: a delay for every neuron refused, or read as something else, or as one for
+    every synapse, which takes longer.
     """
     source, target = Input(shape=(3, 1)), LIFNodes(1)
     delay = tf.Delay("d", torch.tensor([[2.0], [0.0], [1.0]]))
     weight = tf.Weight("w", torch.tensor([[1.0], [2.0], [4.0]]))
     conn = T.MulticompartmentConnection(source, target, "cpu", [delay, weight])
     conn.dt = 1.0
+    assert not delay.per_synapse
     ones, none = torch.ones(1, 3, 1).bool(), torch.zeros(1, 3, 1).bool()
     assert [conn.compute(s).item() for s in (ones, none, none, none)] == [2, 4, 1, 0]
