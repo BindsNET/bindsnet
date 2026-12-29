@@ -2,6 +2,7 @@ from bindsnet.datasets.alov300 import ALOV300
 from bindsnet.datasets.collate import time_aware_collate
 from bindsnet.datasets.dataloader import DataLoader
 from bindsnet.datasets.davis import Davis
+from bindsnet.datasets.shd import SHD
 from bindsnet.datasets.spoken_mnist import SpokenMNIST
 from bindsnet.datasets.torchvision_wrapper import create_torchvision_dataset_wrapper
 
@@ -33,6 +34,8 @@ VOCSegmentation = create_torchvision_dataset_wrapper("VOCSegmentation")
 __all__ = [
     "torchvision_wrapper",
     "create_torchvision_dataset_wrapper",
+    "shd",
+    "SHD",
     "spoken_mnist",
     "SpokenMNIST",
     "davis",

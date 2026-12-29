@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "ConductanceNodes, eqs. (1) and (2) of Diehl & Cook 2015, and the option conductance of the three models that use them; Nodes.splits_input for the layers that need excitation and inhibition apart",
-  "date": "2026-12-25",
-  "commit": "1f0ad60",
+  "reason": "SHD, a loader for the Spiking Heidelberg Digits",
+  "date": "2026-12-29",
+  "commit": "7d91272",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -176,6 +176,11 @@
    "date": "2026-12-25",
    "commit": "1f0ad60",
    "reason": "ConductanceNodes, eqs. (1) and (2) of Diehl & Cook 2015, and the option conductance of the three models that use them; Nodes.splits_input for the layers that need excitation and inhibition apart"
+  },
+  {
+   "date": "2026-12-29",
+   "commit": "7d91272",
+   "reason": "SHD, a loader for the Spiking Heidelberg Digits"
   }
  ],
  "surface": {
@@ -277,6 +282,7 @@
   "bindsnet.datasets.preprocess.sample_rand_uniform": "()",
   "bindsnet.datasets.preprocess.shift_crop_training_sample": "(sample, bb_params)",
   "bindsnet.datasets.preprocess.subsample": "(image, x, y)",
+  "bindsnet.datasets.shd.SHD": "(path, train=True, download=False, dt=1.0, time=1400.0)",
   "bindsnet.datasets.spoken_mnist.SpokenMNIST": "(path, download=False, shuffle=True, train=True, split=0.8, num_samples=-1)",
   "bindsnet.datasets.spoken_mnist.SpokenMNIST.process_data": "(self, file_names)",
   "bindsnet.datasets.torchvision_wrapper.create_torchvision_dataset_wrapper": "(ds_type)",
