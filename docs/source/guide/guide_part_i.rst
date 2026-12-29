@@ -242,14 +242,14 @@ arrives as :code:`U` times the weight:
     connection.insert_pipeline(tiring, 0)
 
 :code:`Delay` lets spikes arrive later, by one time for all source neurons or one for each. Learning rules then act on
-the arrivals. The time is added to the one step that every connection takes:
+the arrivals. The time is added to the one step that a spike takes in :code:`Network.run`:
 
 .. code-block:: python
 
     from bindsnet.network.topology_features import Delay
 
     # From 0 to 19 ms, one per source neuron; with the step of 1 ms, 1 to 20 ms in all.
-    delay = Delay(name='delay', value=torch.randint(0, 20, source.shape))
+    delay = Delay(name='delay', value=torch.randint(0, 20, source_layer.shape))
     connection.insert_pipeline(delay, 0)
 
 How the weights lie between the two layers is set by the connection's :code:`topology`, an object of

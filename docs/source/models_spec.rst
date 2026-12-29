@@ -388,17 +388,21 @@ Izhikevich (2006), *Neural Computation* 18:245, and learning rules act on the ar
 
    s_i(t - d_i), \qquad x_i(t - d_i)
 
-in place of the spikes and the trace of the source layer. A target spike just after an arrival
-strengthens the synapse, whenever the source spike was fired. This holds for every rule of
+in place of the spikes and the trace of the source layer. This holds for every rule of
 ``MCC_learning``, and for one of your own that reads ``connection.pre("s")`` and ``pre("x")``.
+With ``PostPre``, a target spike just after an arrival strengthens the synapse, whenever the
+source spike was fired.
 
 * ``value`` is in ms, one number or one per source neuron, and is rounded to the nearest step.
   The paper has one delay per synapse; two connections between the same layers are not
   possible, so neurons with several delays need a source layer for each.
 * **It is added to the step that Network.run takes** from a spike to its arrival. For a delay of
-  5 ms in all, at ``dt=1``, give 4.
+  5 ms in all, at ``dt=1``, give 4. With ``one_step=True`` and the source layer added before
+  the target there is no such step: give 5.
+* It acts before the other features of the connection, wherever it stands in the list.
 * The connection keeps the last ``max_delay`` of every sample. Spikes that are under way
-  arrive in the next run, and are lost by ``reset_state_variables``.
+  arrive in the next run, and are lost by ``reset_state_variables`` and by a new
+  ``max_delay``. A saved network holds them, with ``max_delay``.
 * When ``value`` changes, each step delivers what was fired the new delay ago. A longer delay
   can deliver a spike twice, and a shorter one can leave a spike out.
 

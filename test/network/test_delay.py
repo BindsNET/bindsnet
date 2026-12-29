@@ -53,12 +53,14 @@ def moved(spikes, delay, dt=1.0):
     return out
 
 
-def network(delay=None, batch=2, dt=1.0, rule=None, additive=False, **options):
+def network(
+    delay=None, batch=2, dt=1.0, rule=None, additive=False, srm=False, **options
+):
     """6 input neurons to 4 neurons, with a record of what arrives and of the weights."""
     net = Network(dt=dt, batch_size=batch)
-    traces = dict(traces=True, traces_additive=additive or rule is M.Rmax)
+    traces = dict(traces=True, traces_additive=additive or srm or rule is M.Rmax)
     net.add_layer(Input(shape=SOURCE, tc_trace=10.0, **traces), "in")
-    if rule is M.Rmax:
+    if srm or rule is M.Rmax:
         out = SRM0Nodes(shape=TARGET, tc_decay=10.0, **traces)
     else:
         out = LIFNodes(shape=TARGET, thresh=-64.5, refrac=0, **traces)
@@ -148,6 +150,26 @@ def test_rounding():
         assert connection(net).pipeline[0]._steps()[0] == steps
 
 
+@pytest.mark.parametrize("dt", [0.05, 0.1, 0.2])
+def test_the_longest_delay_at_half_a_step(dt):
+    """Caught: ``value`` and ``max_delay`` rounded apart, so that the longest delay is no
+    delay at all, as for 0.15 ms with steps of 0.1."""
+    for odd in range(1, 400, 2):
+        delay = tf.Delay("d", odd * dt / 2, max_delay=odd * dt / 2)
+        net = network()
+        connection(net).insert_pipeline(delay, 0)
+        connection(net).dt = dt
+        steps, length = delay._steps()
+        assert steps == length - 1 and abs(steps - odd / 2) < 0.51
+        delay.max_delay += 5 * dt  # which does not change the delay itself
+        delay._held = None
+        assert delay._steps()[0] == steps
+    spikes = torch.zeros(8, 2, *SOURCE, dtype=torch.bool)
+    spikes[1] = True
+    arrived = run(network((1.5 * dt, 1.5 * dt), dt=dt), spikes).abs().sum((1, 2))
+    assert arrived.nonzero().flatten().tolist() == [4]
+
+
 # --------------------------------------------------------------------------- #
 # Learning                                                                    #
 # --------------------------------------------------------------------------- #
@@ -209,6 +231,91 @@ def test_rules_act_on_arrivals(rule, delay, additive, one_step):
     assert not torch.allclose(results[1][2], W, atol=1e-3)
 
 
+@pytest.mark.parametrize("one_step", [False, True])
+@pytest.mark.parametrize("delay", [(0.0,), (0.3,), (0.0, 6.0)], ids=str)
+@pytest.mark.parametrize("rule", RULES)
+def test_every_rule_with_a_delay_of_0(rule, delay, one_step):
+    """Bit for bit as without the feature.
+
+    Caught: the trace of delivered spikes not copied, which the layer then changes in place
+    (``Rmax``).
+    """
+    weights = []
+    for d in (None, delay):
+        torch.manual_seed(1)
+        net = network(d, rule=rule)
+        run(net, random_spikes(80, 2, SOURCE), one_step=one_step, reward=0.7)
+        weights.append(connection(net).w)
+    assert torch.equal(*weights)
+    assert not torch.allclose(weights[0], W, atol=1e-3)
+
+
+@pytest.mark.parametrize("one_step", [False, True])
+@pytest.mark.parametrize("rule", [M.PostPre, M.WeightDependentPostPre, M.Hebbian])
+def test_updating_acts_on_arrivals(rule, one_step):
+    """``Updating`` learns while the connection computes its output. Over runs in parts, a
+    reset, another number of samples and a file, as with input moved by hand.
+
+    Caught: the spikes of the step before (one_step); a rule that finds nothing after a
+    reset or with other samples; the trace left out of the file.
+    """
+    spikes, results = random_spikes(60, 3, SOURCE), []
+    for d in (None, (MIXED,)):
+
+        def build(batch=2):
+            net = network(d, batch, rule=rule)
+            weight = connection(net).pipeline[-1]
+            connection(net).append_pipeline(tf.Updating("u", weight))
+            return net
+
+        net, given = build(), moved(spikes, MIXED) if d is None else spikes
+        run(net, given[:, :2], one_step=one_step)
+        net.reset_state_variables()
+        run(net, given[:25], one_step=one_step)
+        other = build(batch=3)
+        other.load_state_dict(net.state_dict())
+        run(other, given[25:], one_step=one_step)
+        # A layer's own state is not in the file, so ``net`` goes on too.
+        run(net, given[25:], one_step=one_step)
+        results.append((connection(net).w, connection(other).w))
+    torch.testing.assert_close(*results, rtol=1e-6, atol=1e-6)
+    assert not torch.allclose(results[0][0], W, atol=1e-3)
+
+
+def test_every_feature_gets_the_arrivals():
+    """An adaptation reads the spikes too, and the ``Delay`` may stand behind it.
+
+    Caught: the plain spikes for the features that stand before the ``Delay``, or for all.
+    """
+
+    class Counts(tf.Probability):
+        def compute(self, s):
+            seen.append(s.clone())
+            return super().compute(s)
+
+    spikes = random_spikes(30, 2, SOURCE)
+    late = moved(spikes, MIXED).flatten(2)
+    for place in (0, 1, 2):
+        seen, net = [], network()
+        connection(net).append_pipeline(Counts("p", torch.ones(6, 4)))
+        connection(net).insert_pipeline(tf.Delay("d", MIXED), place)
+        run(net, spikes)
+        assert torch.equal(torch.stack(seen)[1:], late[:-1])
+
+
+def test_a_rule_called_by_hand():
+    """Straight after a reset there are no spikes, as without the feature.
+
+    Caught: an error there.
+    """
+    net = network((3.0,), rule=M.PostPre)
+    connection(net).manual_update = True
+    run(net, random_spikes(20, 2, SOURCE))
+    net.reset_state_variables()
+    connection(net).pipeline[1].learning_rule.update()
+    assert torch.equal(connection(net).w, W)
+
+
 def test_learning_switched_off_and_on():
     """While learning is off the spikes go on, so a rule finds them when it is on again.
 
@@ -235,7 +342,7 @@ def test_what_a_rule_of_your_own_may_read():
     net.layers["in"].sum_input, net.layers["in"].summed = True, torch.zeros(2, *SOURCE)
     with pytest.raises(NotImplementedError, match="summed"):
         run(net, random_spikes(3, 2, SOURCE))
-    with pytest.raises(RuntimeError, match="kept nothing"):
+    with pytest.raises(RuntimeError, match="keeps nothing"):
         net = network((2.0,))
         run(net, random_spikes(3, 2, SOURCE))
         connection(net).pre("s")
@@ -322,16 +429,100 @@ def test_a_saved_state_stays_as_it_was():
     run(net, random_spikes(20, 2, SOURCE))
     state = net.state_dict()
     keys = [k for k in state if "feature.d." in k]
-    assert len(keys) == 3
+    assert len(keys) == 4  # the longest delay, what was sent, and two for the rule
     before = [state[k].clone() for k in keys]
     run(net, random_spikes(20, 2, SOURCE, seed=1))
     assert all(torch.equal(state[k], b) for k, b in zip(keys, before))
 
 
-def test_a_file_with_another_longest_delay():
-    """Caught: buffers of another length taken over."""
-    with pytest.raises(RuntimeError, match="size mismatch"):
-        network((MIXED, 9.0)).load_state_dict(network((MIXED,)).state_dict())
+@pytest.mark.parametrize("longest", [1.0, 7.0, 30.0])
+def test_a_file_with_another_longest_delay(longest):
+    """It is loaded with the delays, whatever the new network was built with.
+
+    Caught: a file that is refused, or half loaded, because its delays are longer; the
+    spikes under way lost.
+    """
+    first, second = random_spikes(50, 2, SOURCE).split([20, 30])
+    net, other = network((MIXED, 9.0)), network((torch.zeros(SOURCE), longest))
+    run(net, first)
+    other.load_state_dict(net.state_dict())
+    for monitor in net.monitors.values():
+        monitor.reset_state_variables()
+    assert torch.equal(run(other, second), run(net, second))
+    assert connection(other).pipeline[0].max_delay == 9.0
+
+
+@pytest.mark.parametrize("before", [None, M.PostPre, M.Rmax])
+@pytest.mark.parametrize("after", [None, M.PostPre, M.Rmax])
+def test_a_file_of_a_network_with_another_rule(before, after):
+    """Trained with a rule and tested without: the spikes under way arrive.
+
+    Caught: the missing or needless buffers of a rule reported as an error; buffers taken
+    over that no rule keeps up to date.
+    """
+    first, second = random_spikes(40, 2, SOURCE).split(20)
+    net, other = (network((MIXED,), rule=r, srm=True) for r in (before, after))
+    run(net, first, reward=0.5)
+    other.load_state_dict(net.state_dict())
+    delay = connection(other).pipeline[0]
+    assert (delay.fired is not None) == (None not in (before, after))
+    w = connection(net).w.clone()
+    arrived = run(other, second[:1], reward=0.5)  # before the weights change
+    late = moved(torch.cat((first, second)), MIXED).flatten(2).float() @ w
+    torch.testing.assert_close(arrived[0], late[19])
+    run(other, second[1:], reward=0.5)
+
+
+def test_a_file_at_another_time_step():
+    """Caught: buffers taken over whose steps are of another length."""
+    net = network((MIXED,), dt=0.5)
+    run(net, random_spikes(5, 2, SOURCE))
+    with pytest.raises(RuntimeError, match="time step differs"):
+        network((MIXED,)).load_state_dict(net.state_dict())
+
+
+def test_saved_without_a_network():
+    """Caught: an error, for there is no time step yet."""
+    net = network((MIXED,))
+    connection(net).dt = None
+    state = connection(net).state_dict()
+    assert torch.equal(state["feature.d"], MIXED)
+    connection(net).load_state_dict(state)
+
+
+def test_number_types():
+    """A delay is a time and keeps its digits when the weights change their type.
+
+    Caught: 19.7 ms as 19.703 in half precision, which is above the longest.
+    """
+    for change in ("half", "double", "bfloat16"):
+        conn = connection(network((19.7,)))
+        getattr(conn, change)()
+        assert conn.pipeline[1].value.dtype != torch.float32
+        assert conn.pipeline[0].value.dtype == torch.float32
+        assert conn.pipeline[0]._steps() == (20, 21)
+
+
+def test_set_to_a_number():
+    """Caught: an error at the next step; a number that is left out of the file."""
+    net = network((MIXED,))
+    connection(net).pipeline[0].value = 4.0
+    assert connection(net).state_dict()["feature.d"] == 4.0
+    spikes = random_spikes(20, 2, SOURCE)
+    late = moved(spikes, 4.0).flatten(2).float() @ W
+    torch.testing.assert_close(run(net, spikes)[1:], late[:-1])
+
+
+def test_a_shallow_copy():
+    """Caught: two features that move each other's place in their buffers."""
+    delay, spikes = tf.Delay("d", MIXED), random_spikes(30, 2, SOURCE)
+    nets = [network(), network()]
+    for net, d in zip(nets, (delay, copy.copy(delay))):
+        connection(net).insert_pipeline(d, 0)
+    parts = [[run(net, part) for net in nets] for part in spikes.split(10)]
+    whole = run(network((MIXED,)), spikes)
+    for net, given in zip(nets, zip(*parts)):
+        assert torch.equal(torch.cat(given), whole)
 
 
 def test_in_and_out_of_inference_mode():
@@ -453,16 +644,22 @@ def test_one_delay_per_connection_and_no_gradient():
     with pytest.raises(ValueError, match="one Delay"):
         connection(net).append_pipeline(tf.Delay("more", 1.0))
     assert len(connection(net).pipeline) == 2
+    connection(net).pipeline.append(tf.Delay("more", 1.0))  # past the check
+    with pytest.raises(ValueError, match="one Delay"):
+        run(net, random_spikes(2, 2, SOURCE))
+    connection(net).pipeline.pop()
     with pytest.raises(ValueError, match="gradient"):
         connection(net).compute(torch.ones(2, *SOURCE, requires_grad=True))
 
 
 def test_taken_out():
-    """Caught: rules that go on reading the arrivals of a ``Delay`` that is gone."""
+    """Caught: rules that go on reading the arrivals of a ``Delay`` that is gone, for a
+    step or for good."""
     net = network((3.0,), rule=M.PostPre)
     spikes = random_spikes(20, 2, SOURCE)
     run(net, spikes)
     connection(net).remove_pipeline(connection(net).pipeline[0])
+    assert torch.equal(connection(net).pre("s"), net.layers["in"].s.flatten(1))
     run(net, spikes)
     assert connection(net)._delay is None
     assert torch.equal(connection(net).pre("s"), net.layers["in"].s.flatten(1))

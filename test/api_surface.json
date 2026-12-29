@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "conduction delays for multicompartment connections: the new feature Delay",
+  "reason": "Delay.late and Delay.is_read_early: a Delay acts before the other features, and rules that learn in compute() read the arrivals",
   "date": "2026-12-29",
-  "commit": "ef5f172",
+  "commit": "1d22d5b",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -186,6 +186,11 @@
    "date": "2026-12-29",
    "commit": "ef5f172",
    "reason": "conduction delays for multicompartment connections: the new feature Delay"
+  },
+  {
+   "date": "2026-12-29",
+   "commit": "1d22d5b",
+   "reason": "Delay.late and Delay.is_read_early: a Delay acts before the other features, and rules that learn in compute() read the arrivals"
   }
  ],
  "surface": {
@@ -694,6 +699,8 @@
   "bindsnet.network.topology_features.Delay.arrived": "(self, var, source)",
   "bindsnet.network.topology_features.Delay.compute": "(self, s)",
   "bindsnet.network.topology_features.Delay.extra_state_tensors": "(self)",
+  "bindsnet.network.topology_features.Delay.is_read_early": "(self)",
+  "bindsnet.network.topology_features.Delay.late": "(self, key, now)",
   "bindsnet.network.topology_features.Delay.load_extra_state_tensors": "(self, tensors)",
   "bindsnet.network.topology_features.Delay.prime_feature": "(self, connection, device, **kwargs)",
   "bindsnet.network.topology_features.Delay.remember": "(self, source)",

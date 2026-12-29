@@ -338,6 +338,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
         """
         from ..learning.MCC_learning import Rmax
 
+        self._find_delay()
         per_target = None
         for i, f in enumerate(self.pipeline):
             how = getattr(f, "_rewrites", None)
@@ -360,22 +361,27 @@ class AbstractMulticompartmentConnection(ABC, Module):
                     "must be in the same pipeline"
                 )
         rules = [getattr(f, "learning_rule", None) for f in self.pipeline]
-        reward, delay = any(isinstance(rule, Rmax) for rule in rules), None
+        reward = any(isinstance(rule, Rmax) for rule in rules)
         for f in self.pipeline:
-            if getattr(f, "_moves", False):
-                if delay is not None:
-                    raise ValueError(
-                        f"features {delay.name!r} and {f.name!r}: a connection has one "
-                        "Delay; add the two times"
-                    )
-                delay = f
-            elif reward and getattr(f, "op", None) == "spikes":
+            if reward and getattr(f, "op", None) == "spikes" and f is not self._delay:
                 warnings.warn(
                     f"feature {f.name!r}: Rmax no longer follows the reward gradient. It "
                     "holds the derivative of the voltage by the weight (Vasilaki et al. "
                     "2009, eq. 8). With this feature that is in proportion to what each "
                     "spike released, and the rule reads the plain spikes"
                 )
+
+    _delay = None  # the ``Delay`` of the pipeline
+
+    def _find_delay(self) -> None:
+        delays = [f for f in self.pipeline if getattr(f, "_moves", False)]
+        if len(delays) > 1:
+            raise ValueError(
+                f"features {delays[0].name!r} and {delays[1].name!r}: a connection has "
+                "one Delay; add the two times"
+            )
+        # Past ``Module.__setattr__``, which takes ten times as long.
+        self.__dict__["_delay"] = delays[0] if delays else None
 
     @abstractmethod
     def compute(self, s: torch.Tensor) -> None:
@@ -445,6 +451,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
         self.feature_index.pop(feature.name, None)
         # Another feature may have the same name.
         self.feature_index.update((f.name, f) for f in self.pipeline)
+        self._find_delay()
 
     def _apply(self, fn, recurse=True):
         # language=rst
@@ -468,7 +475,10 @@ class AbstractMulticompartmentConnection(ABC, Module):
         for feature in self.pipeline:
             value = getattr(feature, "value", None)
             if isinstance(value, torch.Tensor):
-                _write_data(value, fn(value.data))
+                new = fn(value.data)
+                if getattr(feature, "_moves", False):  # times in ms, not weights
+                    new = value.data.to(new.device)
+                _write_data(value, new)
                 self.device = value.device
             keep = bool(getattr(feature, "_per_sample", ()))
             _move_tensors(feature, fn, skip=("value",), keep_type=keep)
@@ -819,7 +829,6 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
     # reads :meth:`delivered_trace`.
     keep_delivered_trace = False
     _delivered = None
-    _delay = None  # the ``Delay`` of the pipeline, which _fold() finds
 
     def __init__(
         self,
@@ -1165,19 +1174,26 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             saved = take(key)
             if saved is not None:
                 self._load_value(f, saved, key, error_msgs)
-            extras = {}
-            for name, now in getattr(f, "extra_state_tensors", dict)().items():
-                t = take(f"{key}.{name}")
+            extras, now = {}, getattr(f, "extra_state_tensors", dict)()
+            optional = getattr(f, "_optional", ())  # the feature checks their shape
+            for name in dict.fromkeys((*now, *optional)):
+                t = take(f"{key}.{name}", missing=name not in optional)
                 first = name in getattr(f, "_per_sample", ())  # any number of samples
-                if t is not None and t.shape[first:] != now.shape[first:]:
+                if t is None or name in optional:
+                    pass
+                elif t.shape[first:] != now[name].shape[first:]:
                     error_msgs.append(
                         f"size mismatch for {key}.{name}: the checkpoint has shape "
-                        f"{tuple(t.shape)}, the current one {tuple(now.shape)}."
+                        f"{tuple(t.shape)}, the current one {tuple(now[name].shape)}."
                     )
-                elif t is not None:
+                    continue
+                if t is not None:
                     extras[name] = t
             if extras:
-                f.load_extra_state_tensors(extras)
+                try:
+                    f.load_extra_state_tensors(extras)
+                except ValueError as error:
+                    error_msgs.append(f"{key}: {error}")
             if hasattr(f, "load_mask"):  # a ``Weight``
                 mask = take(f"{key}.mask", missing=f.mask is not None)
                 try:
@@ -1377,7 +1393,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         * ``add`` term  ``b``: ``B <- B + b``
         * ``sub`` term  ``b``: ``B <- B - b``
 
-        A feature with ``op = "spikes"`` changes ``s`` before it meets ``A``.
+        A feature with ``op = "spikes"`` changes ``s`` before it meets ``A``. A ``Delay``
+        acts before all others, which get the spikes that arrive.
 
         ``B`` stays ``None`` (unallocated) unless an additive feature is present, so a
         purely multiplicative pipeline is exactly the shape's product of ``s`` and ``A``.
@@ -1390,19 +1407,33 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             # less time than ``clone``, which is a memory copy. Past ``Module.__setattr__``.
             x = self.source.x
             self.__dict__["_delivered"] = x * 1.0 if x.is_cuda else x.clone()
-        fold = self._fold_cache
-        if fold is None or not fold.fresh(self.pipeline):
-            fold = self._fold(s.flatten(1))
-        if self.keep_delivered_trace and self._delay is not None:
-            self.__dict__["_delivered"] = self._delay._late("sent_trace", self.source.x)
-        for f in fold.on_spikes:
-            s = f.compute(s)
+        s, fold = self._arrive(s)
         out = self._output(s, fold)
         for fn in fold.deferred:
             fn()
         if self.traces:
             self.activity = out.flatten(1)
         return out
+
+    def _arrive(self, s: torch.Tensor) -> tuple:
+        # The spikes as they reach the weights, and the features combined.
+        fold = self._fold_cache
+        stale = fold is None or not fold.fresh(self.pipeline)
+        if stale:
+            self._find_delay()
+        delay = self._delay
+        if delay is not None:
+            if self.keep_delivered_trace and self._delivered is not None:
+                x = delay.late("sent_trace", self._delivered)
+                self.__dict__["_delivered"] = x
+            elif self.source.traces and delay.is_read_early():
+                delay.late("sent_trace", self.source.x)
+            s = delay.compute(s)
+        if stale:
+            fold = self._fold(s.flatten(1))
+        for f in fold.on_spikes:
+            s = f.compute(s)
+        return s, fold
 
     def _output(self, s: torch.Tensor, fold: _Fold) -> torch.Tensor:
         # ``[batch, *target.shape]``
@@ -1432,7 +1463,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         for f in self.pipeline:
             op = getattr(f, "op", "mul")
             if op == "spikes":  # has no part in ``a``, so it does not make it stale
-                on_spikes += (f,)
+                if f is not self._delay:  # which has acted already
+                    on_spikes += (f,)
                 continue
             factor = f.compute(s)
             # Side effects of a step (weight normalization at every time step) run
@@ -1515,7 +1547,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             # One weight and nothing else: ``a`` is its own tensor, which shows a change
             # in place by itself.
             made_from = [(*made_from[0][:2], None)]
-            if len(self.pipeline) == 1 + len(on_spikes):
+            if len(self.pipeline) == 1 + len(on_spikes) + (self._delay is not None):
                 may_learn = not made_from[0][0].value_only
         elif any(n is None and isinstance(v, torch.Tensor) for _, v, n in made_from):
             # Made in inference mode: torch does not count its changes, so nothing would
@@ -1534,8 +1566,6 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         fold.a, fold.bias, fold.offset, fold.averaged = a, bias, offset, averaged
         fold.deferred, fold.made_from, fold.may_learn = deferred, made_from, may_learn
         fold.on_spikes, fold.masked = on_spikes, masked
-        delays = [f for f in on_spikes if getattr(f, "_moves", False)]
-        self.__dict__["_delay"] = delays[0] if delays else None
         self.__dict__["_fold_cache"] = fold if constant else None
         return fold
 
@@ -1554,11 +1584,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         """
         name = "s_w" if self._old_habits else "out_w"
         if self._old_habits:
-            new, fold = s, self._fold_cache
-            if fold is None or not fold.fresh(self.pipeline):
-                fold = self._fold(s.flatten(1))
-            for f in fold.on_spikes:
-                new = f.compute(new)
+            new, fold = self._arrive(s)
         else:
             new = self.compute(s)
         past = getattr(self, name)

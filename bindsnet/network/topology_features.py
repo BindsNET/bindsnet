@@ -1299,17 +1299,21 @@ class Delay(AbstractFeature):
     spike has arrived strengthens the synapse, whenever that spike was fired.
 
     What is under way is kept for each sample. It ends with ``reset_state_variables`` and
-    with another number of samples, not with a run. Its place in the pipeline does not
-    matter, and a connection has one at most.
+    with another number of samples, not with a run. A connection has one at most. It acts
+    before the other features, wherever it stands in the pipeline.
     """
 
     op = "spikes"
     _rewrites = "keeps state"
     _moves = True  # changes when a spike arrives, and not its size
     # The last steps, ``[batch, steps, source.n]``: what :meth:`compute` was given, and
-    # ``source.x`` at that time; and what learning rules read, ``source.s`` and
-    # ``source.x`` after the step. The two pairs differ by a step, or by none (one_step).
+    # ``source.x`` at that time; and ``source.s`` and ``source.x`` in the connection's
+    # update(). The two pairs differ by a step, or by none (one_step).
     _per_sample = ("sent", "sent_trace", "fired", "fired_trace")
+    _optional = _per_sample  # in a file: only those that its network used
+    _early = (
+        False  # whether rules read the first pair: ``Updating`` learns in compute()
+    )
 
     def __init__(
         self,
@@ -1325,25 +1329,45 @@ class Delay(AbstractFeature):
             each step then delivers what was fired the new delay ago, so a longer delay can
             deliver a spike twice, and a shorter one can leave a spike out.
         :param max_delay: The longest delay in ms that ``value`` may be given later, by
-            default the longest in ``value``. So many steps are kept.
+            default the longest in ``value``. So much is kept. When it is changed, what is
+            under way is lost. It is saved with the network and loaded with it.
         """
         self.name = name
         value = _read_tensor("value", value, dtype=torch.float32).detach().clone()
         longest = float(value.max()) if value.numel() else 0.0
         self.max_delay = longest if max_delay is None else float(max_delay)
         self._check_values(value)
-        self._at = dict.fromkeys(self._per_sample, 0)  # where the last step is
+        self._rest()
         super().__init__(name=name, value=value, range=[0.0, self.max_delay])
+
+    @property
+    def value(self) -> torch.Tensor:
+        # language=rst
+        """
+        The delay in ms, one number or one per source neuron, always in ``float32``. It may
+        be set to a number or a tensor.
+        """
+        return self._value
+
+    @value.setter
+    def value(self, value: Union[torch.Tensor, float]) -> None:
+        device = self._value.device if "_value" in vars(self) else None
+        self._value = _read_tensor("value", value, dtype=torch.float32, device=device)
 
     def compute(self, s) -> torch.Tensor:
         # language=rst
         """
         The spikes that arrive in this step, ``[batch, *source.shape]``.
         """
-        return self._late("sent", s)
+        self._early = True
+        return self.late("sent", s)
 
-    def _late(self, key: str, now: torch.Tensor) -> torch.Tensor:
-        # Keeps ``now`` and gives what it was a delay ago.
+    def late(self, key: str, now: torch.Tensor) -> torch.Tensor:
+        # language=rst
+        """
+        Keep ``now``, the value of this step, under the name ``key``, and return the value
+        of a delay ago.
+        """
         steps, length = self._steps()
         if length == 1:
             return now
@@ -1363,7 +1387,7 @@ class Delay(AbstractFeature):
                     f"feature {self.name!r}: activity of shape {tuple(now.shape)} from a "
                     f"source layer of {self._n} neurons"
                 )
-            past = self._empty(length, len(flat), flat.dtype)
+            past = flat.new_zeros(len(flat), length, self._n)
         dtype = torch.promote_types(past.dtype, flat.dtype)
         if past.dtype != dtype:
             past = past.to(dtype)
@@ -1382,11 +1406,6 @@ class Delay(AbstractFeature):
             found = past.gather(1, row.expand(len(past), 1, -1))
         return found.view(shape)
 
-    def _empty(self, length: int, batch_size: int, dtype=torch.bool) -> torch.Tensor:
-        return torch.zeros(
-            batch_size, length, self._n, dtype=dtype, device=self.value.device
-        )
-
     def _steps(self) -> tuple:
         # The delay in steps, one number or ``[1, 1, source.n]``, and how many steps are
         # kept. Worked out again when ``value`` or ``dt`` has changed.
@@ -1400,8 +1419,11 @@ class Delay(AbstractFeature):
             value = self.value.detach().double().cpu()
             self._check_values(value)
             self._check_shape(self.connection.topology)
-            steps = (value / float(dt)).round().long().flatten()
-            length = round(self.max_delay / float(dt)) + 1
+            # Rounded in the same way, or the longest delay could be longer than what is
+            # kept: 0.15 ms are 1.4999999999999998 steps of 0.1, and 1.50000006 as float32.
+            longest = torch.tensor(self.max_delay, dtype=torch.float32).double()
+            length = int((longest / float(dt)).round()) + 1
+            steps = (value / float(dt)).round().long().flatten().clamp(max=length - 1)
             if (steps == steps[0]).all():
                 steps = int(steps[0])
             else:
@@ -1418,6 +1440,7 @@ class Delay(AbstractFeature):
         Keep the spikes and the trace of ``source`` for the learning rules. The connection
         calls it once per step, before they run.
         """
+        self._early = False
         length = self._steps()[1]
         if length == 1 or not self._is_read():
             return
@@ -1434,33 +1457,41 @@ class Delay(AbstractFeature):
         steps, length = self._steps()
         if length == 1:
             return now
-        key = {"s": "fired", "x": "fired_trace"}.get(var)
+        pair = self._per_sample[:2] if self._early else self._per_sample[2:]
+        key = dict(zip("sx", pair)).get(var)
         if key is None:
             raise NotImplementedError(
                 f"feature {self.name!r} keeps the spikes and the trace of the source "
                 f"layer, not {var!r}, so a learning rule cannot read that behind a delay"
             )
         if getattr(self, key) is None:
+            if self._is_read():  # after a reset
+                return torch.zeros_like(now)
             raise RuntimeError(
-                f"feature {self.name!r} has kept nothing for a learning rule yet: rules "
-                "behind a delay run in the connection's update(), as those of a feature"
+                f"feature {self.name!r} keeps nothing for a learning rule, because no "
+                "feature of its connection has one"
             )
         return self._look_back(key, steps, now.shape)
 
     def _is_read(self) -> bool:
         return any(getattr(f, "_learns", False) for f in self.connection.pipeline)
 
-    def _kept(self) -> list:
-        # Those of ``_per_sample`` that this connection uses.
-        traces, keys = self.connection.source.traces, ["sent"]
-        if self.connection.keep_delivered_trace:
-            keys.append("sent_trace")
-        if self._is_read():
-            keys += ["fired", "fired_trace"] if traces else ["fired"]
-        return keys
+    def is_read_early(self) -> bool:
+        # language=rst
+        """
+        Whether a rule learns while the connection computes its output (``Updating``).
+        """
+        return any(getattr(f, "drives_update", False) for f in self.connection.pipeline)
+
+    def _is_kept(self, key: str) -> bool:
+        # Whether this connection uses that one of ``_per_sample``.
+        if key == "sent_trace":
+            return self.connection.keep_delivered_trace or self.is_read_early()
+        return key == "sent" or self._is_read()
 
     def _rest(self) -> None:
         self.sent = self.sent_trace = self.fired = self.fired_trace = None
+        self._at = dict.fromkeys(self._per_sample, 0)  # where the last step is
 
     def reset_state_variables(self) -> None:
         super().reset_state_variables()
@@ -1495,21 +1526,34 @@ class Delay(AbstractFeature):
             )
 
     # Saved in the state_dict by MulticompartmentConnection (``feature.<name>.<key>``):
-    # copies, the oldest step first.
+    # copies of what is under way, the oldest step first. A network with another rule, or
+    # none, takes what it uses; what it does not find starts empty.
     def extra_state_tensors(self) -> dict:
-        length, state = self._steps()[1], {}
-        if length == 1:
-            return state
-        for key in self._kept():
+        state = {"max_delay": torch.tensor(self.max_delay, dtype=torch.float64)}
+        for key in self._per_sample:
             past = getattr(self, key)
-            if past is None:
-                state[key] = self._empty(length, 1)
-            else:
-                state[key] = past.roll(length - 1 - self._at[key], 1)
+            if past is not None:
+                state[key] = past.roll(past.size(1) - 1 - self._at[key], 1)
         return state
 
     def load_extra_state_tensors(self, tensors: dict) -> None:
-        for key, past in tensors.items():
+        self._rest()
+        self._held = None
+        if "max_delay" in tensors:
+            self.max_delay = float(tensors["max_delay"])
+            self.range = [0.0, self.max_delay]
+        self._check_values(self.value)
+        length = None if self.connection.dt is None else self._steps()[1]
+        for key in self._per_sample:
+            past = tensors.get(key)
+            if past is None or not self._is_kept(key):
+                continue
+            if past.size(2) != self._n or length not in (None, past.size(1)):
+                raise ValueError(
+                    f"{key} holds {past.size(1)} steps of {past.size(2)} neurons, and "
+                    f"here {length} steps of {self._n} are kept: the time step differs, "
+                    "or the source layer"
+                )
             setattr(self, key, past.detach().clone().to(self.value.device))
             self._at[key] = past.size(1) - 1
 
