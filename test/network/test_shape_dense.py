@@ -780,6 +780,10 @@ LARGE_PIPELINES = {
         tf.ShortTermPlasticity("f", U=0.5, tc_rec=9.0, tc_facil=5.0),
         _large_weight(learning_rule=M.PostPre, nu=NU),
     ],
+    "delay": lambda n: [
+        tf.Delay("f", torch.arange(BIG[0]) % 3),
+        _large_weight(learning_rule=M.PostPre, nu=NU),
+    ],
     "one matrix per sample": lambda n: [
         tf.Weight("w", _sparse(n, *BIG), sparse=True, learning_rule=M.PostPre, nu=NU),
         tf.Weight("f", _sparse(*BIG), sparse=True),

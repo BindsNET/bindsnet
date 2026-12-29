@@ -360,9 +360,16 @@ class AbstractMulticompartmentConnection(ABC, Module):
                     "must be in the same pipeline"
                 )
         rules = [getattr(f, "learning_rule", None) for f in self.pipeline]
-        reward = any(isinstance(rule, Rmax) for rule in rules)
+        reward, delay = any(isinstance(rule, Rmax) for rule in rules), None
         for f in self.pipeline:
-            if reward and getattr(f, "op", None) == "spikes":
+            if getattr(f, "_moves", False):
+                if delay is not None:
+                    raise ValueError(
+                        f"features {delay.name!r} and {f.name!r}: a connection has one "
+                        "Delay; add the two times"
+                    )
+                delay = f
+            elif reward and getattr(f, "op", None) == "spikes":
                 warnings.warn(
                     f"feature {f.name!r}: Rmax no longer follows the reward gradient. It "
                     "holds the derivative of the voltage by the weight (Vasilaki et al. "
@@ -812,6 +819,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
     # reads :meth:`delivered_trace`.
     keep_delivered_trace = False
     _delivered = None
+    _delay = None  # the ``Delay`` of the pipeline, which _fold() finds
 
     def __init__(
         self,
@@ -871,8 +879,11 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         # language=rst
         """
         Variable ``var`` of the source layer (``"s"``, ``"x"``, ...), one row per sample,
-        in the form in which the shape's ``corr`` takes it.
+        in the form in which the shape's ``corr`` takes it. Behind a ``Delay`` it is that
+        of the spikes that arrive, for ``"s"`` and ``"x"``.
         """
+        if self._delay is not None:
+            return self.topology.layout(self._delay.arrived(var, self.source))
         return self.topology.layout(getattr(self.source, var))
 
     def post(self, var: str) -> torch.Tensor:
@@ -1382,6 +1393,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         fold = self._fold_cache
         if fold is None or not fold.fresh(self.pipeline):
             fold = self._fold(s.flatten(1))
+        if self.keep_delivered_trace and self._delay is not None:
+            self.__dict__["_delivered"] = self._delay._late("sent_trace", self.source.x)
         for f in fold.on_spikes:
             s = f.compute(s)
         out = self._output(s, fold)
@@ -1521,6 +1534,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         fold.a, fold.bias, fold.offset, fold.averaged = a, bias, offset, averaged
         fold.deferred, fold.made_from, fold.may_learn = deferred, made_from, may_learn
         fold.on_spikes, fold.masked = on_spikes, masked
+        delays = [f for f in on_spikes if getattr(f, "_moves", False)]
+        self.__dict__["_delay"] = delays[0] if delays else None
         self.__dict__["_fold_cache"] = fold if constant else None
         return fold
 
@@ -1582,6 +1597,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
 
         :param bool learning: Whether to allow connection updates.
         """
+        if self._delay is not None:
+            self._delay.remember(self.source)
         if kwargs.get("learning", self._old_habits) and not self.manual_update:
             # Pipeline learning. A feature driven by an ``Updating`` sub-feature
             # learns when that entry runs, so it is not updated a second time here.

@@ -60,6 +60,9 @@ rate per weight.
   longer follows the gradient of the reward, and warns: eq. 8 of its paper holds the
   derivative of the voltage by the weight, which is now in proportion to what each spike
   released.
+- **Behind a `Delay` rules act on the arrivals.** They read the spikes and the trace of each
+  source neuron as they were a delay ago. A spike that arrives just before the target fires
+  strengthens the synapse, whenever it was fired. This holds for every rule.
 - **Traces.** `traces_additive=False` (default) resets the trace to `trace_scale` on
   each spike (Morrison's saturating trace with A = 1); `traces_additive=True` adds
   `trace_scale` per spike (the accumulating trace, which is what Diehl & Cook use).

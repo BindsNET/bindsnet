@@ -241,6 +241,17 @@ arrives as :code:`U` times the weight:
     tiring = ShortTermPlasticity(name='short_term', U=0.5, tc_rec=800.0, tc_facil=0.0)
     connection.insert_pipeline(tiring, 0)
 
+:code:`Delay` lets spikes arrive later, by one time for all source neurons or one for each. Learning rules then act on
+the arrivals. The time is added to the one step that every connection takes:
+
+.. code-block:: python
+
+    from bindsnet.network.topology_features import Delay
+
+    # From 0 to 19 ms, one per source neuron; with the step of 1 ms, 1 to 20 ms in all.
+    delay = Delay(name='delay', value=torch.randint(0, 20, source.shape))
+    connection.insert_pipeline(delay, 0)
+
 How the weights lie between the two layers is set by the connection's :code:`topology`, an object of
 :py:mod:`bindsnet.network.shapes`. The default, :code:`Dense`, has one weight for every pair of neurons. A connection
 with a new geometry is a subclass of :py:class:`bindsnet.network.shapes.base.Topology`; a new computation on each synapse

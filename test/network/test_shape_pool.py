@@ -381,6 +381,7 @@ def _features():
         "ShortTermPlasticity": lambda: tf.ShortTermPlasticity(
             "s", U=0.5, tc_rec=800.0, tc_facil=0.0
         ),
+        "Delay": lambda: tf.Delay("d", 3.0),
         "Normalization": lambda: tf.Normalization("n", w()),
         "Updating": lambda: tf.Updating("u", w()),
     }

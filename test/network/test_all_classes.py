@@ -516,6 +516,7 @@ FEATURE_PIPELINES = {
         tf.ShortTermPlasticity("s", U=0.5, tc_rec=800.0, tc_facil=50.0),
         w,
     ],
+    "Delay": lambda w: [tf.Delay("d", torch.arange(SRC_N) % 4), w],
     "AdaptationBaseSynapsHistory": lambda w: [
         w,
         tf.AdaptationBaseSynapsHistory("a", _rand(SRC_N, TGT_N), ann_values=_ann()),

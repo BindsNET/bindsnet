@@ -378,6 +378,33 @@ responses follow
 Checked against both equations, and on random spike trains against a loop over single spikes,
 for every connection shape with weights, in ``test/network/test_short_term_plasticity.py``.
 
+Conduction delays
+~~~~~~~~~~~~~~~~~
+The ``Delay`` feature lets the spikes of source neuron :math:`i` arrive :math:`d_i` later, as in
+Izhikevich (2006), *Neural Computation* 18:245, and learning rules act on the arrivals
+(Sect. A.3 there): they read
+
+.. math::
+
+   s_i(t - d_i), \qquad x_i(t - d_i)
+
+in place of the spikes and the trace of the source layer. A target spike just after an arrival
+strengthens the synapse, whenever the source spike was fired. This holds for every rule of
+``MCC_learning``, and for one of your own that reads ``connection.pre("s")`` and ``pre("x")``.
+
+* ``value`` is in ms, one number or one per source neuron, and is rounded to the nearest step.
+  The paper has one delay per synapse; two connections between the same layers are not
+  possible, so neurons with several delays need a source layer for each.
+* **It is added to the step that Network.run takes** from a spike to its arrival. For a delay of
+  5 ms in all, at ``dt=1``, give 4.
+* The connection keeps the last ``max_delay`` of every sample. Spikes that are under way
+  arrive in the next run, and are lost by ``reset_state_variables``.
+* When ``value`` changes, each step delivers what was fired the new delay ago. A longer delay
+  can deliver a spike twice, and a shorter one can leave a spike out.
+
+Checked with the example of Fig. 2 of the paper, and against networks whose input was moved by
+hand, for every rule, in ``test/network/test_delay.py``.
+
 Known deviations from the papers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 * ``PostPre`` is not the Diehl & Cook (2015) rule (see the note above). The
