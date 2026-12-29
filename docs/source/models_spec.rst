@@ -380,22 +380,24 @@ for every connection shape with weights, in ``test/network/test_short_term_plast
 
 Conduction delays
 ~~~~~~~~~~~~~~~~~
-The ``Delay`` feature lets the spikes of source neuron :math:`i` arrive :math:`d_i` later, as in
-Izhikevich (2006), *Neural Computation* 18:245, and learning rules act on the arrivals
-(Sect. A.3 there): they read
+The ``Delay`` feature lets the spikes of source neuron :math:`i` arrive at target :math:`j`
+:math:`d_{ij}` later, as in Izhikevich (2006), *Neural Computation* 18:245, and learning rules
+act on the arrivals (Sect. A.3 there): they read
 
 .. math::
 
-   s_i(t - d_i), \qquad x_i(t - d_i)
+   s_i(t - d_{ij}), \qquad x_i(t - d_{ij})
 
 in place of the spikes and the trace of the source layer. This holds for every rule of
 ``MCC_learning``, and for one of your own that reads ``connection.pre("s")`` and ``pre("x")``.
 With ``PostPre``, a target spike just after an arrival strengthens the synapse, whenever the
 source spike was fired.
 
-* ``value`` is in ms, one number or one per source neuron, and is rounded to the nearest step.
-  The paper has one delay per synapse; two connections between the same layers are not
-  possible, so neurons with several delays need a source layer for each.
+* ``value`` is in ms: one number, one per source neuron, or one per synapse as in the paper,
+  ``[source.n, target.n]``. It is rounded to the nearest step.
+* **One delay per synapse costs more**, for each synapse has to look up its own arrival. It
+  needs the ``Dense`` shape, and does not go with the adaptation features or with a mean over
+  the source layer. If the synapses of a neuron may share a delay, give one per neuron.
 * **It is added to the step that Network.run takes** from a spike to its arrival. For a delay of
   5 ms in all, at ``dt=1``, give 4. With ``one_step=True`` and the source layer added before
   the target there is no such step: give 5.
@@ -407,7 +409,9 @@ source spike was fired.
   can deliver a spike twice, and a shorter one can leave a spike out.
 
 Checked with the example of Fig. 2 of the paper, and against networks whose input was moved by
-hand, for every rule, in ``test/network/test_delay.py``.
+hand, for every rule, in ``test/network/test_delay.py``; with a delay per synapse against a loop
+over single synapses, and against a network with a source neuron for each synapse, in
+``test/network/test_delay_synapse.py``.
 
 Known deviations from the papers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

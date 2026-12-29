@@ -61,7 +61,8 @@ rate per weight.
   derivative of the voltage by the weight, which is now in proportion to what each spike
   released.
 - **Behind a `Delay` rules act on the arrivals.** They read the spikes and the trace of each
-  source neuron as they were a delay ago. This holds for every rule. With `PostPre`, a spike
+  source neuron as they were a delay ago; with a delay per synapse, each synapse those of its
+  own delay. This holds for every rule. With `PostPre`, a spike
   that arrives just before the target fires strengthens the synapse, whenever it was fired.
 - **Traces.** `traces_additive=False` (default) resets the trace to `trace_scale` on
   each spike (Morrison's saturating trace with A = 1); `traces_additive=True` adds

@@ -38,6 +38,7 @@ from bindsnet.network.shapes.base import (
     mean_per_sample,
     spread,
 )
+from bindsnet.network.shapes.dense import _DenseArrivals
 from bindsnet.utils import im2col_indices
 
 
@@ -381,7 +382,16 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 "one Delay; add the two times"
             )
         # Past ``Module.__setattr__``, which takes ten times as long.
-        self.__dict__["_delay"] = delays[0] if delays else None
+        self.__dict__["_delay"] = delay = delays[0] if delays else None
+        # With a delay per synapse the source side has another form, and so the shape.
+        late = isinstance(self.topology, _DenseArrivals)
+        if delay is not None and delay.per_synapse:
+            delay.check_pipeline(self.pipeline)
+            if not late:
+                self.topology.connected = True
+                self.topology, delay._held = _DenseArrivals(self.topology), None
+        elif late:
+            self.topology = self.topology.plain
 
     @abstractmethod
     def compute(self, s: torch.Tensor) -> None:
@@ -1428,11 +1438,17 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
                 self.__dict__["_delivered"] = x
             elif self.source.traces and delay.is_read_early():
                 delay.late("sent_trace", self.source.x)
-            s = delay.compute(s)
+            late = delay.compute(s)
+            if not delay.per_synapse:
+                s = late
         if stale:
             fold = self._fold(s.flatten(1))
         for f in fold.on_spikes:
             s = f.compute(s)
+        if delay is not None and delay.per_synapse:
+            # There is no one row of arrivals. What changes the size of a spike depends on
+            # the time between spikes only, so it may as well act before the delay.
+            s = delay.late("resized", s) if fold.on_spikes else late
         return s, fold
 
     def _output(self, s: torch.Tensor, fold: _Fold) -> torch.Tensor:

@@ -628,7 +628,7 @@ def test_on_a_graphics_card():
         ((5.0, 4.0), "from 0 to max_delay = 4"),
         ((1.0, float("inf")), "max_delay takes"),
         ((torch.ones(6),), "one per source neuron"),
-        ((torch.ones(6, 4),), "one per source neuron"),
+        ((torch.ones(4, 6),), "one per source neuron"),
     ],
 )
 def test_bad_delays(delay, message):

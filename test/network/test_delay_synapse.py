@@ -1,0 +1,697 @@
+"""``Delay`` with one value per synapse (Izhikevich 2006, *Neural Comput.* 18:245, Fig. 2
+and Sect. A.3).
+
+It is compared with the example of the paper's Fig. 2, with a loop over single synapses, and
+with a plain network that has a source neuron of its own for every synapse, whose input was
+moved by hand. Each docstring names the deliberate wrong changes that its test was seen to
+catch.
+"""
+
+import copy
+
+import pytest
+import torch
+from test_delay import (
+    RULES,
+    SOURCE,
+    TARGET,
+    W,
+    _by_pickle,
+    connection,
+    moved,
+    needs_gpu,
+    network,
+    random_spikes,
+    run,
+)
+
+from bindsnet.learning import MCC_learning as M
+from bindsnet.network import Network
+from bindsnet.network import topology as T
+from bindsnet.network import topology_features as tf
+from bindsnet.network.monitors import Monitor
+from bindsnet.network.nodes import CSRMNodes, Input, LIFNodes, SRM0Nodes
+from bindsnet.network.shapes import Conv, Dense
+from bindsnet.network.shapes.dense import _DenseArrivals
+
+# ms, one per synapse; neither 1 nor 4 ms is there, and no row or column is all alike.
+EACH = torch.tensor(
+    [
+        [0.0, 7.0, 2.0, 3.0],
+        [5.0, 0.0, 6.0, 2.0],
+        [2.0, 2.0, 0.0, 7.0],
+        [3.0, 5.0, 7.0, 0.0],
+        [6.0, 3.0, 5.0, 5.0],
+        [7.0, 6.0, 3.0, 2.0],
+    ]
+)
+WAYS = ["entries", "product", "source", "target"]
+
+
+@pytest.fixture(params=[*WAYS, None], ids=lambda w: w or "cheapest")
+def way(request, monkeypatch):
+    """Computes everything in one way, where that way exists."""
+    if request.param is not None:
+
+        def force(self, pre, per_delay, spikes):
+            ways = {"entries", "product", *spikes()}
+            return request.param if request.param in ways else "entries"
+
+        monkeypatch.setattr(_DenseArrivals, "_cheapest", force)
+    return request.param
+
+
+def by_single_synapses(spikes, delay, w, dt=1.0):
+    """What arrives at each target, ``[time, batch, target]``: one spike and one synapse at
+    a time."""
+    steps, spikes = len(spikes), spikes.flatten(2)
+    out = torch.zeros(steps, spikes.size(1), w.size(1))
+    for t, b, i in spikes.nonzero().tolist():
+        for j in range(w.size(1)):
+            late = t + round(float(delay[i, j]) / dt)
+            if late < steps:
+                out[late, b, j] += float(spikes[t, b, i]) * w[i, j]
+    return out
+
+
+def one_neuron_per_synapse(
+    batch=2, rule=None, additive=False, delayed=False, dt=1.0, **options
+):
+    """The network of ``test_delay.network`` with 24 source neurons in place of 6, one for
+    every synapse. Neuron ``4 i + j`` reaches target ``j`` only."""
+    net = Network(dt=dt, batch_size=batch)
+    traces = dict(traces=True, traces_additive=additive or rule is M.Rmax)
+    net.add_layer(Input(24, tc_trace=10.0, **traces), "in")
+    if rule is M.Rmax:
+        out = SRM0Nodes(shape=TARGET, tc_decay=10.0, **traces)
+    else:
+        out = LIFNodes(shape=TARGET, thresh=-64.5, refrac=0, **traces)
+    net.add_layer(out, "out")
+    target = torch.arange(24) % 4
+    there = torch.zeros(24, 4, dtype=torch.bool)
+    there[torch.arange(24), target] = True
+    value = torch.zeros(24, 4)
+    value[there] = W.flatten()
+    options = {"nu": (0.01, 0.02), "range": [-2.0, 2.0], **options}
+    nu = options["nu"]
+    if isinstance(nu[0], torch.Tensor):
+        large = [torch.zeros(24, 4) for _ in nu]
+        for new, rate in zip(large, nu):
+            new[there] = rate.flatten()
+        options["nu"] = large
+    weight = tf.Weight("w", value, learning_rule=rule, mask=~there, **options)
+    conn = T.MulticompartmentConnection(
+        *net.layers.values(), "cpu", [weight], traces=True
+    )
+    net.add_connection(conn)
+    net.add_monitor(Monitor(conn, ["activity"]), "arrived")
+    net.add_monitor(Monitor(net.layers["out"], ["s"]), "spikes")
+    return net, lambda: connection(net).w[there].view(6, 4)
+
+
+def moved_for_each(spikes, delay=EACH, dt=1.0):
+    """The input of :func:`one_neuron_per_synapse`, moved by hand."""
+    every = spikes.flatten(2).repeat_interleave(4, dim=2)
+    return moved(every, delay.flatten(), dt)
+
+
+# --------------------------------------------------------------------------- #
+# Arrival                                                                     #
+# --------------------------------------------------------------------------- #
+
+
+def test_figure_2_in_one_connection():
+    """Neurons b, c, d reach a after 1, 5 and 9 ms, and e after 8, 5 and 1 ms. Fired in the
+    order d, c, b at 0, 4, 8 ms, they reach a together at 9 ms and e at three times; in the
+    order b, c, d at 0, 3, 7 ms, e together at 8 ms. ``Network.run`` takes 1 ms of each way.
+
+    Caught: a delay one step too long or too short; the steps in the reverse order; the
+    delays of another synapse.
+    """
+    way = torch.tensor([[1.0, 8.0], [5.0, 5.0], [9.0, 1.0]])  # b, c, d to a, e
+    for fired, together, target in (((8, 4, 0), 9, 0), ((0, 3, 7), 8, 1)):
+        net = Network()
+        net.add_layer(Input(3), "bcd")
+        net.add_layer(LIFNodes(2), "ae")
+        features = [tf.Delay("d", way - 1), tf.Weight("w", torch.ones(3, 2))]
+        conn = T.MulticompartmentConnection(
+            *net.layers.values(), "cpu", features, traces=True
+        )
+        net.add_connection(conn)
+        net.add_monitor(Monitor(conn, ["activity"]), "arrived")
+        spikes = torch.zeros(20, 1, 3, dtype=torch.bool)
+        for neuron, t in enumerate(fired):
+            spikes[t, 0, neuron] = True
+        net.run({"bcd": spikes}, time=20)
+        arrived = net.monitors["arrived"].get("activity")[:, 0]
+        assert arrived.sum(0).tolist() == [3, 3]
+        assert (arrived[:, target] == 3).nonzero().flatten().tolist() == [together]
+        assert arrived[:, 1 - target].max() == 1
+
+
+@pytest.mark.parametrize("one_step", [False, True])
+@pytest.mark.parametrize("dt", [0.5, 1.0])
+@pytest.mark.parametrize("longest", [None, 11.0])
+def test_every_spike_arrives_once(longest, dt, one_step, way):
+    """Caught: the delay counted in steps and not in ms; samples mixed; the weights of
+    another synapse; a buffer that is one step too short."""
+    spikes = random_spikes(50, 2, SOURCE)
+    given = run(network((EACH, longest), dt=dt), spikes, one_step=one_step)
+    late = by_single_synapses(spikes, EACH, W, dt)
+    if not one_step:
+        late = torch.cat((torch.zeros_like(late[:1]), late[:-1]))
+    torch.testing.assert_close(given, late)
+
+
+def test_activity_that_is_not_0_or_1(way):
+    """Caught: the size of a spike left out."""
+    size = torch.rand(20, 2, *SOURCE) * random_spikes(20, 2, SOURCE, p=0.5)
+    given = run(network((EACH,)), size)
+    torch.testing.assert_close(given[1:], by_single_synapses(size, EACH, W)[:-1])
+
+
+@pytest.mark.parametrize("rule", [None, *RULES])
+def test_equal_delays_are_those_per_neuron(rule):
+    """Delays that are alike for all synapses of a neuron give what one per neuron gives.
+
+    Caught: rows and columns of the delays exchanged.
+    """
+    each = torch.arange(6.0).view(SOURCE)
+    spikes, results = random_spikes(60, 2, SOURCE), []
+    for delay in (each, each.view(6, 1).expand(6, 4)):
+        torch.manual_seed(1)
+        net = network((delay,), rule=rule)
+        results.append((run(net, spikes, reward=0.7), connection(net).w))
+    for neuron, synapse in zip(*results, strict=True):
+        torch.testing.assert_close(neuron, synapse, rtol=1e-6, atol=1e-6)
+
+
+# --------------------------------------------------------------------------- #
+# Learning                                                                    #
+# --------------------------------------------------------------------------- #
+
+
+def _same_as_by_hand(
+    rule, batch, one_step=False, reward=0.7, additive=False, **options
+):
+    spikes = random_spikes(60, batch, SOURCE)
+    torch.manual_seed(1)  # SRM0Nodes draw their spikes
+    plain, weights = one_neuron_per_synapse(batch, rule, additive, **options)
+    by_hand = run(plain, moved_for_each(spikes), one_step=one_step, reward=reward)
+    torch.manual_seed(1)
+    net = network((EACH,), batch, rule=rule, additive=additive, **options)
+    given = run(net, spikes, one_step=one_step, reward=reward)
+    close = dict(rtol=2e-6, atol=2e-6)
+    torch.testing.assert_close(given, by_hand, **close)
+    s, expected = (n.monitors["spikes"].get("s") for n in (net, plain))
+    assert torch.equal(s, expected) and s.any()
+    w = connection(net).w
+    torch.testing.assert_close(w.to_dense(), weights(), **close)
+    assert not torch.allclose(w.to_dense(), W, atol=1e-3)
+
+
+@pytest.mark.parametrize("one_step", [False, True])
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("rule", RULES)
+def test_rules_act_on_arrivals(rule, batch, one_step, way):
+    """Every rule, computed in every way, gives the output, the spikes and the weights of a
+    plain network with one source neuron per synapse.
+
+    Caught: a rule that reads the arrivals of another delay; the plain trace; a sample's
+    spikes with another's trace; the second product of the reward rules left out.
+    """
+    _same_as_by_hand(rule, batch, one_step)
+
+
+@pytest.mark.parametrize("rule", RULES)
+@pytest.mark.parametrize(
+    "option", ["traces", "rates", "average", "reduction", "per sample"]
+)
+def test_rules_with_options(rule, option, way):
+    """Traces that add up, a rate for every weight, averaged changes, a reduction that is not
+    a sum, and a reward for each sample.
+
+    Caught: the reward of another sample; changes that are taken over by a later step.
+    """
+    rate = torch.rand(6, 4, generator=torch.Generator().manual_seed(3)) * 0.02
+    options = {
+        "traces": dict(additive=True),
+        "rates": dict(nu=(rate, rate.flip(0))),
+        "average": dict(average_update=3, continues_update=True),
+        "reduction": dict(reduction=torch.mean, nu=(0.05, 0.05)),
+        "per sample": dict(reward=torch.tensor([0.9, -0.4, 0.2]).view(3, 1, 1)),
+    }[option]
+    if option == "average" and rule not in (M.PostPre, M.Hebbian, M.MSTDP, M.MSTDPET):
+        pytest.skip("this rule does not average")
+    _same_as_by_hand(rule, 3, **options)
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("rule", [None, *RULES])
+def test_sparse_weights(rule, batch, way):
+    """Half of the weights stored: the numbers of the dense weights with a mask.
+
+    Caught: stored weights that read the delay of another synapse.
+    """
+    there = torch.rand(6, 4, generator=torch.Generator().manual_seed(2)) < 0.5
+    spikes, results = random_spikes(60, batch, SOURCE), []
+    for more in (dict(mask=~there), dict(sparse=True)):
+        torch.manual_seed(1)
+        net = network((EACH,), batch, rule=rule)
+        options = {} if rule is None else dict(nu=(0.01, 0.02), range=[-2.0, 2.0])
+        weight = tf.Weight("w", W * there, learning_rule=rule, **options, **more)
+        old = connection(net).pipeline[1]
+        connection(net).remove_pipeline(old)
+        connection(net).append_pipeline(weight)
+        results.append((run(net, spikes, reward=0.7), connection(net).w.to_dense()))
+    for dense, sparse in zip(*results, strict=True):
+        torch.testing.assert_close(dense, sparse, rtol=2e-6, atol=2e-6)
+    assert rule is None or not torch.allclose(results[0][1], W * there, atol=1e-3)
+
+
+@pytest.mark.parametrize("one_step", [False, True])
+@pytest.mark.parametrize("rule", [M.PostPre, M.WeightDependentPostPre, M.Hebbian])
+@pytest.mark.parametrize("tiring", [False, True])
+def test_updating_acts_on_arrivals(rule, one_step, tiring):
+    """``Updating`` learns while the connection computes its output, from the spikes, and
+    not from what ``ShortTermPlasticity`` makes of them. Also after a reset.
+
+    Caught: the spikes of the step before (one_step); a rule that finds nothing after a
+    reset; the sizes in the place of the spikes.
+    """
+    spikes, results = random_spikes(40, 2, SOURCE), []
+
+    def features(net):
+        conn = connection(net)
+        if tiring:
+            short = tf.ShortTermPlasticity("s", U=0.5, tc_rec=50.0, tc_facil=20.0)
+            conn.append_pipeline(short)
+        conn.append_pipeline(tf.Updating("u", conn.pipeline[-1 - tiring]))
+        return net
+
+    plain, weights = one_neuron_per_synapse(rule=rule)
+    for net, given in (
+        (plain, moved_for_each(spikes)),
+        (network((EACH,), rule=rule), spikes),
+    ):
+        run(features(net), spikes_first := given[:15], one_step=one_step)
+        assert len(spikes_first) == 15
+        net.reset_state_variables()
+        results.append(run(net, given, one_step=one_step))
+    torch.testing.assert_close(*results, rtol=2e-6, atol=2e-6)
+    torch.testing.assert_close(connection(net).w, weights(), rtol=2e-6, atol=2e-6)
+
+
+def test_a_rule_of_your_own():
+    """One that hands its arrivals to ``add`` works as it is.
+
+    Caught: ``pre`` in the form of the layer.
+    """
+
+    class Counts(M.MCC_LearningRule):
+        def update(self, **kwargs):
+            c = self.connection
+            self.add(c.pre("s"), torch.ones_like(c.post("s")), 1.0, 1.0)
+
+    spikes = random_spikes(30, 2, SOURCE)
+    net = network((EACH,), rule=Counts, range=[-1e3, 1e3])
+    run(net, spikes)
+    arrived = moved_for_each(spikes).sum((0, 1)).view(6, 4)
+    torch.testing.assert_close(connection(net).w, W + arrived)
+
+
+# --------------------------------------------------------------------------- #
+# Other features                                                              #
+# --------------------------------------------------------------------------- #
+
+
+def test_with_other_features(way):
+    """A bias, a second factor, weights per sample, and synapses that tire, in either order
+    with the ``Delay``.
+
+    Caught: a bias once per arrival; one sample's weights for all; the sizes of the spikes
+    not delayed.
+    """
+    spikes = random_spikes(40, 2, SOURCE)
+    late = by_single_synapses(spikes, EACH, W)[:-1]
+    per_sample = torch.stack((W, W.flip(0)))
+    for features, expected in (
+        ([tf.Bias("b", torch.arange(4.0))], late + torch.arange(4.0)),
+        ([tf.Weight("v", torch.full((6, 4), 0.5))], late * 0.5),
+        (
+            [tf.Weight("v", torch.stack((torch.ones(6, 4), W.flip(0) / W)))],
+            torch.stack(
+                [
+                    by_single_synapses(spikes[:, b : b + 1], EACH, per_sample[b])[
+                        :-1, 0
+                    ]
+                    for b in (0, 1)
+                ],
+                1,
+            ),
+        ),
+    ):
+        net = network((EACH,))
+        for f in features:
+            connection(net).append_pipeline(f)
+        torch.testing.assert_close(run(net, spikes)[1:], expected, rtol=1e-5, atol=1e-5)
+
+    def tires():
+        return tf.ShortTermPlasticity("s", U=0.5, tc_rec=50.0, tc_facil=20.0)
+
+    plain, _ = one_neuron_per_synapse()
+    connection(plain).append_pipeline(tires())
+    by_hand = run(plain, moved_for_each(spikes))
+    for place in (0, 1, 2):
+        net = network((EACH,))
+        connection(net).insert_pipeline(tires(), place)
+        torch.testing.assert_close(run(net, spikes), by_hand)
+
+
+def test_gradient_of_the_weights(way):
+    """Caught: a gradient that is lost in the memory of the large matrix."""
+    grads, spikes = [], random_spikes(12, 2, SOURCE, p=0.5)
+    late = by_single_synapses(spikes, EACH, torch.eye(4)[:0].new_ones(6, 4))
+    for by_hand in (True, False):
+        w = W.clone().requires_grad_()
+        if by_hand:
+            out = sum(
+                (moved_for_each(spikes)[t].view(2, 6, 4).float() * w)
+                .sum(1)
+                .pow(2)
+                .sum()
+                for t in range(12)
+            )
+        else:
+            conn = connection(network((EACH,)))
+            conn.pipeline[1].value = w
+            out = sum(conn.compute(s).pow(2).sum() for s in spikes)
+        out.backward()
+        grads.append(w.grad)
+    assert late.any()
+    torch.testing.assert_close(*grads)
+
+
+def test_window_targets():
+    """A CSRM layer gets the delayed spikes in its window. Caught: plain spikes there."""
+    target, source = CSRMNodes(shape=TARGET, res_window_size=5), Input(shape=SOURCE)
+    for layer in (source, target):
+        layer.compute_decays(1.0)
+        layer.set_batch_size(2)
+    for old in (True, False):
+        features = [tf.Delay("d", EACH), tf.Weight("w", W.clone())]
+        conn = T.MulticompartmentConnection(source, target, "cpu", features)
+        conn.dt, conn._old_habits = 1.0, old
+        spikes = random_spikes(20, 2, SOURCE)
+        late = by_single_synapses(spikes, EACH, W)
+        for t, s in enumerate(spikes):
+            window = conn.compute_window(s)
+            torch.testing.assert_close(window[:, -1], late[t])
+        torch.testing.assert_close(window[:, 0], late[t - 4])
+
+
+# --------------------------------------------------------------------------- #
+# How it is computed                                                          #
+# --------------------------------------------------------------------------- #
+
+
+def _arrivals(n, m, length, used, batch, rate):
+    source, target = Input(n), LIFNodes(m)
+    plain = Dense()
+    plain.bind(source, target)
+    shape = _DenseArrivals(plain)
+    g = torch.Generator().manual_seed(0)
+    values = torch.linspace(0, length - 1, used).round().long()
+    shape.set_delays(values[torch.randint(used, (n, m), generator=g)], length)
+    pre = torch.rand(batch, length * n, generator=g) < rate
+    return shape, pre, torch.rand(batch, m, generator=g) < rate
+
+
+@pytest.mark.parametrize("batch, used, rate, output, change", [
+    (1, 21, 0.01, "source", "target"),
+    (16, 21, 0.5, "product", "product"),
+    (1, 2, 0.5, "product", "product"),
+    (1, 21, 0.5, "entries", "entries"),
+])  # fmt: skip
+def test_which_way(batch, used, rate, output, change, monkeypatch):
+    """Few spikes, large batches, few delays, and neither. All ways give the same, also when
+    the spikes are taken in several pieces.
+
+    Caught: the most expensive way; the last piece left out.
+    """
+    shape, pre, post = _arrivals(30, 20, 21, used, batch, rate)
+    monkeypatch.setattr(_DenseArrivals, "_piece", 100)
+    a, chosen = torch.rand(30, 20), []
+    cheapest = _DenseArrivals._cheapest
+    monkeypatch.setattr(
+        _DenseArrivals,
+        "_cheapest",
+        lambda *x: chosen.append(cheapest(*x)) or chosen[-1],
+    )
+    trace = torch.rand(pre.shape)
+    out, corr = shape.apply(pre, a), shape.corr_sum(trace, post.float(), torch.sum)
+    assert chosen == [output, change]
+    for forced in WAYS:
+        monkeypatch.setattr(_DenseArrivals, "_cheapest", lambda *x: forced)
+        torch.testing.assert_close(shape.corr_sum(trace, post.float(), torch.sum), corr)
+        if forced != "target":
+            torch.testing.assert_close(shape.apply(pre, a), out)
+
+
+def test_the_large_matrix_follows_the_weights(monkeypatch):
+    """Caught: old weights kept after a change in place, after a new tensor, and after
+    another number type."""
+    monkeypatch.setattr(_DenseArrivals, "_cheapest", lambda *x: "product")
+    shape, pre, _ = _arrivals(6, 4, 5, 5, 3, 0.5)
+    a = torch.rand(6, 4)
+    for change in (
+        lambda a: a,
+        lambda a: a.mul_(2),
+        torch.rand_like,
+        torch.Tensor.double,
+    ):
+        a = change(a)
+        expected = (shape._read(pre) * a).sum(1)
+        for _ in range(2):
+            torch.testing.assert_close(shape.apply(pre, a), expected)
+
+
+# --------------------------------------------------------------------------- #
+# State                                                                       #
+# --------------------------------------------------------------------------- #
+
+
+def test_runs_in_parts_reset_and_other_samples():
+    """Caught: a buffer that ends with its run; one that outlives a reset."""
+    spikes = random_spikes(60, 2, SOURCE)
+    whole = run(network((EACH,), rule=M.MSTDP), spikes, reward=0.5)
+    net = network((EACH,), rule=M.MSTDP)
+    parts = [run(net, part, reward=0.5) for part in spikes.split([25, 35])]
+    torch.testing.assert_close(torch.cat(parts), whole)
+    net.reset_state_variables()
+    quiet = torch.zeros(12, 2, *SOURCE, dtype=torch.bool)
+    assert not run(net, quiet, reward=0.5).any()
+    more = random_spikes(20, 3, SOURCE)
+    w = connection(net).w.clone()
+    net.learning = False
+    late = by_single_synapses(more, EACH, w)
+    torch.testing.assert_close(run(net, more)[1:], late[:-1])
+
+
+@pytest.mark.parametrize("rule", [None, *RULES])
+@pytest.mark.parametrize("how", ["pickle", "state", "deepcopy", "clone"])
+def test_a_copy_goes_on_from_the_same_state(how, rule):
+    """Also with synapses that tire.
+
+    Caught: a copy whose shape has no delays; the sizes on their way left out of the file.
+    """
+
+    def build(delay):
+        net = network((delay, 7.0), rule=rule)
+        tiring = tf.ShortTermPlasticity("s", U=0.5, tc_rec=50.0, tc_facil=20.0)
+        connection(net).append_pipeline(tiring)
+        return net
+
+    def by_state(net):
+        other = build(torch.zeros(6, 4))
+        assert not other.load_state_dict(net.state_dict()).missing_keys
+        return other
+
+    copied = dict(
+        pickle=_by_pickle, state=by_state, deepcopy=copy.deepcopy, clone=Network.clone
+    )[how]  # fmt: skip
+    first, second = random_spikes(50, 2, SOURCE).split([22, 28])
+    net = build(EACH)
+    run(net, first, reward=0.5)
+    other, results = copied(net), []
+    if how != "state":
+        assert connection(other).topology is not connection(net).topology
+    for n in (net, other):
+        for monitor in n.monitors.values():
+            monitor.reset_state_variables()
+        torch.manual_seed(2)
+        results.append((run(n, second, reward=0.5), connection(n).w))
+    # A fresh network does not hold the state of the layers.
+    if how == "state" and rule not in (None,):
+        torch.testing.assert_close(results[0][0][0], results[1][0][0])
+    else:
+        torch.testing.assert_close(results[0][0], results[1][0])
+        torch.testing.assert_close(results[0][1], results[1][1])
+
+
+def test_nothing_large_is_pickled():
+    """Caught: the large matrix or the entries in the file."""
+    net = network((EACH,))
+    run(net, random_spikes(5, 2, SOURCE))
+    kept = vars(copy.copy(connection(net).topology))
+    assert not [k for k in _DenseArrivals._made if kept[k] is not None]
+
+
+def test_a_delay_changed_between_two_steps():
+    """Each step delivers what was fired the present delay ago, and a rule goes on: what
+    ``MSTDP`` keeps for an entry is that of the delay the synapse has now.
+
+    Caught: entries that are not worked out again; one row per delay in use.
+    """
+    spikes = random_spikes(40, 1, SOURCE)
+    other = EACH.flip(0)
+    net = network((EACH,), 1, rule=M.MSTDP)
+    run(net, spikes[:20], reward=0.0)
+    connection(net).pipeline[0].value.copy_(other)
+    run(net, spikes[20:21], reward=0.0)
+    p_plus = connection(net).update_rule.p_plus.view(8, 6)
+    decay = torch.exp(torch.tensor(-1 / 20.0))
+    for i in range(6):
+        for d in range(8):
+            fired = spikes[: 21 - d, 0].flatten(1)[:, i].float()
+            expected = sum(
+                x * decay ** (len(fired) - 1 - k) for k, x in enumerate(fired)
+            )
+            torch.testing.assert_close(p_plus[d, i], torch.as_tensor(expected))
+    arrived = run(net, spikes[21:], reward=0.0)
+    late = by_single_synapses(spikes, other, W)
+    torch.testing.assert_close(arrived[-19:], late[20:39])
+
+
+def test_set_to_a_number_and_types():
+    """Caught: a number that turns the synapses into neurons; delays that take the type of
+    the weights."""
+    net = network((EACH,))
+    connection(net).pipeline[0].value = 4.0
+    spikes = random_spikes(20, 2, SOURCE)
+    late = by_single_synapses(spikes, torch.full((6, 4), 4.0), W)
+    torch.testing.assert_close(run(net, spikes)[1:], late[:-1])
+    for kind in ("double", "half", "bfloat16"):
+        conn = connection(network((EACH,)))
+        getattr(conn, kind)()
+        out = conn.compute(spikes[0])
+        assert (
+            out.dtype == conn.w.dtype and conn.pipeline[0].value.dtype == torch.float32
+        )
+
+
+def test_in_and_out_of_inference_mode(way):
+    """Caught: a large matrix made in inference mode and written outside."""
+    spikes = random_spikes(40, 2, SOURCE)
+    whole = run(network((EACH,), rule=M.PostPre), spikes)
+    net = network((EACH,), rule=M.PostPre)
+    with torch.inference_mode():
+        first = run(net, spikes[:20])
+    given = torch.cat((first, run(net, spikes[20:])))
+    torch.testing.assert_close(given, whole, rtol=1e-5, atol=1e-5)
+
+
+@needs_gpu
+@pytest.mark.parametrize("batch", [1, 16])
+@pytest.mark.parametrize("rule", RULES)
+def test_on_a_graphics_card(rule, batch):
+    """Moved there halfway, a network goes on as on the processor. No draws: the target is
+    not random except for ``Rmax``, whose spikes are given by the voltage alone here.
+
+    Caught: entries left on the processor.
+    """
+    spikes, results = random_spikes(60, batch, SOURCE), []
+    for to in ("cpu", "cuda"):
+        torch.manual_seed(1)
+        net = network((EACH,), batch, rule=rule)
+        run(net, spikes[:30], reward=0.5)
+        net.to(to)
+        for monitor in net.monitors.values():
+            monitor.reset_state_variables()
+        arrived = run(net, spikes[30:].to(to), reward=0.5)
+        results.append((arrived[:1].cpu(), connection(net).w.cpu()))
+    torch.testing.assert_close(results[0][0], results[1][0], rtol=1e-5, atol=1e-5)
+    if rule is not M.Rmax:  # the two devices draw other spikes
+        torch.testing.assert_close(results[0][1], results[1][1], rtol=1e-5, atol=1e-5)
+
+
+def test_taken_out_and_put_back():
+    """Caught: the shape of the delays left behind, or without delays after the return."""
+    spikes = random_spikes(20, 2, SOURCE)
+    net = network((EACH,), rule=M.PostPre)
+    net.learning = False
+    conn, delay = connection(net), connection(net).pipeline[0]
+    plain = conn.topology.plain
+    late = by_single_synapses(spikes, EACH, W)
+    run(net, spikes)
+    conn.remove_pipeline(delay)
+    assert conn.topology is plain
+    net.reset_state_variables()
+    torch.testing.assert_close(
+        run(net, spikes)[-19:], (spikes.flatten(2).float() @ W)[:-1]
+    )
+    for put in (conn.append_pipeline, conn.pipeline.append):
+        put(delay)
+        net.reset_state_variables()
+        torch.testing.assert_close(run(net, spikes)[-19:], late[:-1])
+        conn.pipeline.remove(delay)
+
+
+# --------------------------------------------------------------------------- #
+# What is refused                                                             #
+# --------------------------------------------------------------------------- #
+
+
+def test_what_is_refused(monkeypatch):
+    """Caught: each check left out."""
+    spikes = random_spikes(3, 2, SOURCE)
+    layers = Input(shape=(1, 4, 4)), LIFNodes(shape=(2, 3, 3))
+    delay = tf.Delay("d", torch.ones(2, 1, 2, 2))
+    with pytest.raises(ValueError, match="needs the Dense shape, not Conv"):
+        weight = tf.Weight("w", torch.ones(2, 1, 2, 2))
+        T.MulticompartmentConnection(
+            *layers, "cpu", [delay, weight], topology=Conv(kernel_size=2)
+        )
+    net = network((EACH,))
+    with pytest.raises(ValueError, match="takes the mean"):
+        connection(net).append_pipeline(tf.MeanField("m"))
+    ann = [torch.rand(3, 2), torch.rand(2, 1)]
+    with pytest.raises(ValueError, match="one row of spikes"):
+        connection(net).append_pipeline(
+            tf.AdaptationBaseSynapsHistory("a", torch.ones(6, 4), ann_values=ann)
+        )
+    run(net, spikes)  # as before
+    with pytest.raises(ValueError, match="built with a delay per synapse"):
+        connection(net).pipeline[0].value = torch.ones(SOURCE)
+        run(net, spikes)
+    net = network((torch.ones(SOURCE), 9.0))
+    with pytest.raises(ValueError, match="nor given as one per synapse"):
+        connection(net).pipeline[0].value = EACH
+        run(net, spikes)
+    monkeypatch.setattr("bindsnet.network.shapes.dense.LARGEST_DENSE", 20)
+    with pytest.raises(ValueError, match="too much memory"):
+        network((EACH,))
+
+
+def test_one_target_and_a_source_in_a_column():
+    """``[n, 1]`` is the form of both kinds; they are the same then.
+
+    Caught: a delay for every neuron refused, or read as something else.
+    """
+    source, target = Input(shape=(3, 1)), LIFNodes(1)
+    delay = tf.Delay("d", torch.tensor([[2.0], [0.0], [1.0]]))
+    weight = tf.Weight("w", torch.tensor([[1.0], [2.0], [4.0]]))
+    conn = T.MulticompartmentConnection(source, target, "cpu", [delay, weight])
+    conn.dt = 1.0
+    ones, none = torch.ones(1, 3, 1).bool(), torch.zeros(1, 3, 1).bool()
+    assert [conn.compute(s).item() for s in (ones, none, none, none)] == [2, 4, 1, 0]

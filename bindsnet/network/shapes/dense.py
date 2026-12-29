@@ -5,10 +5,12 @@ import torch
 from bindsnet.network.shapes.base import (
     DEFAULT_REDUCTIONS,
     Topology,
+    change_count,
     from_old_arguments,
     mean_per_sample,
     one_per_sample,
     spread,
+    unchanged,
 )
 
 # Between layers with more pairs of neurons than this (1 GiB of float32), a sparse
@@ -285,6 +287,203 @@ class Dense(Topology):
             w.add_(pre.t() @ post, alpha=alpha)
         else:
             w.addmm_(pre.t(), post, alpha=alpha)
+
+
+class _DenseArrivals(Dense):
+    # language=rst
+    """
+    ``Dense`` behind a ``Delay`` with one value per synapse, which puts it in the place of
+    the connection's own shape, ``plain``.
+
+    A synapse with a delay is a plain one from a larger source layer, that holds every
+    neuron once per delay: entry ``d * source.n + i`` of ``pre`` and ``s`` is neuron ``i``
+    as it was ``d`` steps ago, ``[batch, steps * source.n]``, and synapse ``(i, j)`` reads
+    the entry of its own delay. Learning rules see only this form, so they need not know of
+    the delays. All steps up to the longest have their entry, whether a synapse uses them
+    or not, so what a rule keeps for an entry stays right when a delay changes.
+    """
+
+    fills_out = False
+    # Not pickled or copied: made again from the delays. A move of the connection moves
+    # those that are tensors.
+    _made = ("_delays", "_entry", "_used", "_rows", "_place", "_matrix", "_matrix_of")
+    # Elements of the largest tensor that is made for a number of spikes at a time.
+    _piece = 2**20
+
+    def __init__(self, plain: Dense) -> None:
+        super().__init__(plain.sparse_compute)
+        self.bind(plain.source, plain.target)
+        self.plain, self.connected = plain, True
+        self._forget()
+
+    def _forget(self) -> None:
+        self.__dict__.update(dict.fromkeys(self._made))
+
+    def __getstate__(self) -> dict:
+        return {**self.__dict__, **dict.fromkeys(self._made)}
+
+    def set_delays(self, steps: torch.Tensor, length: int) -> None:
+        # language=rst
+        """
+        :param steps: Delay of each synapse in time steps, ``param_shape``.
+        :param length: Number of steps that ``pre`` holds, more than the longest delay.
+        """
+        kind = torch.int16 if length < 2**15 else torch.int32  # fast to compare
+        steps, now = steps.to(kind), self._delays
+        if now is not None and now.device == steps.device and torch.equal(now, steps):
+            return
+        self._forget()
+        self._delays = steps
+        source = torch.arange(self.source.n, device=steps.device).view(-1, 1)
+        self._entry = steps.long() * self.source.n + source
+        used = torch.bincount(steps.flatten().long(), minlength=length).nonzero()
+        self._used = used.flatten()
+
+    def _for_product(self) -> tuple:
+        # The entries of ``pre`` whose delay some synapse has, and the place of each synapse
+        # in the matrix ``[those entries, target.n]``.
+        if self._rows is None:
+            n, m = self.param_shape
+            device = self._used.device
+            every = self._used.view(-1, 1) * n + torch.arange(n, device=device)
+            order = torch.searchsorted(self._used, self._delays.long())
+            row = order * n + self._entry % n
+            self._place = (row * m + torch.arange(m, device=device)).view(-1)
+            self._rows = every.view(-1)
+        return self._rows, self._place
+
+    def _cheapest(self, pre, per_delay: tuple, spikes) -> str:
+        # The unit is reading one entry for every synapse, about 2 ns each on a CPU
+        # (measured from 100 by 100 to 1000 by 1000 synapses, 1 to 64 samples, 2 to 101
+        # delays). The product costs ``fixed + per_sample * batch`` for each delay in use.
+        # Counting spikes on a GPU would cost a sync.
+        fixed, per_sample = per_delay
+        batch = len(pre)
+        cost = {
+            "entries": batch,
+            "product": len(self._used) * (fixed + per_sample * batch),
+        }
+        if pre.is_cpu:
+            cost.update(spikes())
+        return min(cost, key=cost.get)
+
+    def _read(self, pre: torch.Tensor) -> torch.Tensor:
+        # What each synapse gets, ``[batch, *param_shape]``.
+        found = pre.index_select(1, self._entry.view(-1))
+        return found.view(len(pre), *self.param_shape)
+
+    def _pieces(self, count: int, size: int):
+        step = max(1, self._piece // size)
+        return (slice(k, k + step) for k in range(0, count, step))
+
+    def _arrivals(self, pre: torch.Tensor):
+        # Each entry of ``pre`` that is not 0: its sample, its source neuron, and its size at
+        # the targets it reaches now, one row per entry.
+        sample, entry = pre.nonzero().unbind(1)
+        n, m = self.param_shape
+        neuron, delay = entry % n, (entry // n).to(self._delays.dtype)
+        size = pre[sample, entry].unsqueeze(1)
+        for q in self._pieces(len(entry), m):
+            reached = self._delays.index_select(0, neuron[q]) == delay[q].unsqueeze(1)
+            yield sample[q], neuron[q], reached * size[q]
+
+    def apply(self, s, a, bias=None) -> torch.Tensor:
+        s = s.flatten(1)
+        if a.dim() == 3 and len(a) == 1:
+            a = a[0]
+        if a.dim() == 3 and len(a) != len(s):
+            raise ValueError(
+                f"weights for {len(a)} samples, and a batch of {len(s)} samples"
+            )
+        way = self._cheapest(
+            s,
+            (0.08, 0.005) if s.is_cpu else (0.4, 0.01),
+            lambda: {"source": 0.7 * int(torch.count_nonzero(s)) / self.source.n},
+        )
+        if way == "product" and a.dim() == 2:
+            entries, _ = self._for_product()
+            out = s.index_select(1, entries).to(a.dtype) @ self._as_matrix(a)
+        elif way == "source":
+            out = a.new_zeros(len(s), self.target.n)
+            for sample, neuron, size in self._arrivals(s):
+                w = a[neuron] if a.dim() == 2 else a[sample, neuron]
+                out.index_add_(0, sample, w * size.to(a.dtype))
+        else:
+            out = (self._read(s) * a).sum(1)
+        return self.in_target_form(out if bias is None else out + bias)
+
+    def _as_matrix(self, a: torch.Tensor) -> torch.Tensor:
+        # The weights in the rows of their delays, ``[entries in use, target.n]``. Made
+        # again only when the weights have changed.
+        entries, place = self._for_product()
+        size = len(entries) * self.target.n
+        if a.requires_grad and torch.is_grad_enabled():
+            matrix = a.new_zeros(size).index_copy(0, place, a.flatten())
+            return matrix.view(len(entries), -1)
+        matrix, made_of = self._matrix, self._matrix_of
+        if matrix is None or matrix.dtype != a.dtype:
+            with torch.inference_mode(False):  # it may outlive that mode
+                matrix = torch.zeros(size, dtype=a.dtype, device=a.device)
+            self._matrix, made_of = matrix, None
+        if made_of is None or not unchanged(a, *made_of):
+            matrix[place] = a.detach().flatten()
+            self._matrix_of = a, change_count(a)
+        return matrix.view(len(entries), -1)
+
+    def corr(self, pre, post, stored=None) -> torch.Tensor:
+        self._check_samples(pre, post)
+        if stored is None:
+            return self._read(pre) * post.unsqueeze(1)
+        read = pre.index_select(1, self._entry[stored])
+        return read.mul_(post.index_select(1, stored[1]))
+
+    def corr_sum(self, pre, post, reduction, stored=None, out=None) -> torch.Tensor:
+        if stored is not None or reduction not in DEFAULT_REDUCTIONS:
+            return Topology.corr_sum(self, pre, post, reduction, stored)
+        self._check_samples(pre, post)
+        n, m = self.param_shape
+        way = self._cheapest(
+            pre,
+            (0.3, 0.01),
+            lambda: {
+                "source": 1.7 * int(torch.count_nonzero(pre)) / n,
+                "target": 3.5 * int(torch.count_nonzero(post)) / m,
+            },
+        )
+        if way == "product":
+            entries, place = self._for_product()
+            every = pre.index_select(1, entries).t() @ post
+            return every.view(-1).index_select(0, place).view(n, m)
+        if way == "entries":
+            return self.corr(pre, post).sum(0)
+        total = pre.new_zeros(n, m)
+        if way == "source":
+            for sample, neuron, size in self._arrivals(pre):
+                total.index_add_(0, neuron, size * post[sample])
+            return total
+        sample, target = post.nonzero().unbind(1)
+        for q in self._pieces(len(target), n):
+            entry = self._entry.index_select(1, target[q]) + sample[q] * pre.size(1)
+            total.index_add_(1, target[q], pre.take(entry) * post[sample[q], target[q]])
+        return total
+
+    # What ``Dense`` does in one matrix product goes through the two above.
+    add_to_trace_ = Topology.add_to_trace_
+    eligibility = Topology.eligibility
+
+    def _by_product(self, pre, stored) -> bool:
+        return False
+
+    def _fused(self, w, reduction, stored) -> bool:
+        return False
+
+    def _summed(self, past, reward, stored=None) -> tuple:
+        p_plus, s_post, s_pre, p_minus = past
+        if one_per_sample(reward, 2):
+            r = reward.view(-1, 1).to(p_plus)
+            p_plus, s_pre, reward = p_plus * r, s_pre * r, 1.0
+        e = self.corr_sum(p_plus, s_post, torch.sum)
+        return e.add_(self.corr_sum(s_pre, p_minus, torch.sum)), reward
 
 
 class Mean(Topology):

@@ -1101,7 +1101,8 @@ class ShortTermPlasticity(AbstractFeature):
     Between spikes the two follow their exponentials, up to the rounding of ``float32``,
     whatever ``dt`` is. They are kept for each sample and each source neuron, so all
     synapses of a neuron in this connection are alike. A connection to another target layer
-    may have others. The state is that of the spikes that have arrived. It ends with
+    may have others. The state is that of the spikes that have arrived, or of those that
+    were fired if a ``Delay`` gives every synapse its own delay. It ends with
     ``reset_state_variables``, with another number of samples, and when the feature is put
     into a pipeline, not with a run.
 
@@ -1286,8 +1287,9 @@ class ShortTermPlasticity(AbstractFeature):
 class Delay(AbstractFeature):
     # language=rst
     """
-    Spikes that take time to arrive, one delay for each source neuron, as the conduction
-    delays of `(Izhikevich 2006) <https://doi.org/10.1162/089976606775093882>`_.
+    Spikes that take time to arrive, with one delay for all, for each source neuron or for
+    each synapse, as the conduction delays of `(Izhikevich 2006)
+    <https://doi.org/10.1162/089976606775093882>`_.
 
     A spike reaches the weights ``value`` ms later than it would without this feature.
     ``Network.run`` itself delivers a spike one step after it was fired, so the whole way
@@ -1295,12 +1297,20 @@ class Delay(AbstractFeature):
     before the target).
 
     Learning rules act on the arrivals, as in the paper: they find the spikes and the trace
-    of each source neuron as they were ``value`` ms ago. A target spike just after a delayed
-    spike has arrived strengthens the synapse, whenever that spike was fired.
+    of the source neuron of a synapse as they were ``value`` ms ago. A target spike just
+    after a delayed spike has arrived strengthens the synapse, whenever that spike was
+    fired.
 
     What is under way is kept for each sample. It ends with ``reset_state_variables`` and
     with another number of samples, not with a run. A connection has one at most. It acts
     before the other features, wherever it stands in the pipeline.
+
+    One delay per synapse needs the ``Dense`` shape, and takes more time and memory than one
+    per source neuron. ``connection.pre`` then gives every source neuron once for each step
+    from 0 to ``max_delay``, ``[batch, steps * source.n]``. The rules of ``MCC_learning``
+    work with it, and so does one of your own that hands what it reads to its ``add`` or to
+    the ``corr`` of ``connection.topology``. Another feature that reads the spikes gets
+    those that were fired, for no one row of arrivals holds for all synapses.
     """
 
     op = "spikes"
@@ -1308,12 +1318,15 @@ class Delay(AbstractFeature):
     _moves = True  # changes when a spike arrives, and not its size
     # The last steps, ``[batch, steps, source.n]``: what :meth:`compute` was given, and
     # ``source.x`` at that time; and ``source.s`` and ``source.x`` in the connection's
-    # update(). The two pairs differ by a step, or by none (one_step).
-    _per_sample = ("sent", "sent_trace", "fired", "fired_trace")
+    # update(). The two pairs differ by a step, or by none (one_step). ``resized``: what
+    # was sent after another feature changed its size, see the connection's _arrive().
+    _per_sample = ("sent", "sent_trace", "fired", "fired_trace", "resized")
     _optional = _per_sample  # in a file: only those that its network used
     _early = (
         False  # whether rules read the first pair: ``Updating`` learns in compute()
     )
+    #: Whether every synapse has a delay of its own. Set when it joins a connection.
+    per_synapse = False
 
     def __init__(
         self,
@@ -1324,10 +1337,12 @@ class Delay(AbstractFeature):
         # language=rst
         """
         :param name: Name of the feature.
-        :param value: Delay in ms, 0 or more: one number, or a tensor in the shape of the
-            source layer. It is rounded to the nearest time step. It may be changed later;
-            each step then delivers what was fired the new delay ago, so a longer delay can
-            deliver a spike twice, and a shorter one can leave a spike out.
+        :param value: Delay in ms, 0 or more: one number, a tensor in the shape of the
+            source layer, or one in the shape of the weights, ``[source.n, target.n]``. It
+            is rounded to the nearest time step. It may be changed later, but not from one
+            per synapse to another form or back; each step then delivers what was fired the
+            new delay ago, so a longer delay can deliver a spike twice, and a shorter one
+            can leave a spike out.
         :param max_delay: The longest delay in ms that ``value`` may be given later, by
             default the longest in ``value``. So much is kept. When it is changed, what is
             under way is lost. It is saved with the network and loaded with it.
@@ -1344,20 +1359,24 @@ class Delay(AbstractFeature):
     def value(self) -> torch.Tensor:
         # language=rst
         """
-        The delay in ms, one number or one per source neuron, always in ``float32``. It may
-        be set to a number or a tensor.
+        The delay in ms: one number, or one per source neuron or per synapse, always in
+        ``float32``. It may be set to a number or a tensor.
         """
         return self._value
 
     @value.setter
     def value(self, value: Union[torch.Tensor, float]) -> None:
         device = self._value.device if "_value" in vars(self) else None
-        self._value = _read_tensor("value", value, dtype=torch.float32, device=device)
+        value = _read_tensor("value", value, dtype=torch.float32, device=device)
+        if self.per_synapse and not value.dim():
+            value = value.expand(self._value.shape).clone()
+        self._value = value
 
     def compute(self, s) -> torch.Tensor:
         # language=rst
         """
-        The spikes that arrive in this step, ``[batch, *source.shape]``.
+        The spikes that arrive in this step, ``[batch, *source.shape]``; with a delay per
+        synapse those of every step that is kept, ``[batch, steps * source.n]``.
         """
         self._early = True
         return self.late("sent", s)
@@ -1366,7 +1385,7 @@ class Delay(AbstractFeature):
         # language=rst
         """
         Keep ``now``, the value of this step, under the name ``key``, and return the value
-        of a delay ago.
+        of a delay ago, in the form of :meth:`compute`.
         """
         steps, length = self._steps()
         if length == 1:
@@ -1399,6 +1418,10 @@ class Delay(AbstractFeature):
 
     def _look_back(self, key: str, steps, shape) -> torch.Tensor:
         past = getattr(self, key)
+        if self.per_synapse:  # every step, the present one first
+            at, length = self._at[key], past.size(1)
+            rows = torch.arange(at, at - length, -1, device=past.device) % length
+            return past.index_select(1, rows).flatten(1)
         if isinstance(steps, int):
             found = past[:, (self._at[key] - steps) % past.size(1)].clone()
         else:
@@ -1408,7 +1431,8 @@ class Delay(AbstractFeature):
 
     def _steps(self) -> tuple:
         # The delay in steps, one number or ``[1, 1, source.n]``, and how many steps are
-        # kept. Worked out again when ``value`` or ``dt`` has changed.
+        # kept. Worked out again when ``value`` or ``dt`` has changed. Delays per synapse
+        # go to the shape of the connection, and None stands in their place.
         dt, held = self.connection.dt, self._held
         if dt is None:
             raise RuntimeError(
@@ -1424,7 +1448,11 @@ class Delay(AbstractFeature):
             longest = torch.tensor(self.max_delay, dtype=torch.float32).double()
             length = int((longest / float(dt)).round()) + 1
             steps = (value / float(dt)).round().long().flatten().clamp(max=length - 1)
-            if (steps == steps[0]).all():
+            if self.per_synapse:
+                steps = steps.view(value.shape).to(self.value.device)
+                self.connection.topology.set_delays(steps, length)
+                steps = None
+            elif (steps == steps[0]).all():
                 steps = int(steps[0])
             else:
                 steps = steps.view(1, 1, -1).to(self.value.device)
@@ -1466,6 +1494,8 @@ class Delay(AbstractFeature):
             )
         if getattr(self, key) is None:
             if self._is_read():  # after a reset
+                if self.per_synapse:
+                    return now.new_zeros(len(now), length * self._n)
                 return torch.zeros_like(now)
             raise RuntimeError(
                 f"feature {self.name!r} keeps nothing for a learning rule, because no "
@@ -1487,10 +1517,14 @@ class Delay(AbstractFeature):
         # Whether this connection uses that one of ``_per_sample``.
         if key == "sent_trace":
             return self.connection.keep_delivered_trace or self.is_read_early()
+        if key == "resized":
+            others = (f for f in self.connection.pipeline if f is not self)
+            resizes = any(getattr(f, "op", None) == "spikes" for f in others)
+            return self.per_synapse and resizes
         return key == "sent" or self._is_read()
 
     def _rest(self) -> None:
-        self.sent = self.sent_trace = self.fired = self.fired_trace = None
+        self.__dict__.update(dict.fromkeys(self._per_sample))
         self._at = dict.fromkeys(self._per_sample, 0)  # where the last step is
 
     def reset_state_variables(self) -> None:
@@ -1498,11 +1532,35 @@ class Delay(AbstractFeature):
         self._rest()
 
     def prime_feature(self, connection, device, **kwargs) -> None:
+        # One target neuron makes the two forms alike for a source of ``[n, 1]``.
+        shape, topology = tuple(self.value.shape), connection.topology
+        self.per_synapse = shape == topology.param_shape and shape != tuple(
+            connection.source.shape
+        )
         super().prime_feature(connection, device, **kwargs)
         # Also for one that was in a connection before, perhaps on another device.
         self.value.data = self.value.data.to(device)
         self._n, self._held = connection.source.n, None
         self._rest()
+
+    def check_pipeline(self, pipeline) -> None:
+        # language=rst
+        """
+        Refuse what cannot work with a delay per synapse. The connection calls it.
+        """
+        topology = self.connection.topology
+        why = None
+        if not isinstance(topology, Dense):
+            why = f"needs the Dense shape, not {type(topology).__name__}"
+        elif topology._large:
+            why = "takes too much memory between this many neurons"
+        for f in pipeline:
+            if getattr(f, "op", None) == "mean":
+                why = f"does not go with {f.name!r}, which takes the mean of the spikes"
+            elif isinstance(f, _Adaptation):
+                why = f"does not go with {f.name!r}, which reads one row of spikes"
+        if why:
+            raise ValueError(f"feature {self.name!r}: one delay per synapse {why}")
 
     def _check_values(self, value: torch.Tensor) -> None:
         if not (0 <= self.max_delay < float("inf")):
@@ -1518,11 +1576,17 @@ class Delay(AbstractFeature):
             )
 
     def _check_shape(self, topology) -> None:
-        shape = tuple(topology.source.shape)
-        if self.value.dim() and tuple(self.value.shape) != shape:
+        shape, own = tuple(topology.source.shape), tuple(self.value.shape)
+        if self.per_synapse and own != topology.param_shape:
             raise ValueError(
-                f"feature {self.name!r}: delays of shape {tuple(self.value.shape)} are "
-                f"neither one number nor one per source neuron, {shape}"
+                f"feature {self.name!r} was built with a delay per synapse, "
+                f"{topology.param_shape}, and now has delays of shape {own}: make a new one"
+            )
+        if own and not self.per_synapse and own != shape:
+            raise ValueError(
+                f"feature {self.name!r}: delays of shape {own} are neither one number nor "
+                f"one per source neuron, {shape}, nor given as one per synapse, "
+                f"{topology.param_shape}, when the connection was made"
             )
 
     # Saved in the state_dict by MulticompartmentConnection (``feature.<name>.<key>``):

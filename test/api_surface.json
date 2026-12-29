@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "Delay.late and Delay.is_read_early: a Delay acts before the other features, and rules that learn in compute() read the arrivals",
+  "reason": "Delay takes one value per synapse: Delay.per_synapse and Delay.check_pipeline",
   "date": "2026-12-29",
-  "commit": "1d22d5b",
+  "commit": "8a39f18",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -191,6 +191,11 @@
    "date": "2026-12-29",
    "commit": "1d22d5b",
    "reason": "Delay.late and Delay.is_read_early: a Delay acts before the other features, and rules that learn in compute() read the arrivals"
+  },
+  {
+   "date": "2026-12-29",
+   "commit": "8a39f18",
+   "reason": "Delay takes one value per synapse: Delay.per_synapse and Delay.check_pipeline"
   }
  ],
  "surface": {
@@ -697,6 +702,7 @@
   "bindsnet.network.topology_features.Degradation.compute": "(self, s)",
   "bindsnet.network.topology_features.Delay": "(name, value, max_delay=None)",
   "bindsnet.network.topology_features.Delay.arrived": "(self, var, source)",
+  "bindsnet.network.topology_features.Delay.check_pipeline": "(self, pipeline)",
   "bindsnet.network.topology_features.Delay.compute": "(self, s)",
   "bindsnet.network.topology_features.Delay.extra_state_tensors": "(self)",
   "bindsnet.network.topology_features.Delay.is_read_early": "(self)",
