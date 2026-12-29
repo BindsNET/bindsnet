@@ -1,12 +1,15 @@
 import hashlib
 import os
 import shutil
+import uuid
 import zipfile
 from typing import Dict, Union
 from urllib.request import urlopen
 
 import numpy as np
 import torch
+
+from bindsnet.utils import time_steps
 
 
 class SHD(torch.utils.data.Dataset):
@@ -55,19 +58,25 @@ class SHD(torch.utils.data.Dataset):
             half of them end by about 700 ms. What comes later is cut off.
         """
         super().__init__()
-        if not dt > 0 or not time >= dt:
+        if not 0 < dt <= time < float("inf"):
             raise ValueError(f"dt={dt} and time={time} give no time step")
         self.path, self.train, self.dt, self.time = path, train, dt, time
-        self.steps = round(time / dt)
+        self.steps = time_steps(time, dt)  # as many as Network.run makes
 
-        file = self._file(download)
-        try:
+        try:  # before anything is fetched
             import h5py
         except ImportError as error:
             raise ImportError(
                 "the Spiking Heidelberg Digits need h5py: pip install h5py"
             ) from error
-        with h5py.File(file, "r") as f:
+        file = self._file(download)
+        try:
+            f = h5py.File(file, "r")
+        except OSError as error:
+            raise RuntimeError(
+                f"{file} is damaged: delete it, and it is unpacked or fetched again"
+            ) from error
+        with f:
             # In seconds, in half precision: to 0.5 ms from 0.5 s on, to 1 ms from 1 s on.
             self._times = list(f["spikes/times"][:])
             self._channels = list(f["spikes/units"][:])
@@ -112,25 +121,31 @@ class SHD(torch.utils.data.Dataset):
                     f"{file} is not there; download=True fetches it from {self.url}"
                 )
             os.makedirs(self.path, exist_ok=True)
-            self._write(packed, lambda: urlopen(self.url + name + ".zip", timeout=60))
-        with open(packed, "rb") as f:
-            found = hashlib.file_digest(f, "md5").hexdigest()
-        if found != self.md5[name + ".zip"]:
-            raise RuntimeError(
-                f"{packed} is damaged or another version (md5 {found}): delete it and "
-                "fetch it again"
-            )
+            source = self.url + name + ".zip"
+            self._write(packed, lambda: urlopen(source, timeout=60), self._check)
+        self._check(packed, name + ".zip")
         with zipfile.ZipFile(packed) as z:
             self._write(file, lambda: z.open(name))
         return file
 
-    def _write(self, file: str, source) -> None:
-        # Under another name until it is complete, so that a stopped copy is not taken for
-        # the file.
-        part = f"{file}.{os.getpid()}.part"
+    def _check(self, file: str, name: str) -> None:
+        with open(file, "rb") as f:
+            found = hashlib.file_digest(f, "md5").hexdigest()
+        if found != self.md5[name]:
+            raise RuntimeError(
+                f"{name} in {self.path} is damaged, not complete or another version (md5 "
+                f"{found}): delete it if it is there, and fetch it again"
+            )
+
+    def _write(self, file: str, source, check=None) -> None:
+        # Under a name of its own until it is complete and checked, so that a stopped copy
+        # is not taken for the file, and two that write at once do not meet.
+        part = f"{file}.{uuid.uuid4().hex}.part"
         try:
             with source() as read, open(part, "wb") as write:
                 shutil.copyfileobj(read, write)
+            if check is not None:
+                check(part, os.path.basename(file))
             os.replace(part, file)
         finally:
             if os.path.exists(part):

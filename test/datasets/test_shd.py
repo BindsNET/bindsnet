@@ -6,7 +6,9 @@ seen to catch.
 import hashlib
 import io
 import os
+import sys
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -15,6 +17,7 @@ import torch
 from bindsnet.datasets import SHD, DataLoader
 from bindsnet.datasets import shd as module
 from bindsnet.network import Network
+from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input
 
 h5py = pytest.importorskip("h5py")
@@ -71,9 +74,21 @@ def test_length_and_labels(folder):
     assert [d["label"] for d in (digits[0], digits[1], digits[2])] == LABELS
     assert [digits[i]["speaker"] for i in range(3)] == SPEAKERS
     assert digits.classes[digits[1]["label"]] == "neun"
-    for wrong in (dict(dt=0), dict(dt=2.0, time=1.0)):
+    for wrong in (dict(dt=0), dict(dt=2.0, time=1.0), dict(time=float("inf"))):
         with pytest.raises(ValueError, match="time step"):
             SHD(folder, **wrong)
+
+
+@pytest.mark.parametrize("dt, time", [(3, 1400), (0.3, 1400), (1, 1000.7), (0.1, 0.3)])
+def test_as_many_steps_as_a_run(folder, dt, time):
+    """Caught: a number of steps that is rounded, where ``Network.run`` rounds down; one
+    that is cut off, which gives 2 steps of 0.1 ms in 0.3 ms."""
+    digits = SHD(folder, dt=dt, time=time)
+    network = Network(dt=dt)
+    layer = network.add_layer(Input(700), "X")
+    network.add_monitor(Monitor(layer, ["s"]), "X")
+    network.run({"X": digits[0]["spikes"].unsqueeze(1)}, time=digits.time)
+    assert len(network.monitors["X"].get("s")) == len(digits[0]["spikes"])
 
 
 def test_a_batch_runs_in_a_network(folder):
@@ -137,3 +152,52 @@ def test_a_damaged_or_stopped_download(folder, packed, monkeypatch):
     with pytest.raises(RuntimeError, match="damaged"):
         SHD(folder)
     assert os.listdir(folder) == ["shd_train.h5.zip"]
+
+
+def test_a_connection_that_closes_early(folder, packed, monkeypatch):
+    """It ends the data without an error. Nothing stays, and the next call works.
+
+    Caught: the md5 looked at only after the file has its name.
+    """
+    answers = [packed[:100], packed]
+    answer = lambda url, timeout: io.BytesIO(answers.pop(0))
+    monkeypatch.setattr(module, "urlopen", answer)
+    with pytest.raises(RuntimeError, match="not complete"):
+        SHD(folder, download=True)
+    assert os.listdir(folder) == []
+    assert len(SHD(folder, download=True)) == 3
+
+
+def test_a_damaged_unpacked_file(folder):
+    """Caught: the error of h5py, which names neither the file nor what to do."""
+    file = os.path.join(folder, "shd_train.h5")
+    os.truncate(file, os.path.getsize(file) // 2)
+    with pytest.raises(RuntimeError, match="shd_train.h5 is damaged: delete it"):
+        SHD(folder)
+
+
+def test_without_h5py(folder, packed, monkeypatch):
+    """Caught: 131 MB fetched before the message."""
+    monkeypatch.setitem(sys.modules, "h5py", None)
+    monkeypatch.setattr(module, "urlopen", None)
+    with pytest.raises(ImportError, match="pip install h5py"):
+        SHD(folder, download=True)
+
+
+def test_unpacked_by_several_at_once(folder, packed, monkeypatch):
+    """Caught: one temporary name for all threads of a process."""
+    with open(os.path.join(folder, "shd_train.h5.zip"), "wb") as f:
+        f.write(packed)
+    names, replace = [], os.replace
+    monkeypatch.setattr(
+        module.os, "replace", lambda a, b: (names.append(a), replace(a, b))
+    )
+    write = lambda _: SHD._write(
+        digits, os.path.join(folder, "x"), lambda: io.BytesIO(packed)
+    )
+    digits = SHD(folder)
+    names.clear()
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(write, range(9)))
+    assert len(set(names)) == 9
+    assert sorted(os.listdir(folder)) == ["shd_train.h5", "shd_train.h5.zip", "x"]
