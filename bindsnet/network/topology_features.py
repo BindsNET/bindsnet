@@ -1311,6 +1311,11 @@ class Delay(AbstractFeature):
     work with it, and so does one of your own that hands what it reads to its ``add`` or to
     the ``corr`` of ``connection.topology``. Another feature that reads the spikes gets
     those that were fired, for no one row of arrivals holds for all synapses.
+
+    ``MSTDP`` and ``MSTDPET`` keep a trace of the arrivals, P+. When a delay changes during a
+    run, a synapse with a delay of its own goes on with the P+ of its new delay, as if it had
+    always had it. With one delay per source neuron, P+ keeps what really arrived.
+    One delay per synapse needs one ``tc_plus`` for all source neurons.
     """
 
     op = "spikes"
@@ -1345,7 +1350,8 @@ class Delay(AbstractFeature):
             can leave a spike out.
         :param max_delay: The longest delay in ms that ``value`` may be given later, by
             default the longest in ``value``. So much is kept. When it is changed, what is
-            under way is lost. It is saved with the network and loaded with it.
+            under way is lost; with one delay per synapse, ``MSTDP`` and ``MSTDPET`` then
+            start anew. It is saved with the network and loaded with it.
         """
         self.name = name
         value = _read_tensor("value", value, dtype=torch.float32).detach().clone()
@@ -1392,6 +1398,18 @@ class Delay(AbstractFeature):
             return now
         self._keep(key, now, length)
         return self._look_back(key, steps, now.shape)
+
+    def _late_resized(self, now: Optional[torch.Tensor], late) -> torch.Tensor:
+        # Like late(), for the spikes of this step after other features changed their size.
+        # None if there are no such features: then ``late`` it is.
+        if now is None:
+            self.resized = None
+            return late
+        if self.resized is None and self.sent is not None:
+            # What was sent before such a feature joined arrives in its own size.
+            self.resized = self.sent.clone()
+            self._at["resized"] = self._at["sent"] - 1  # this step is written again
+        return self.late("resized", now)
 
     def _keep(self, key: str, now: torch.Tensor, length: int) -> None:
         if now.requires_grad:
@@ -1450,8 +1468,9 @@ class Delay(AbstractFeature):
             steps = (value / float(dt)).round().long().flatten().clamp(max=length - 1)
             if self.per_synapse:
                 steps = steps.view(value.shape).to(self.value.device)
-                self.connection.topology.set_delays(steps, length)
-                steps = None
+                shape = self.connection.topology
+                before, steps = shape.length, shape.set_delays(steps, length)
+                self.connection._new_source_size(before * self._n, length * self._n)
             elif (steps == steps[0]).all():
                 steps = int(steps[0])
             else:
@@ -1550,8 +1569,9 @@ class Delay(AbstractFeature):
         """
         topology = self.connection.topology
         why = None
-        if not isinstance(topology, Dense):
-            why = f"needs the Dense shape, not {type(topology).__name__}"
+        if type(getattr(topology, "plain", topology)) is not Dense:
+            # Not one derived from it either: its methods would not be called.
+            why = f"needs the Dense shape itself, not {type(topology).__name__}"
         elif topology._large:
             why = "takes too much memory between this many neurons"
         for f in pipeline:
@@ -1559,6 +1579,9 @@ class Delay(AbstractFeature):
                 why = f"does not go with {f.name!r}, which takes the mean of the spikes"
             elif isinstance(f, _Adaptation):
                 why = f"does not go with {f.name!r}, which reads one row of spikes"
+            tc = getattr(getattr(f, "learning_rule", None), "tc_plus", None)
+            if isinstance(tc, torch.Tensor) and tc.numel() > 1:
+                why = f"needs one tc_plus for all in the learning rule of {f.name!r}"
         if why:
             raise ValueError(f"feature {self.name!r}: one delay per synapse {why}")
 

@@ -381,17 +381,36 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 f"features {delays[0].name!r} and {delays[1].name!r}: a connection has "
                 "one Delay; add the two times"
             )
+        delay, before = delays[0] if delays else None, self._delay
         # Past ``Module.__setattr__``, which takes ten times as long.
-        self.__dict__["_delay"] = delay = delays[0] if delays else None
+        self.__dict__["_delay"] = delay
         # With a delay per synapse the source side has another form, and so the shape.
         late = isinstance(self.topology, _DenseArrivals)
         if delay is not None and delay.per_synapse:
             delay.check_pipeline(self.pipeline)
             if not late:
                 self.topology.connected = True
-                self.topology, delay._held = _DenseArrivals(self.topology), None
+                self.topology = _DenseArrivals(self.topology)
+            if not late or delay is not before:
+                delay._held = None  # so that the shape gets these delays
         elif late:
-            self.topology = self.topology.plain
+            shape = self.topology
+            shape.plain.sparse_compute = shape.sparse_compute
+            self.topology = shape.plain
+            self._new_source_size(shape.length * self.source.n, self.source.n)
+
+    def _new_source_size(self, before: int, now: int) -> None:
+        # A rule that keeps one value per entry of ``pre``, ``[batch, entries]``, starts
+        # anew when their number changes. (What it keeps per weight has another form.)
+        shape = self.topology.param_shape
+        for f in self.pipeline if before != now else ():
+            rule = getattr(f, "learning_rule", None)
+            state = {k: getattr(rule, k, None) for k in getattr(rule, "state", ())}
+            kept = [tuple(x.shape) for x in state.values() if torch.is_tensor(x)]
+            if any(len(k) == 2 and k[1] == before and k != shape for k in kept):
+                for name, x in state.items():
+                    empty = None if x is None or torch.is_tensor(x) else type(x)(0)
+                    setattr(rule, name, empty)
 
     @abstractmethod
     def compute(self, s: torch.Tensor) -> None:
@@ -1404,7 +1423,8 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         * ``sub`` term  ``b``: ``B <- B - b``
 
         A feature with ``op = "spikes"`` changes ``s`` before it meets ``A``. A ``Delay``
-        acts before all others, which get the spikes that arrive.
+        acts before all others, which get the spikes that arrive. With one delay per
+        synapse there is no one row of arrivals, and they get the spikes that were fired.
 
         ``B`` stays ``None`` (unallocated) unless an additive feature is present, so a
         purely multiplicative pipeline is exactly the shape's product of ``s`` and ``A``.
@@ -1448,7 +1468,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         if delay is not None and delay.per_synapse:
             # There is no one row of arrivals. What changes the size of a spike depends on
             # the time between spikes only, so it may as well act before the delay.
-            s = delay.late("resized", s) if fold.on_spikes else late
+            s = delay._late_resized(s if fold.on_spikes else None, late)
         return s, fold
 
     def _output(self, s: torch.Tensor, fold: _Fold) -> torch.Tensor:

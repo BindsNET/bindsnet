@@ -459,14 +459,19 @@ def test_which_way(batch, used, rate, output, change, monkeypatch):
 
 
 def test_the_large_matrix_follows_the_weights(monkeypatch):
-    """Caught: old weights kept after a change in place, after a new tensor, and after
-    another number type."""
+    """Also through ``.data`` and NumPy, which torch does not count as a change.
+
+    Caught: old weights kept after a change in place, after a change that torch does not
+    count, after a new tensor, and after another number type.
+    """
     monkeypatch.setattr(_DenseArrivals, "_cheapest", lambda *x: "product")
     shape, pre, _ = _arrivals(6, 4, 5, 5, 3, 0.5)
     a = torch.rand(6, 4)
     for change in (
         lambda a: a,
         lambda a: a.mul_(2),
+        lambda a: a.data.mul_(2) is None or a,
+        lambda a: a.numpy().__imul__(2) is None or a,
         torch.rand_like,
         torch.Tensor.double,
     ):
@@ -573,6 +578,156 @@ def test_a_delay_changed_between_two_steps():
     torch.testing.assert_close(arrived[-19:], late[20:39])
 
 
+def _more_room(net):
+    delay = connection(net).pipeline[0]
+    delay.max_delay, delay.value = 9.0, EACH + 2
+
+
+def _other_time_step(net):
+    connection(net).dt = 0.5
+
+
+def _by_file(net):
+    # Of a network without a rule, so it says nothing of what a rule keeps.
+    net.load_state_dict(network((EACH + 2,)).state_dict(), strict=False)
+
+
+def _put_in(net):
+    connection(net).insert_pipeline(tf.Delay("d", EACH), 0)
+
+
+def _take_out(net):
+    connection(net).remove_pipeline(connection(net).pipeline[0])
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("average", [0, 3])
+@pytest.mark.parametrize("rule", [M.MSTDP, M.MSTDPET])
+@pytest.mark.parametrize("change, delay", [
+    (_more_room, EACH + 2), (_other_time_step, EACH), (_by_file, EACH + 2),
+    (_put_in, EACH), (_take_out, None),
+])  # fmt: skip
+def test_another_number_of_steps(change, delay, rule, average, sparse):
+    """What a rule keeps for every entry of ``pre`` has another size then. It starts anew,
+    as in a new network.
+
+    Caught: the old size kept, for each of the five changes, also by a copy that has not
+    run; P+ gone and the spikes that go with it not.
+    """
+    first, second = random_spikes(50, 2, SOURCE).split([20, 30])
+    options = dict(rule=rule, average_update=average, sparse=sparse)
+    if average:
+        options["continues_update"] = True
+    results = []
+    for changed in (True, False):
+        start = None if change is _put_in else (EACH,)
+        if changed:
+            net = network(start, **options)
+            run(net, first, reward=0.5)
+            net = copy.deepcopy(net)
+            change(net)
+        else:
+            net = network(None if delay is None else (delay,), **options)
+            if change is _other_time_step:
+                change(net)
+        conn = connection(net)
+        source, target = conn.source, conn.target
+        weight = next(f for f in conn.pipeline if f.name == "w")
+        weight.entries.copy_(W[W != 0] if sparse else W)
+        # The same layers for both; the delay is empty in both.
+        for state in (source.x, target.x):
+            state.zero_()
+        for s in second:
+            source.s, target.s = s, s.flatten(1)[:, :4]
+            conn.compute(s)
+            conn.update(learning=True, reward=0.5)
+        results.append(weight.entries.clone())
+    torch.testing.assert_close(*results)
+    assert not torch.equal(results[0], W[W != 0] if sparse else W)
+
+
+def test_what_a_rule_keeps_comes_with_the_file():
+    """Of a network with another ``max_delay``, into one that has run.
+
+    Caught: a rule that starts anew after its state was loaded.
+    """
+    spikes = random_spikes(30, 2, SOURCE)
+    net = network((EACH, 9.0), rule=M.MSTDP)
+    other = network((EACH,), rule=M.MSTDP)
+    run(net, spikes, reward=0.5)
+    run(other, spikes[:5], reward=0.5)
+    other.load_state_dict(net.state_dict())
+    for n in (net, other):
+        connection(n).compute(spikes[0])
+    p_plus = connection(net).update_rule.p_plus
+    assert p_plus.shape == (2, 10 * 6) and p_plus.any()
+    assert torch.equal(connection(other).update_rule.p_plus, p_plus)
+
+
+def test_what_a_rule_keeps_per_weight_stays():
+    """Caught: every rule starts anew with another ``max_delay``."""
+    net = network((EACH,), rule=M.Rmax)
+    run(net, random_spikes(20, 2, SOURCE), reward=0.0)
+    conn = connection(net)
+    before = {k: getattr(conn.update_rule, k) for k in conn.update_rule.state}
+    kept = {k: x.clone() for k, x in before.items() if torch.is_tensor(x) and x.any()}
+    assert kept
+    _more_room(net)
+    conn.compute(torch.zeros(2, *SOURCE, dtype=torch.bool))
+    for k, x in kept.items():
+        assert torch.equal(getattr(conn.update_rule, k), x)
+
+
+@pytest.mark.parametrize("how", [_by_pickle, copy.deepcopy])
+def test_eligibility_of_a_copy(how):
+    """Read before the copy takes a step. Caught: a copy without the delays."""
+    net = network((EACH,), rule=M.MSTDP)
+    run(net, random_spikes(20, 2, SOURCE), reward=0.5)
+    e = connection(net).update_rule.eligibility
+    assert e.any() and torch.equal(connection(how(net)).update_rule.eligibility, e)
+
+
+def test_synapses_that_tire_join_and_leave_during_a_run():
+    """What is under way then still arrives, in the size it was sent with.
+
+    Caught: a new, empty buffer; an old one used again after the feature was away.
+    """
+    spikes = random_spikes(30, 1, SOURCE).flatten(2)
+    conn = connection(network((EACH,), 1))
+    halving = tf.ShortTermPlasticity("s", U=0.5, tc_rec=1e-3, tc_facil=0.0)
+    sent = torch.zeros(30, 1, 6)
+    for t, s in enumerate(spikes):
+        if t in (8, 22):
+            conn.append_pipeline(halving)
+        elif t == 15:
+            conn.remove_pipeline(halving)
+        there = 8 <= t < 15 or t >= 22
+        sent[t] = s * (0.5 if there else 1.0)
+        out = conn.compute(s.view(1, *SOURCE))
+        if not there or t < 22:
+            size = sent if there else spikes.float()
+        else:  # joined at 22: what was under way counts in full
+            size = torch.cat((spikes[:22].float(), sent[22:]))
+        late = by_single_synapses(size[: t + 1], EACH, W)
+        torch.testing.assert_close(out, late[t])
+
+
+def test_a_delay_put_in_the_place_of_another():
+    """By hand, in the list. Caught: the delays of the one that was there."""
+    conn = connection(network((EACH, 9.0)))
+    one, two = conn.pipeline[0], tf.Delay("e", EACH + 2)
+    spikes = random_spikes(12, 2, SOURCE)
+    conn.compute(spikes[0])
+    conn.remove_pipeline(one)
+    conn.insert_pipeline(two, 0)
+    conn.compute(spikes[0])
+    conn.pipeline[0] = one
+    conn.reset_state_variables()
+    late = by_single_synapses(spikes, EACH, W)
+    for s, expected in zip(spikes, late):
+        torch.testing.assert_close(conn.compute(s), expected)
+
+
 def test_set_to_a_number_and_types():
     """Caught: a number that turns the synapses into neurons; delays that take the type of
     the weights."""
@@ -601,6 +756,20 @@ def test_in_and_out_of_inference_mode(way):
     torch.testing.assert_close(given, whole, rtol=1e-5, atol=1e-5)
 
 
+def test_a_gradient_after_inference_mode(way):
+    """Caught: the places in the large matrix made in inference mode."""
+    spikes = random_spikes(20, 2, SOURCE)
+    conn = connection(network((EACH,)))
+    with torch.inference_mode():
+        for s in spikes:
+            conn.compute(s)
+    conn.w.requires_grad_(True)
+    conn.compute(spikes[0]).sum().backward()
+    past = torch.cat((spikes, spikes[:1])).flatten(2).float().sum(1)  # of both samples
+    expected = past[(20 - EACH.long()), torch.arange(6).view(-1, 1)]
+    torch.testing.assert_close(conn.w.grad, expected)
+
+
 @needs_gpu
 @pytest.mark.parametrize("batch", [1, 16])
 @pytest.mark.parametrize("rule", RULES)
@@ -626,16 +795,18 @@ def test_on_a_graphics_card(rule, batch):
 
 
 def test_taken_out_and_put_back():
-    """Caught: the shape of the delays left behind, or without delays after the return."""
+    """Caught: the shape of the delays left behind, or without delays after the return;
+    ``sparse_compute`` forgotten."""
     spikes = random_spikes(20, 2, SOURCE)
     net = network((EACH,), rule=M.PostPre)
     net.learning = False
     conn, delay = connection(net), connection(net).pipeline[0]
     plain = conn.topology.plain
+    conn.sparse_compute = True
     late = by_single_synapses(spikes, EACH, W)
     run(net, spikes)
     conn.remove_pipeline(delay)
-    assert conn.topology is plain
+    assert conn.topology is plain and conn.sparse_compute
     net.reset_state_variables()
     torch.testing.assert_close(
         run(net, spikes)[-19:], (spikes.flatten(2).float() @ W)[:-1]
@@ -657,11 +828,24 @@ def test_what_is_refused(monkeypatch):
     spikes = random_spikes(3, 2, SOURCE)
     layers = Input(shape=(1, 4, 4)), LIFNodes(shape=(2, 3, 3))
     delay = tf.Delay("d", torch.ones(2, 1, 2, 2))
-    with pytest.raises(ValueError, match="needs the Dense shape, not Conv"):
+    with pytest.raises(ValueError, match="needs the Dense shape itself, not Conv"):
         weight = tf.Weight("w", torch.ones(2, 1, 2, 2))
         T.MulticompartmentConnection(
             *layers, "cpu", [delay, weight], topology=Conv(kernel_size=2)
         )
+
+    class Own(Dense):
+        pass
+
+    layers = Input(6), LIFNodes(4)
+    with pytest.raises(ValueError, match="needs the Dense shape itself, not Own"):
+        T.MulticompartmentConnection(
+            *layers, "cpu", [tf.Delay("d", EACH), tf.Weight("w", W)], topology=Own()
+        )
+    for rule in (M.MSTDP, M.MSTDPET):
+        with pytest.raises(ValueError, match="one tc_plus for all"):
+            network((EACH,), rule=rule, tc_plus=torch.linspace(5, 20, 6))
+        network((EACH,), rule=rule, tc_plus=torch.tensor([5.0]))
     net = network((EACH,))
     with pytest.raises(ValueError, match="takes the mean"):
         connection(net).append_pipeline(tf.MeanField("m"))
