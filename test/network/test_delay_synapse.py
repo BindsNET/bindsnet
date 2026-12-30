@@ -491,7 +491,47 @@ def test_which_way(n, m, batch, rate, output, spikes, trace, monkeypatch):
         torch.testing.assert_close(shape.corr_sum(fired, y, torch.sum), of_spikes)
         now = shape.corr_sum(x, post.float(), torch.sum)
         torch.testing.assert_close(now, of_trace)
-        torch.testing.assert_close(shape.apply(pre, a), out)
+        now = shape.apply(pre, a)
+        torch.testing.assert_close(now, out)
+        assert now.is_contiguous()
+
+
+@pytest.mark.parametrize("m, steps, batch, rate", [
+    (1, 200, 32, 0.2), (2, 200, 16, 0.001), (40, 100, 16, 0.1)
+])  # fmt: skip
+def test_few_targets_and_many_steps(m, steps, batch, rate):
+    """To go through all spikes that are held would then take many times as long as to read
+    what each synapse gets.
+
+    Caught: a cost without the search for the spikes, and one without the spikes, only
+    with what they add.
+    """
+    shape, pre, post = _arrivals(1000, m, steps, steps, batch, rate)
+    x = torch.rand(batch, m)
+    for cost in (
+        shape._cost_of_output(pre, torch.rand(1000, m)),
+        shape._cost_of_change(pre.float(), x),
+    ):
+        assert shape._cheapest(cost) != "arrivals"
+
+
+def test_a_file_of_another_version():
+    """What is made from the delays has other names there.
+
+    Caught: only the names of the file known after loading.
+    """
+    shape, pre, post = _arrivals(12, 9, 7, 7, 3, 0.3)
+    state = shape.__getstate__()
+    assert not {*shape._made} & {*state}
+    other = _DenseArrivals.__new__(_DenseArrivals)
+    other.__setstate__({**state, "_matrix_of": None})
+    other.set_delays(shape._delays.clone(), 7)
+    a, y = torch.rand(12, 9), post.float()
+    for forced in WAYS:
+        shape._cheapest = other._cheapest = lambda cost: forced
+        assert torch.equal(other.apply(pre, a), shape.apply(pre, a))
+        on = pre.float(), y, torch.sum
+        assert torch.equal(other.corr_sum(*on), shape.corr_sum(*on))
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -540,6 +580,31 @@ def test_weights_in_another_number_type(dtype, rate):
     assert out.dtype == dtype
     rough = 0.1 if dtype == torch.bfloat16 else 1e-6
     torch.testing.assert_close(out, slow, rtol=rough, atol=rough)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("forced", ["entries", "product", "arrivals", "target"])
+def test_large_sums_of_small_numbers(dtype, forced):
+    """In 16 bits a sum stops growing when what is added is less than half a step.
+
+    Caught: the output, or the change of the weights, added up in the numbers it is
+    given in.
+    """
+    shape, *_ = _arrivals(3000, 5, 4, 4, 2, 0.0)
+    shape._cheapest = lambda cost: forced
+    s = torch.ones(2, 4 * 3000, dtype=torch.bool)
+    out = shape.apply(s, torch.full((3000, 5), 0.1, dtype=dtype))
+    assert out.dtype == dtype
+    torch.testing.assert_close(
+        out.float(), torch.full((2, 5), 300.0), rtol=0.01, atol=0
+    )
+    shape, *_ = _arrivals(6, 5, 4, 4, 2, 0.0)
+    shape._cheapest = lambda cost: forced
+    pre = torch.full((3000, 4 * 6), 0.1, dtype=dtype)
+    change = shape.corr_sum(pre, torch.ones(3000, 5, dtype=dtype), torch.sum)
+    assert change.dtype == dtype
+    want = torch.full((6, 5), 300.0)
+    torch.testing.assert_close(change.float(), want, rtol=0.01, atol=0)
 
 
 def test_weights_for_each_sample(way):

@@ -321,7 +321,11 @@ class _DenseArrivals(Dense):
         self.__dict__.update(dict.fromkeys(self._made))
 
     def __getstate__(self) -> dict:
-        return {**self.__dict__, **dict.fromkeys(self._made)}
+        return {k: v for k, v in self.__dict__.items() if k not in self._made}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._forget()  # a file of another version may name others
 
     def set_delays(self, steps: torch.Tensor, length: int) -> None:
         # language=rst
@@ -370,26 +374,30 @@ class _DenseArrivals(Dense):
         return len(self._used)
 
     # Below, the cost of each way in us: on one thread of a CPU, and on a GPU, where counting
-    # the spikes would cost a sync. Measured from 10 by 10 to 1000 by 1000 synapses, 1 to 64
-    # samples, 5 to 101 delays and 1% to 20% spikes, on a Xeon of 2023 and an A100. A
+    # the spikes would cost a sync. Measured from 1 to 1000 targets of up to 1000 neurons, 1
+    # to 64 samples, 5 to 201 delays and 1% to 20% spikes, on a Xeon of 2023 and an A100. A
     # CPU of 2018 took two to three times as long, and seven times for the product.
 
-    def _cost_of_arrivals(self, pre) -> float:
-        # A spike arrives once at each of its synapses while ``pre`` holds it.
+    def _cost_of_arrivals(self, pre, others) -> float:
+        # To search ``pre``, to look up each spike in it, and to add what arrives: a spike
+        # arrives once at each of its synapses while ``pre`` holds it.
+        search, look = (0.0015, 0.028) if pre.dtype == torch.bool else (0.0025, 0.054)
+        cost = search * pre.numel()
+        if cost >= min(others):
+            return cost  # the count alone may cost more than the cheapest of the others
         spikes = int(torch.count_nonzero(pre))
-        return spikes and 80 + 0.016 * spikes * self.target.n / self.length
+        arrive = 0.009 * self.target.n / self.length
+        return cost + (spikes and 70 + spikes * (look + arrive))
 
     def _cost_of_output(self, s, a) -> dict:
         batch, size = len(s), self.source.n * self.target.n
         if not s.is_cpu:
             product = 110 + 0.8 * batch + 5.7e-6 * self._in_use() * size
             return {"entries": 65 + 1.5e-5 * batch * size, "product": product}
-        cost = {
-            "entries": 25 + 0.0056 * batch * size,
-            "arrivals": self._cost_of_arrivals(s),
-        }
+        cost = {"entries": 25 + 0.0056 * batch * size}
         if a.dim() == 2 and a.dtype in (torch.float32, torch.float64):
             cost["targets"] = 44 + (0.0035 + 5e-5 * batch) * size + 0.0022 * s.numel()
+        cost["arrivals"] = self._cost_of_arrivals(s, cost.values())
         return cost
 
     def _cost_of_change(self, pre, post) -> dict:
@@ -398,12 +406,13 @@ class _DenseArrivals(Dense):
             product = 55 + 0.8 * batch + 3.3e-6 * self._in_use() * size
             return {"entries": 49 + 8.6e-6 * batch * size, "product": product}
         spikes = int(torch.count_nonzero(post))
-        return {
+        cost = {
             "entries": 19 + 0.0015 * batch * size,
             "product": 19 + (4e-4 + 2e-5 * batch) * self._in_use() * size,
-            "arrivals": self._cost_of_arrivals(pre),
             "target": spikes and 62 + 0.0058 * spikes * self.source.n,
         }
+        cost["arrivals"] = self._cost_of_arrivals(pre, cost.values())
+        return cost
 
     def _for_entries(self, x: torch.Tensor) -> torch.Tensor:
         if x.dim() == 0 or x.size(-1) != self.source.n:
@@ -414,6 +423,12 @@ class _DenseArrivals(Dense):
         # What each synapse gets, ``[batch, *param_shape]``.
         found = pre.index_select(1, self._entries().view(-1))
         return found.view(len(pre), *self.param_shape)
+
+    @staticmethod
+    def _zeros(size, like: torch.Tensor) -> torch.Tensor:
+        # To add to one by one: numbers of 16 bits would stop growing at a small sum.
+        small = like.dtype in (torch.float16, torch.bfloat16)
+        return like.new_zeros(size, dtype=torch.float32 if small else like.dtype)
 
     def _pieces(self, count: int, size: int):
         step = max(1, self._piece // size)
@@ -483,7 +498,7 @@ class _DenseArrivals(Dense):
             out = s.index_select(1, entries).to(a.dtype) @ self._as_matrix(a)
         elif way == "arrivals":
             n, m = self.param_shape
-            out = a.new_zeros(len(s) * m)
+            out = self._zeros(len(s) * m, a)
             if a.requires_grad:  # a gradient of 0 where nothing arrives, not none
                 out = out + a.flatten()[:0].sum()
             for synapse, target, size in self._arrivals(s):
@@ -492,8 +507,8 @@ class _DenseArrivals(Dense):
                     synapse = synapse + sample * (n * m)
                 got = a.reshape(-1).index_select(0, synapse)
                 got = got if size is None else got * size.to(a.dtype)
-                out = out.index_add_(0, target, got)
-            out = out.view(-1, m)
+                out = out.index_add_(0, target, got.to(out.dtype))
+            out = out.to(a.dtype).view(-1, m)
         else:
             out = (self._read(s) * a).sum(1)
         return self.in_target_form(out if bias is None else out + bias)
@@ -511,9 +526,10 @@ class _DenseArrivals(Dense):
         # a synapse reads them in one piece.
         entries = s.t().contiguous()
         weights = a.t().contiguous()
-        return torch.nn.functional.embedding_bag(
+        out = torch.nn.functional.embedding_bag(
             self._of_targets(), entries, mode="sum", per_sample_weights=weights
-        ).t()
+        )
+        return out.t().contiguous()
 
     def _as_matrix(self, a: torch.Tensor) -> torch.Tensor:
         # The weights in the rows of their delays, ``[entries in use, target.n]``.
@@ -548,13 +564,14 @@ class _DenseArrivals(Dense):
             return every.view(-1).index_select(0, place).view(n, m)
         if way == "entries":
             return self.corr(pre, post).sum(0)
-        total = pre.new_zeros(n, m)
         if way == "arrivals":
+            total = self._zeros((n, m), pre)
             for synapse, target, size in self._arrivals(pre):
                 got = post.reshape(-1).index_select(0, target)
                 got = got if size is None else got * size
-                total.view(-1).index_add_(0, synapse, got)
-            return total
+                total.view(-1).index_add_(0, synapse, got.to(total.dtype))
+            return total.to(pre.dtype)
+        total = pre.new_zeros(n, m)
         # The spikes of the targets, each with what its synapses hold; the other targets
         # stay 0.
         sample, target = post.nonzero().unbind(1)

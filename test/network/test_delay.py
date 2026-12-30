@@ -549,6 +549,32 @@ def test_read_after_another_time_is_kept(form, change):
 
 
 @pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("change", ["max_delay", "dt"])
+def test_less_time_is_kept(form, change):
+    """What was under way is lost, at whatever step the change comes: the run goes on as
+    one in which it was taken away by hand.
+
+    Caught: the place in the longer ring used in the shorter one.
+    """
+    spikes = random_spikes(61, 2, SOURCE, p=0.4)
+    for before in range(1, 62, 3):
+        seen = []
+        for by_hand in (False, True):
+            net = network((FORMS[form], 30.0), rule=M.PostPre)
+            run(net, spikes[:before])
+            delay = connection(net).pipeline[0]
+            if change == "dt":
+                net.dt = connection(net).dt = 4.0
+            else:
+                delay.max_delay = 7.0
+            if by_hand:
+                delay._rest()
+            arrived = run(net, spikes[:20])
+            seen.append((arrived, connection(net).w, net.layers["out"].v))
+        assert all(torch.equal(a, b) for a, b in zip(*seen, strict=True)), before
+
+
+@pytest.mark.parametrize("form", FORMS)
 def test_what_a_pickle_holds(form):
     """``[batch, steps, source.n]``, and where the present step is: at any place, for the
     steps go round. So were the files of the first version of this feature.

@@ -1436,6 +1436,7 @@ class Delay(AbstractFeature):
                 )
             past = flat.new_zeros(2 * length, len(flat), self._n)
             setattr(self, key, past)
+            self._at[key] = 0  # the place in the ring before may lie outside this one
         elif past.dtype != flat.dtype:
             past = past.to(torch.promote_types(past.dtype, flat.dtype))
             setattr(self, key, past)
