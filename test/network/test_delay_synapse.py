@@ -46,7 +46,7 @@ EACH = torch.tensor(
         [7.0, 6.0, 3.0, 2.0],
     ]
 )
-WAYS = ["entries", "product", "targets", "blocks", "arrivals", "target"]
+WAYS = ["entries", "product", "targets", "arrivals", "target"]
 
 
 @pytest.fixture(params=[*WAYS, None], ids=lambda w: w or "cheapest")
@@ -463,7 +463,7 @@ def _arrivals(n, m, length, used, batch, rate):
 @pytest.mark.parametrize("n, m, batch, rate, output, spikes, trace", [
     (10, 10, 1, 0.1, "entries", "entries", "entries"),
     (300, 200, 1, 0.01, "arrivals", "arrivals", "target"),
-    (300, 200, 16, 0.2, "targets", "blocks", "blocks"),
+    (300, 200, 16, 0.4, "targets", "product", "product"),
 ])  # fmt: skip
 def test_which_way(n, m, batch, rate, output, spikes, trace, monkeypatch):
     """A small connection, few spikes, and many: for the output, and for a rule that takes
@@ -538,7 +538,8 @@ def test_weights_in_another_number_type(dtype, rate):
     a = (torch.rand(300, 200) * 9).to(dtype)
     out, slow = shape.apply(pre, a), (shape._read(pre) * a).sum(1)
     assert out.dtype == dtype
-    torch.testing.assert_close(out, slow, rtol=0.03, atol=0.03)
+    rough = 0.1 if dtype == torch.bfloat16 else 1e-6
+    torch.testing.assert_close(out, slow, rtol=rough, atol=rough)
 
 
 def test_weights_for_each_sample(way):

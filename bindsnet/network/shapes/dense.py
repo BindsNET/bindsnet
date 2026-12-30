@@ -371,38 +371,38 @@ class _DenseArrivals(Dense):
 
     # Below, the cost of each way in us: on one thread of a CPU, and on a GPU, where counting
     # the spikes would cost a sync. Measured from 10 by 10 to 1000 by 1000 synapses, 1 to 64
-    # samples, 5 to 101 delays and 1% to 20% spikes.
+    # samples, 5 to 101 delays and 1% to 20% spikes, on a Xeon of 2023 and an A100. A
+    # CPU of 2018 took two to three times as long, and seven times for the product.
 
     def _cost_of_arrivals(self, pre) -> float:
         # A spike arrives once at each of its synapses while ``pre`` holds it.
         spikes = int(torch.count_nonzero(pre))
-        return spikes and 200 + 0.055 * spikes * self.target.n / self.length
+        return spikes and 80 + 0.016 * spikes * self.target.n / self.length
 
     def _cost_of_output(self, s, a) -> dict:
         batch, size = len(s), self.source.n * self.target.n
         if not s.is_cpu:
-            product = 107 + 0.8 * batch + 5.7e-6 * self._in_use() * size
-            return {"entries": 50 + 1.2e-5 * batch * size, "product": product}
+            product = 110 + 0.8 * batch + 5.7e-6 * self._in_use() * size
+            return {"entries": 65 + 1.5e-5 * batch * size, "product": product}
         cost = {
-            "entries": 60 + 0.01 * batch * size,
+            "entries": 25 + 0.0056 * batch * size,
             "arrivals": self._cost_of_arrivals(s),
         }
         if a.dim() == 2 and a.dtype in (torch.float32, torch.float64):
-            cost["targets"] = 80 + 0.014 * size + 0.007 * s.numel()
+            cost["targets"] = 44 + (0.0035 + 5e-5 * batch) * size + 0.0022 * s.numel()
         return cost
 
     def _cost_of_change(self, pre, post) -> dict:
         batch, size = len(pre), self.source.n * self.target.n
         if not pre.is_cpu:
-            product = 45 + 0.8 * batch + 3.3e-6 * self._in_use() * size
+            product = 55 + 0.8 * batch + 3.3e-6 * self._in_use() * size
             return {"entries": 49 + 8.6e-6 * batch * size, "product": product}
         spikes = int(torch.count_nonzero(post))
         return {
-            "entries": 35 + 0.005 * batch * size,
-            "product": 35 + self._in_use() * size * (0.003 + 0.00006 * batch),
-            "blocks": 200 + (0.014 + 0.0015 * batch) * size + 0.004 * pre.numel(),
+            "entries": 19 + 0.0015 * batch * size,
+            "product": 19 + (4e-4 + 2e-5 * batch) * self._in_use() * size,
             "arrivals": self._cost_of_arrivals(pre),
-            "target": spikes and 170 + 0.017 * spikes * self.source.n,
+            "target": spikes and 62 + 0.0058 * spikes * self.source.n,
         }
 
     def _for_entries(self, x: torch.Tensor) -> torch.Tensor:
@@ -548,8 +548,6 @@ class _DenseArrivals(Dense):
             return every.view(-1).index_select(0, place).view(n, m)
         if way == "entries":
             return self.corr(pre, post).sum(0)
-        if way == "blocks":
-            return self._corr_sum_in_blocks(pre, post)
         total = pre.new_zeros(n, m)
         if way == "arrivals":
             for synapse, target, size in self._arrivals(pre):
@@ -570,21 +568,6 @@ class _DenseArrivals(Dense):
             entry = self._of_targets().index_select(0, target[q]) + start[q]
             change.index_add_(0, row[q], pre.take(entry) * size[q])
         return total.index_copy_(1, fired, change.t())
-
-    def _corr_sum_in_blocks(self, pre, post) -> torch.Tensor:
-        # Some source neurons at a time. All that a neuron sent lies together, and in it the
-        # samples of a step, so what a block reads stays in the cache.
-        n, m = self.param_shape
-        batch = len(pre)
-        sent = pre.reshape(batch, self.length, n).permute(2, 1, 0).reshape(-1, batch)
-        post, total = post.t().contiguous(), pre.new_empty(n, m)
-        first = torch.arange(n, device=pre.device).view(-1, 1) * self.length
-        # Each thread gets a piece of its own.
-        for q in self._pieces(n, 1 + m * batch // torch.get_num_threads()):
-            place = first[q] + self._delays[q]
-            read = sent.index_select(0, place.view(-1)).view(-1, m, batch)
-            total[q] = read.mul_(post).sum(2)
-        return total
 
     # What ``Dense`` does in one matrix product goes through the two above.
     add_to_trace_ = Topology.add_to_trace_
