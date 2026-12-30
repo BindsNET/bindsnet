@@ -193,15 +193,28 @@ def test_equal_delays_are_those_per_neuron(rule):
 
 
 def _same_as_by_hand(
-    rule, batch, one_step=False, reward=0.7, additive=False, **options
+    rule, batch, one_step=False, reward=0.7, additive=False, a_plus=None, **options
 ):
     spikes = random_spikes(60, batch, SOURCE)
+
+    def for_each(x):  # one per source neuron, for the network with 24 of them
+        several = isinstance(x, torch.Tensor) and x.size(-1) == 6
+        return x.repeat_interleave(4, dim=-1) if several else x
+
+    of_plain = dict(options)
+    if "tc_plus" in options:
+        of_plain["tc_plus"] = for_each(options["tc_plus"])
     torch.manual_seed(1)  # SRM0Nodes draw their spikes
-    plain, weights = one_neuron_per_synapse(batch, rule, additive, **options)
-    by_hand = run(plain, moved_for_each(spikes), one_step=one_step, reward=reward)
+    plain, weights = one_neuron_per_synapse(batch, rule, additive, **of_plain)
+
+    def go(net, spikes, a_plus):
+        sizes = {} if a_plus is None else {"a_plus": {("in", "out"): a_plus}}
+        return run(net, spikes, one_step=one_step, reward=reward, **sizes)
+
+    by_hand = go(plain, moved_for_each(spikes), for_each(a_plus))
     torch.manual_seed(1)
     net = network((EACH,), batch, rule=rule, additive=additive, **options)
-    given = run(net, spikes, one_step=one_step, reward=reward)
+    given = go(net, spikes, a_plus)
     close = dict(rtol=2e-6, atol=2e-6)
     torch.testing.assert_close(given, by_hand, **close)
     s, expected = (n.monitors["spikes"].get("s") for n in (net, plain))
@@ -245,6 +258,25 @@ def test_rules_with_options(rule, option, way):
     if option == "average" and rule not in (M.PostPre, M.Hebbian, M.MSTDP, M.MSTDPET):
         pytest.skip("this rule does not average")
     _same_as_by_hand(rule, 3, **options)
+
+
+@pytest.mark.parametrize("form", ["one", "neuron", "sample"])
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("rule", [M.MSTDP, M.MSTDPET])
+@pytest.mark.parametrize("what", ["tc_plus", "a_plus"])
+def test_a_value_for_each_source_neuron(what, rule, batch, form):
+    """P+ of Florian 2007, eq. 3.11, with a time constant or a size of its own for each
+    source neuron: every row of arrivals takes that of its neuron.
+
+    Caught: the value of another neuron, by delay and not by neuron; one value for all.
+    """
+    value = torch.tensor([2.0, 5.0, 9.0, 14.0, 30.0, 80.0])
+    value = value if what == "tc_plus" else value / 20
+    if form == "sample":
+        value = torch.stack([value.roll(k) for k in range(batch)])
+    elif form == "one":
+        value = value[1:2]
+    _same_as_by_hand(rule, batch, **{what: value})
 
 
 @pytest.mark.parametrize("batch", [1, 3])
@@ -866,10 +898,6 @@ def test_what_is_refused(monkeypatch):
         with error:  # a shape belongs to one connection, also behind a delay
             features = [tf.Delay("d", EACH), tf.Weight("w", W.clone())]
             T.MulticompartmentConnection(*layers, "cpu", features, topology=shape)
-    for rule in (M.MSTDP, M.MSTDPET):
-        with pytest.raises(ValueError, match="one tc_plus for all"):
-            network((EACH,), rule=rule, tc_plus=torch.linspace(5, 20, 6))
-        network((EACH,), rule=rule, tc_plus=torch.tensor([5.0]))
     net = network((EACH,))
     with pytest.raises(ValueError, match="takes the mean"):
         connection(net).append_pipeline(tf.MeanField("m"))

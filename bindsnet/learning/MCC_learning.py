@@ -1141,10 +1141,10 @@ def _step_traces(rule, s_pre: torch.Tensor, s_post: torch.Tensor, kwargs: dict) 
     # P+ and P- after this step's spikes (Florian 2007, eqs. 3.11 and 3.12), with
     # a_plus = 1 and a_minus = -1 unless they are given.
     a_plus, a_minus = kwargs.get("a_plus", None), kwargs.get("a_minus", None)
-    device = rule.p_plus.device
+    device, shape = rule.p_plus.device, rule.connection.topology
     if a_plus is not None:
-        s_pre = torch.as_tensor(a_plus, device=device) * s_pre
-    rule.p_plus.mul_(rule._decay_plus).add_(s_pre)
+        s_pre = shape._for_entries(torch.as_tensor(a_plus, device=device)) * s_pre
+    rule.p_plus.mul_(shape._for_entries(rule._decay_plus)).add_(s_pre)
     rule.p_minus.mul_(rule._decay_minus)
     if a_minus is None:
         rule.p_minus.sub_(s_post)

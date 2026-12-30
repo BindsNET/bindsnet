@@ -323,6 +323,11 @@ class Topology(ABC):
         """
         return x.float()
 
+    def _for_entries(self, x: torch.Tensor) -> torch.Tensor:
+        # ``x``, one value for all source neurons or one for each, as it meets the entries
+        # of ``connection.pre``. Another form only where a neuron has several entries.
+        return x
+
     def offset(self, b: torch.Tensor) -> torch.Tensor:
         # language=rst
         """
