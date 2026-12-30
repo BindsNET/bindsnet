@@ -375,6 +375,12 @@ class AbstractMulticompartmentConnection(ABC, Module):
     _delay = None  # the ``Delay`` of the pipeline
     _searched = None  # the pipeline it was looked for in
 
+    def _has_each_synapse(self) -> bool:
+        # Whether a delay per synapse is or was there: its needs are checked at every step
+        # that works out the features anew, for a feature may have changed.
+        late = self._delay is not None and self._delay.per_synapse
+        return late or isinstance(self.topology, _DenseArrivals)
+
     def _find_delay(self) -> None:
         self.__dict__["_searched"] = None  # also if this raises
         delays = [f for f in self.pipeline if getattr(f, "_moves", False)]
@@ -1452,7 +1458,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         # The spikes as they reach the weights, and the features combined.
         fold = self._fold_cache
         stale = fold is None or not fold.fresh(self.pipeline)
-        if stale and self._searched != self.pipeline:
+        if stale and (self._searched != self.pipeline or self._has_each_synapse()):
             self._find_delay()
         delay = self._delay
         if delay is not None:

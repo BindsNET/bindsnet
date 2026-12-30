@@ -597,6 +597,25 @@ def test_a_delay_changed_between_two_steps():
     torch.testing.assert_close(arrived[-19:], late[20:39])
 
 
+def test_what_changes_while_the_features_stay():
+    """The needs of a delay per synapse are checked again, and a new shape gets it.
+
+    Caught: a search for the delay only when the list of features is another one.
+    """
+    net = network((EACH,), rule=M.PostPre)
+    spikes = random_spikes(6, 2, SOURCE)
+    run(net, spikes)
+    conn = connection(net)
+    shape = Dense()
+    shape.bind(conn.source, conn.target)
+    shape.connected, conn.topology = True, shape
+    run(net, spikes)
+    assert type(conn.topology) is _DenseArrivals and conn.topology.plain is shape
+    conn.pipeline[1].op = "mean"
+    with pytest.raises(ValueError, match="takes the mean of the spikes"):
+        run(net, spikes)
+
+
 def _more_room(net):
     delay = connection(net).pipeline[0]
     delay.max_delay, delay.value = 9.0, EACH + 2

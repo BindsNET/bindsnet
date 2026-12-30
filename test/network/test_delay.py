@@ -25,6 +25,7 @@ needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GP
 SOURCE, TARGET = (2, 3), (4,)
 W = torch.rand(6, 4, generator=torch.Generator().manual_seed(5)) - 0.3
 MIXED = torch.tensor([[0.0, 1.0, 2.0], [7.0, 3.0, 3.0]])  # ms, one per source neuron
+FORMS = {"one": 7.0, "each": MIXED, "synapse": torch.arange(24.0).view(6, 4) % 8}
 RULES = [
     M.PostPre,
     M.Hebbian,
@@ -426,12 +427,11 @@ def test_a_copy_goes_on_from_the_same_state(how, rule):
 @pytest.mark.parametrize("batch", [1, 7, 8, 12])
 @pytest.mark.parametrize("rule", [None, M.PostPre])
 def test_any_number_of_samples(rule, batch):
-    """Many samples are kept in another form on a processor. Through several turns of the
-    ring, with a file and a copy in the middle, all as with input moved by hand.
+    """Through several turns of the ring, with a file and a copy in the middle, all as with
+    input moved by hand.
 
     Caught: samples and neurons exchanged; the ring not put in one piece when its last
-    steps go over its end, or put there in another order; a file of one form read as the
-    other.
+    steps go over its end, or put there in another order.
     """
     spikes, results = random_spikes(90, batch, SOURCE), []
     for given, d in ((moved(spikes, MIXED), None), (spikes, (MIXED,))):
@@ -446,16 +446,13 @@ def test_any_number_of_samples(rule, batch):
         results.append(whole)
     for by_hand, delayed in zip(*results, strict=True):
         torch.testing.assert_close(by_hand, delayed, rtol=1e-6, atol=1e-6)
-    turned = connection(net).pipeline[0]._turned
-    assert turned["sent"] == (batch >= 8)
 
 
 @pytest.mark.parametrize("batch", [1, 12])
 def test_one_delay_for_all_becomes_one_for_each(batch):
     """And back, in the middle of the ring, with the spikes under way.
 
-    Caught: the form of the ring taken from the present delays and not from when it was
-    made; places of the last delays used again.
+    Caught: places of the last delays used again.
     """
     spikes = random_spikes(80, batch, SOURCE)
     every = [3.0, MIXED, 7.0, MIXED.flip(1), 0.0, MIXED]
@@ -469,22 +466,110 @@ def test_one_delay_for_all_becomes_one_for_each(batch):
             torch.testing.assert_close(conn.compute(s), late[which][t])
 
 
+@pytest.mark.parametrize("form", ["one", "each", "synapse"])
+def test_another_number_of_samples(form):
+    """What is under way belongs to the samples before, so the delay starts anew.
+
+    Caught: the places that the neurons read kept from another number of samples.
+    """
+    conn = connection(network((FORMS[form],), 2))
+    for batch in (2, 5, 2, 1):
+        spikes = random_spikes(20, batch, SOURCE, seed=batch)
+        fresh = connection(network((FORMS[form],), batch))
+        for s in spikes:
+            assert torch.equal(conn.compute(s), fresh.compute(s))
+
+
 def test_what_was_read_stays_as_it_was():
     """A rule of your own may keep what it read.
 
-    Caught: a piece of the ring handed out, which later steps write into.
+    Caught: a piece of the ring handed out, which later steps write into, also only with
+    one source neuron; spikes and traces in another order in memory than those of a layer,
+    in which torch sums them in another order.
     """
     kept = []
 
     class Keeps(M.MCC_LearningRule):
         def update(self, **kwargs):
             for x in (self.connection.pre("s"), self.connection.pre("x")):
+                assert x.is_contiguous()
                 kept.append((x, x.clone()))
 
     for delay in (3.0, MIXED, torch.arange(24.0).view(6, 4) % 8):
         for batch in (1, 12):
             run(network((delay,), batch, rule=Keeps), random_spikes(40, batch, SOURCE))
-    assert len(kept) == 480 and all(torch.equal(x, then) for x, then in kept)
+    one = Network(batch_size=3)
+    one.add_layer(Input(1, traces=True), "in")
+    one.add_layer(LIFNodes(4, traces=True), "out")
+    w = tf.Weight("w", torch.rand(1, 4), learning_rule=Keeps, nu=(0.1, 0.1))
+    delay = tf.Delay("d", torch.tensor([[0.0, 1.0, 2.0, 3.0]]))
+    conn = T.MulticompartmentConnection(*one.layers.values(), "cpu", [delay, w])
+    one.add_connection(conn, "in", "out")
+    one.run({"in": random_spikes(40, 3, (1,), p=0.5)}, time=40)
+    assert len(kept) == 560 and all(torch.equal(x, then) for x, then in kept)
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("steps", range(1, 18, 2))
+def test_read_after_inference_mode(form, steps):
+    """At every place of the ring, by a user or by a rule that is called by hand.
+
+    Caught: reading that writes into a ring which was made in that mode.
+    """
+    spikes, seen = random_spikes(steps, 2, SOURCE), []
+    for mode in (False, True):
+        net = network((FORMS[form],), rule=M.PostPre)
+        net.train(False)
+        with torch.inference_mode(mode):
+            net.run({"in": spikes}, time=steps)
+        seen.append([connection(net).pre(var).clone() for var in ("s", "x")])
+    assert all(torch.equal(a, b) for a, b in zip(*seen, strict=True))
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("change", ["max_delay", "dt"])
+def test_read_after_another_time_is_kept(form, change):
+    """Before the next step there is nothing that could have arrived.
+
+    Caught: places of the new time looked up in what was kept for the old one.
+    """
+    net = network((FORMS[form],), rule=M.PostPre)
+    run(net, random_spikes(9, 2, SOURCE, p=0.9))
+    conn = connection(net)
+    assert conn.pre("x").any()
+    if change == "dt":
+        conn.dt = 0.5
+    else:
+        conn.pipeline[0].max_delay = 12.0
+        conn.pipeline[0].value = conn.pipeline[0].value + 5
+    size = 6 * (1 if form != "synapse" else 15 if change == "dt" else 13)
+    for var in ("s", "x"):
+        now = conn.pre(var)
+        assert now.numel() == 2 * size and not now.any()
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_what_a_pickle_holds(form):
+    """``[batch, steps, source.n]``, and where the present step is: at any place, for the
+    steps go round. So were the files of the first version of this feature.
+
+    Caught: the ring itself in the file; the place of the present step not read.
+    """
+    first, second = random_spikes(60, 2, SOURCE).split([25, 35])
+    net = network((FORMS[form],), rule=M.PostPre)
+    run(net, first)
+    state = connection(net).pipeline[0].__getstate__()
+    assert state["sent"].shape == state["fired_trace"].shape == (2, 8, 6)
+    for key, at in state["_at"].items():
+        if state[key] is not None:
+            state[key], state["_at"][key] = state[key].roll(3, 1), (at + 3) % 8
+    other = copy.deepcopy(net)
+    connection(other).pipeline[0].__setstate__(state)
+    for n in (net, other):
+        for monitor in n.monitors.values():
+            monitor.reset_state_variables()
+    assert torch.equal(run(net, second), run(other, second))
+    assert torch.equal(connection(net).w, connection(other).w)
 
 
 def test_a_saved_state_stays_as_it_was():
