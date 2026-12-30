@@ -46,7 +46,7 @@ EACH = torch.tensor(
         [7.0, 6.0, 3.0, 2.0],
     ]
 )
-WAYS = ["entries", "product", "source", "target"]
+WAYS = ["entries", "product", "targets", "blocks", "arrivals", "target"]
 
 
 @pytest.fixture(params=[*WAYS, None], ids=lambda w: w or "cheapest")
@@ -54,8 +54,8 @@ def way(request, monkeypatch):
     """Computes everything in one way, where that way exists."""
     if request.param is not None:
 
-        def force(self, pre, per_delay, spikes):
-            ways = {"entries", "product", *spikes()}
+        def force(self, cost):
+            ways = {*cost, "product"}
             return request.param if request.param in ways else "entries"
 
         monkeypatch.setattr(_DenseArrivals, "_cheapest", force)
@@ -460,35 +460,85 @@ def _arrivals(n, m, length, used, batch, rate):
     return shape, pre, torch.rand(batch, m, generator=g) < rate
 
 
-@pytest.mark.parametrize("batch, used, rate, output, change", [
-    (1, 21, 0.01, "source", "target"),
-    (16, 21, 0.5, "product", "product"),
-    (1, 2, 0.5, "product", "product"),
-    (1, 21, 0.5, "entries", "entries"),
+@pytest.mark.parametrize("n, m, batch, rate, output, spikes, trace", [
+    (10, 10, 1, 0.1, "entries", "entries", "entries"),
+    (300, 200, 1, 0.01, "arrivals", "arrivals", "target"),
+    (300, 200, 16, 0.2, "targets", "blocks", "blocks"),
 ])  # fmt: skip
-def test_which_way(batch, used, rate, output, change, monkeypatch):
-    """Few spikes, large batches, few delays, and neither. All ways give the same, also when
-    the spikes are taken in several pieces.
+def test_which_way(n, m, batch, rate, output, spikes, trace, monkeypatch):
+    """A small connection, few spikes, and many: for the output, and for a rule that takes
+    the spikes of the source or its trace. All ways give the same, also when the synapses
+    are taken in several pieces.
 
     Caught: the most expensive way; the last piece left out.
     """
-    shape, pre, post = _arrivals(30, 20, 21, used, batch, rate)
-    monkeypatch.setattr(_DenseArrivals, "_piece", 100)
-    a, chosen = torch.rand(30, 20), []
+    shape, pre, post = _arrivals(n, m, 21, 21, batch, rate)
+    monkeypatch.setattr(_DenseArrivals, "_piece", 1000)
+    a, chosen = torch.rand(n, m), []
     cheapest = _DenseArrivals._cheapest
     monkeypatch.setattr(
         _DenseArrivals,
         "_cheapest",
         lambda *x: chosen.append(cheapest(*x)) or chosen[-1],
     )
-    trace = torch.rand(pre.shape)
-    out, corr = shape.apply(pre, a), shape.corr_sum(trace, post.float(), torch.sum)
-    assert chosen == [output, change]
+    out = shape.apply(pre, a)
+    fired, x, y = pre.float(), torch.rand(pre.shape), torch.rand(post.shape)
+    of_spikes = shape.corr_sum(fired, y, torch.sum)
+    of_trace = shape.corr_sum(x, post.float(), torch.sum)
+    assert chosen == [output, spikes, trace]
     for forced in WAYS:
         monkeypatch.setattr(_DenseArrivals, "_cheapest", lambda *x: forced)
-        torch.testing.assert_close(shape.corr_sum(trace, post.float(), torch.sum), corr)
-        if forced != "target":
-            torch.testing.assert_close(shape.apply(pre, a), out)
+        torch.testing.assert_close(shape.corr_sum(fired, y, torch.sum), of_spikes)
+        now = shape.corr_sum(x, post.float(), torch.sum)
+        torch.testing.assert_close(now, of_trace)
+        torch.testing.assert_close(shape.apply(pre, a), out)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("delays", ["mixed", "all alike", "one neuron late"])
+@pytest.mark.parametrize("rate", [0.0, 0.02, 1.0])
+def test_every_way_at_the_edges(device, delays, rate):
+    """No spike and all of them, one delay for all synapses, spikes that carry a size, and
+    the gradient of the weights: against a sum over single synapses.
+
+    Caught: a size left out; an error where nothing arrives; a delay that no synapse has
+    counted as one that some have; places from another order of the synapses.
+    """
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    shape, pre, post = _arrivals(12, 9, 7, 7, 3, rate)
+    if delays != "mixed":
+        steps = torch.full((12, 9), 3 if delays == "all alike" else 0)
+        steps[5] = 3
+        shape.set_delays(steps, 7)
+    shape.set_delays(shape._delays.to(device), 7)
+    at = shape._delays.long().cpu() * 12 + torch.arange(12).view(-1, 1)
+    sized, y = pre * (1 + torch.rand(pre.shape)), post * torch.rand(post.shape)
+    a, up = torch.rand(12, 9), torch.rand(3, 9)
+    for s in (pre, sized):
+        read = s.float()[:, at]
+        want = [(read * a).sum(1), (read * up[:, None]).sum(0)]
+        want.append((read * y[:, None]).sum(0))
+        for forced in WAYS:
+            shape._cheapest = lambda cost: forced
+            w = a.clone().to(device).requires_grad_()
+            out = shape.apply(s.to(device), w)
+            (out * up.to(device)).sum().backward()
+            on = s.float().to(device), y.to(device)
+            change = shape.corr_sum(*on, torch.sum)
+            for x, expected in zip((out, w.grad, change), want, strict=True):
+                torch.testing.assert_close(x.detach().cpu(), expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.bfloat16, torch.int64])
+@pytest.mark.parametrize("rate", [0.01, 0.2])
+def test_weights_in_another_number_type(dtype, rate):
+    """Caught: a way that torch has only for ``float32`` and ``float64``."""
+    shape, pre, _ = _arrivals(300, 200, 21, 21, 16, rate)
+    a = (torch.rand(300, 200) * 9).to(dtype)
+    out, slow = shape.apply(pre, a), (shape._read(pre) * a).sum(1)
+    assert out.dtype == dtype
+    torch.testing.assert_close(out, slow, rtol=0.03, atol=0.03)
 
 
 def test_weights_for_each_sample(way):
@@ -534,7 +584,7 @@ def test_the_large_matrix_follows_the_weights(monkeypatch):
 
 
 def test_runs_in_parts_reset_and_other_samples():
-    """Caught: a buffer that ends with its run; one that outlives a reset; an error where
+    """Caught: a buffer that ends with its run; one that outlives a reset; an error or no gradient where
     a rule reads before the first step."""
     spikes = random_spikes(60, 2, SOURCE)
     whole = run(network((EACH,), rule=M.MSTDP), spikes, reward=0.5)
