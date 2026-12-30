@@ -376,6 +376,11 @@ class _DenseArrivals(Dense):
             cost.update(spikes())
         return min(cost, key=cost.get)
 
+    def _for_entries(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() == 0 or x.size(-1) != self.source.n:
+            return x
+        return x.repeat(*[1] * (x.dim() - 1), self.length)
+
     def _read(self, pre: torch.Tensor) -> torch.Tensor:
         # What each synapse gets, ``[batch, *param_shape]``.
         found = pre.index_select(1, self._entries().view(-1))

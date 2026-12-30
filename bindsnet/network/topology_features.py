@@ -1321,7 +1321,6 @@ class Delay(AbstractFeature):
     ``MSTDP`` and ``MSTDPET`` keep a trace of the arrivals, P+. When a delay changes during a
     run, a synapse with a delay of its own goes on with the P+ of its new delay, as if it had
     always had it. With one delay per source neuron, P+ keeps what really arrived.
-    One delay per synapse needs one ``tc_plus`` for all source neurons.
     """
 
     op = "spikes"
@@ -1611,9 +1610,6 @@ class Delay(AbstractFeature):
                 why = f"does not go with {f.name!r}, which takes the mean of the spikes"
             elif isinstance(f, _Adaptation):
                 why = f"does not go with {f.name!r}, which reads one row of spikes"
-            tc = getattr(getattr(f, "learning_rule", None), "tc_plus", None)
-            if isinstance(tc, torch.Tensor) and tc.numel() > 1:
-                why = f"needs one tc_plus for all in the learning rule of {f.name!r}"
         if why:
             raise ValueError(f"feature {self.name!r}: one delay per synapse {why}")
 
