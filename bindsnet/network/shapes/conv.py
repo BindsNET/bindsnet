@@ -88,6 +88,10 @@ class Conv(Topology):
         self.kernel_size, self.stride = kernel_size, stride
         self.padding, self.dilation = padding, dilation
 
+    _reads = (
+        None  # what the numbers of _columns depend on, and their places in the input
+    )
+
     def bind(self, source, target) -> None:
         super().bind(source, target)
         n = len(source.shape) - 1
@@ -183,6 +187,54 @@ class Conv(Topology):
             return columns.transpose(1, 2)
         if any(self.padding):
             x = F.pad(x, [p for p in reversed(self.padding) for _ in range(2)])
+        reads = prod(self.conv_size) * self.in_channels * prod(self.kernel_size)
+        # The gradient of an index adds in another order than that of ``_unfold``.
+        if x.requires_grad or not self._by_index(x, len(x) * reads):
+            return self._unfold(x)
+        geometry = *self.kernel_size, *self.stride, *self.dilation
+        key = x.shape, x.stride(), x.device, geometry
+        if self._reads is None or self._reads[0] != key:
+            columns = self._unfold(x)
+            self._reads = key, self._places(x, columns)
+            return columns
+        places = self._reads[1]
+        if places is None:
+            return self._unfold(x)
+        columns = x.flatten(1).index_select(1, places)
+        return columns.view(len(x), -1, self.in_channels * prod(self.kernel_size))
+
+    def _places(self, x: torch.Tensor, columns: torch.Tensor) -> Optional[torch.Tensor]:
+        # Where in a sample of ``x`` the numbers of ``columns`` are. None if ``columns`` is
+        # a view, with another layout or place in memory than the result of an index: by
+        # these the product in ``corr`` may round in another way.
+        _, positions, reads = columns.shape
+        packed = columns.stride() == (positions * reads, reads, 1)
+        memory = x.untyped_storage().data_ptr()
+        if not packed or columns.untyped_storage().data_ptr() == memory:
+            return None
+        with torch.inference_mode(False):  # they may outlive that mode
+            n = x.shape[1:].numel()
+            places = torch.arange(n, dtype=torch.int32, device=x.device)
+            return self._unfold(places.view(1, *x.shape[1:])).flatten()
+
+    def __getstate__(self):
+        # Neither a file nor a copy needs the places: they are made again when missing.
+        state = super().__getstate__()
+        own, *slots = state if isinstance(state, tuple) else (state,)
+        own = {k: v for k, v in own.items() if k != "_reads"}
+        return (own, *slots) if slots else own
+
+    @staticmethod
+    def _by_index(x: torch.Tensor, numbers: int) -> bool:
+        # Whether one index gives the ``numbers`` that the kernels read faster than the
+        # copy of ``_unfold``. On a GPU it takes two thirds of the time. On a CPU a seventh
+        # to two thirds with one thread; with 8 or 16 up to 3.6 times as long, unless the
+        # result is small.
+        return x.is_cuda or (
+            x.is_cpu and (numbers < 2**17 or torch.get_num_threads() == 1)
+        )
+
+    def _unfold(self, x: torch.Tensor) -> torch.Tensor:
         # Channels last, for ``[batch, *positions, in_channels, *kernel]``. The copy that
         # ``reshape`` makes is faster from here than from channels first.
         x = x.movedim(1, -1).contiguous()

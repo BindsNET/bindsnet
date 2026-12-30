@@ -449,7 +449,7 @@ class AbstractMulticompartmentConnection(ABC, Module):
                 feature.range = [
                     fn(r) if isinstance(r, torch.Tensor) else r for r in bounds
                 ]
-                feature._bounds = feature._held = None
+                feature._bounds = feature._held = feature._places = None
             rule = getattr(feature, "learning_rule", None)
             if rule is not None:
                 _move_tensors(rule, fn, skip=("_nu",), keep_type=True)

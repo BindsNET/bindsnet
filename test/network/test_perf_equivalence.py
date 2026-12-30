@@ -25,15 +25,22 @@ Covered:
 * A connection shape returns its output in the form of the target layer; before, it was
   flattened and the connection gave it that form.
 * A local connection in 3D reads its kernels' inputs with one index instead of three
-  ``unfold``.
+  ``unfold``. So does a convolution in 1D and 3D, on a GPU, with one thread, and for
+  small results, unless ``unfold`` gives a view without a copy.
+* Neuron models fill in the reset voltage, the refractory counter and the trace with
+  ``torch.where`` on a GPU and for many neurons.
+* On a GPU the input of a layer is the output of its first connection plus zero; before,
+  that output was added to a tensor of zeros.
 """
 
 import itertools
 import os
+import pickle
 import subprocess
 import sys
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -57,7 +64,7 @@ from bindsnet.learning.learning import (
     _row_scale,
 )
 from bindsnet.models import DiehlAndCook2015
-from bindsnet.network import Network
+from bindsnet.network import Network, nodes
 from bindsnet.network.nodes import (
     AdaptiveLIFNodes,
     CSRMNodes,
@@ -78,6 +85,8 @@ from bindsnet.network.topology import (
     LocalConnection1D,
     LocalConnection2D,
     LocalConnection3D,
+    MCC_Conv1dConnection,
+    MCC_Conv3dConnection,
     MulticompartmentConnection,
 )
 from bindsnet.network.topology_features import Bias, Mask, MeanField, Weight
@@ -1118,9 +1127,22 @@ class TestLocalWindows:
         shape.bind(source, LIFNodes(n=self.FILTERS * locations))
         return shape
 
-    @pytest.mark.parametrize("batch", [1, 4])
-    def test_same_bits(self, batch):
-        """Caught: the last two sizes of the kernel exchanged in the index."""
+    @pytest.mark.parametrize("threads", [1, 2])
+    @pytest.mark.parametrize("batch", [1, 4, 100])
+    def test_same_bits(self, batch, threads):
+        """On both ways to read, which the number of threads and of samples decides.
+
+        Caught: the last two sizes of the kernel exchanged in the index; the places of one
+        way moved by one.
+        """
+        before = torch.get_num_threads()
+        torch.set_num_threads(threads)
+        try:
+            self._compare(batch)
+        finally:
+            torch.set_num_threads(before)
+
+    def _compare(self, batch):
         shape, g = self._shape(), torch.Generator().manual_seed(0)
         pre = torch.rand(batch, shape.source.n, generator=g)
         post = torch.rand(batch, shape.target.n, generator=g)
@@ -1449,3 +1471,357 @@ def test_mcc_diehl_and_cook_step_is_the_plain_formula(dtype, limit, rates, mu, s
         w = w.clone().add_(eta * corr * factor).clamp_(low, high)
         assert torch.equal(weight.value, w), (batch, spikes)
     assert (w - start).abs().max() > 1e-3
+
+
+DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
+    ),
+]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("value", [5, -65.0, 0.1])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+@pytest.mark.parametrize("n", [7, 9216, 20001])
+def test_fill_is_masked_fill(n, dtype, value, device):
+    """``nodes._fill`` sets the reset voltage, the refractory counter and the trace with
+    ``torch.where`` on a GPU and for many neurons. Same bits as ``masked_fill_``, in place.
+
+    Caught: the value and the old numbers exchanged; the result left out of place.
+    """
+    g = torch.Generator().manual_seed(0)
+    x = torch.rand(3, n, generator=g).to(device, dtype)
+    x[0, :4] = torch.tensor([float("nan"), -0.0, float("inf"), -float("inf")])
+    where = (torch.rand(3, n, generator=g) < 0.1).to(device)
+    where[0, :4] = False
+    value, want = torch.tensor(value, device=device), x.clone()
+    want.masked_fill_(where, value)
+    place, whole = x.data_ptr(), {2: torch.int16, 4: torch.int32, 8: torch.int64}
+    nodes._fill(x, where, value)
+    assert x.data_ptr() == place and x.dtype == dtype
+    whole = whole[x.element_size()]
+    assert torch.equal(x.view(whole), want.view(whole))
+
+
+def test_fill_lets_gradients_through():
+    """Caught: ``torch.where(out=...)`` without the question for a gradient."""
+    x = torch.ones(1, 10000, requires_grad=True)
+    y = x * 2
+    where = torch.arange(10000)[None] < 10
+    nodes._fill(y, where, torch.tensor(3.0))
+    y.sum().backward()
+    assert torch.equal(x.grad, 2.0 * ~where)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize(
+    "size, kernel, geometry",
+    [
+        ((2, 30), 4, dict(stride=3)),
+        ((3, 17), 5, dict(padding=2, dilation=2)),
+        ((1, 6, 7, 8), 3, dict()),
+        ((2, 6, 7, 8), (3, 2, 1), dict(stride=(1, 2, 2), padding=(1, 0, 2))),
+        ((2, 7, 7, 7), 2, dict(dilation=(1, 2, 3), padding=1)),
+        # Here ``_unfold`` gives a view with gaps in memory, or one that overlaps.
+        ((1, 37), 1, dict(stride=2)),
+        ((2, 37), 1, dict(stride=2)),
+        ((1, 37), 1, dict(stride=3, dilation=2)),
+        ((1, 30), 4, dict(stride=1)),
+        ((1, 9, 5, 4), (3, 1, 1), dict(stride=(5, 1, 1), dilation=(3, 1, 1))),
+        ((1, 7, 7, 7), 1, dict(stride=2)),
+    ],
+)
+def test_convolution_reads_by_index_what_unfold_reads(
+    size, kernel, geometry, batch, device, monkeypatch
+):
+    """``Conv._columns`` in 1D and 3D: the same numbers in the same places in memory, so a
+    product with them has the same bits; and the choice between the two forms.
+
+    Caught: the channels left out of the places; the places of the input before padding;
+    the index for a large result with several threads; the index where ``_unfold`` gives a
+    view (a learned weight then changed in its last digits).
+    """
+    n = len(size) - 1
+    out = torch.nn.functional
+    out = {1: out.conv1d, 3: out.conv3d}[n](
+        torch.zeros(1, *size),
+        torch.zeros(
+            4, size[0], *((kernel,) * n if isinstance(kernel, int) else kernel)
+        ),
+        **geometry,
+    )
+    cls = {1: MCC_Conv1dConnection, 3: MCC_Conv3dConnection}[n]
+    layers = Input(shape=size), LIFNodes(shape=tuple(out.shape[1:]))
+    shape = cls(*layers, kernel_size=kernel, **geometry).topology
+    g = torch.Generator().manual_seed(0)
+    x = torch.rand(batch, *size, generator=g).to(device)
+    choose, by_index = Conv._by_index, {}
+    for yes in (False, True):
+        monkeypatch.setattr(Conv, "_by_index", staticmethod(lambda x, n, yes=yes: yes))
+        by_index[yes] = shape._columns(x)
+    assert torch.equal(by_index[True], by_index[False])
+    assert by_index[True].stride() == by_index[False].stride()
+    _, positions, reads = by_index[False].shape
+    packed = by_index[False].stride() == (positions * reads, reads, 1)
+    assert (shape._reads[1] is not None) == packed
+    assert packed == (size not in ((1, 37), (2, 37), (1, 30), (1, 9, 5, 4)))
+    assert "_reads" not in vars(pickle.loads(pickle.dumps(shape)))
+
+    if device == "cuda":
+        assert choose(x, 2**30)
+        return
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        assert choose(x, 2**17 - 1) and not choose(x, 2**17)
+        torch.set_num_threads(1)
+        assert choose(x, 2**30)
+    finally:
+        torch.set_num_threads(threads)
+
+
+@pytest.fixture
+def conv_1d():
+    """A 1D convolution that reads by index: 2 channels of 9 numbers, 3 filters."""
+    layers = Input(shape=(2, 9)), LIFNodes(shape=(3, 7))
+    return MCC_Conv1dConnection(*layers, kernel_size=3)
+
+
+def _corr_by_unfold(shape, x, post):
+    n = len(shape.kernel_size)
+    x = F.pad(x, [p for p in reversed(shape.padding) for _ in range(2)])
+    assert n != 2
+    out = torch.bmm(post.flatten(2), shape._unfold(x))
+    return out.view(-1, *shape.param_shape)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_index_of_a_convolution_follows_its_geometry(conv_1d, device):
+    """After a first use: another device, another dilation and padding, another source with
+    as many neurons, an input of a wrong size, and tensors without content.
+
+    Caught: the index kept whatever the device, the shape of the input or the geometry is.
+    """
+    shape, g = conv_1d.topology, torch.Generator().manual_seed(0)
+    x = torch.rand(2, 2, 9, generator=g).to(device)
+    post = torch.rand(2, 3, 7, generator=g).to(device)
+
+    def right():
+        return torch.equal(shape.corr(x, post), _corr_by_unfold(shape, x, post))
+
+    assert right() and shape._reads[1] is not None
+    with pytest.raises(RuntimeError, match="batch2 tensor to be"):
+        shape.corr(torch.rand(2, 2, 12, device=device), post)
+    assert right()
+    for other in ("cpu", device):
+        x, post = x.to(other), post.to(other)
+        assert right()
+    shape.dilation, whole, post = (2,), post, post[..., :5]
+    assert right()  # with an input of the same size as before
+    post = whole
+    shape.dilation, shape.padding = (2,), (1,)
+    assert right()
+    shape.dilation, shape.padding = (1,), (0,)
+    x = x.reshape(2, 3, 6)
+    shape.bind(Input(shape=(3, 6)), LIFNodes(shape=(3, 4)))
+    post = post[..., :4]
+    assert right()
+    conv_1d.to_empty(device=device)
+    assert right()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_columns_that_are_the_input_itself_stay_so(device):
+    """One channel and a kernel of 1 need no copy, and the product may round by where the
+    input lies in memory (seen on a CPU for inputs that do not start at a multiple of 64
+    bytes), so a copy by index is another result.
+
+    Caught: only the steps in memory compared, not whether there was a copy.
+    """
+    layers = Input(shape=(1, 37)), LIFNodes(shape=(25, 37))
+    shape = MCC_Conv1dConnection(*layers, kernel_size=1).topology
+    x = torch.rand(38, device=device)[1:].view(1, 1, 37)
+    for _ in range(3):
+        assert shape._columns(x).data_ptr() == x.data_ptr()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["conv", "local"])
+def test_a_gradient_takes_the_way_of_before(kind, conv_1d, device):
+    """The gradient of ``index_select`` adds in another order, which on a GPU also changes
+    from call to call, so an input with a gradient does not take it.
+
+    Caught: ``index_select`` for every input, in each of the two shapes.
+    """
+    g = torch.Generator().manual_seed(0)
+    if kind == "conv":
+        shape = conv_1d.topology
+        x, post = torch.rand(2, 2, 9, generator=g), torch.rand(2, 3, 7, generator=g)
+        x, post = x.to(device).requires_grad_(), post.to(device)
+        shape.corr(x.detach(), post)
+        out = shape._columns(x)
+    else:
+        size, target = (1, 12, 12, 12), LIFNodes(n=2 * 5**3)
+        shape = Local((4, 4, 4), (2, 2, 2), 2)
+        shape.bind(Input(shape=size), target)
+        x = torch.rand(8, *size, generator=g).to(device).requires_grad_()
+        out = shape._windows(x)
+    names, todo = set(), [out.grad_fn]
+    while todo:
+        fn = todo.pop()
+        names.add(type(fn).__name__)
+        todo += [f for f, _ in fn.next_functions if f is not None]
+    assert not any(name.startswith("IndexSelect") for name in names), names
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_fill_allows_and_refuses_what_masked_fill_does(device):
+    """Forward gradients, ``vmap``, whole numbers and a plain number work, and one value
+    for each neuron or a value too large for the type raises, for every size on every
+    device.
+
+    Caught: ``torch.where`` without the question for one number, for a tensor or for the
+    types, or without the way back to ``masked_fill_``.
+    """
+    for n in (10, 10000):
+        x = torch.rand(2, n, device=device)
+        where, five = x > 0.5, torch.tensor(5.0, device=device)
+        want = x.masked_fill(where, 5.0)
+
+        def filled(x):
+            x = x.clone()
+            nodes._fill(x, where[0], five)
+            return x
+
+        want = x.masked_fill(where[0], 5.0)
+        assert torch.equal(torch.func.vmap(filled)(x), want)
+        value, slope = torch.func.jvp(filled, (x,), (torch.ones_like(x),))
+        assert torch.equal(value, want)
+        assert torch.equal(slope, (~where[0]).float().expand(2, n))
+        whole = torch.zeros(2, n, dtype=torch.int32, device=device)
+        nodes._fill(whole, where, torch.tensor(5, device=device))
+        assert torch.equal(whole, 5 * where.int())
+        plain = x.clone()
+        nodes._fill(plain, where, 5.0)
+        assert torch.equal(plain, x.masked_fill(where, 5.0))
+        for y, big in ((x.half(), 10**5), (x.clone(), 1e300)):
+            dtype = torch.int64 if isinstance(big, int) else torch.float64
+            with pytest.raises(RuntimeError, match="without overflow"):
+                nodes._fill(y, where, torch.tensor(big, dtype=dtype, device=device))
+        for each in (torch.ones(n, device=device), torch.ones(1, device=device)):
+            with pytest.raises(RuntimeError, match="0-dimensional value"):
+                nodes._fill(x, where, each)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "case",
+    ["plain", "double", "sparse", "compressed", "turned", "wrong size", "number"],
+)
+def test_the_input_of_a_layer_is_zeros_plus_every_output(case, device):
+    """On a GPU ``Network._get_inputs`` takes the first output plus zero, where it added
+    that output to a tensor of zeros. The same bits, type and layout, and a tensor of its
+    own, whatever a connection returns.
+
+    Caught: the first output itself (its -0.0, and the memory of the connection); no
+    question for the type, the shape or the layout.
+    """
+    net, g = Network(dt=1.0, batch_size=3), torch.Generator().manual_seed(0)
+    net.add_layer(Input(shape=(4, 5)), "in")
+    net.add_layer(LIFNodes(shape=(6, 7)), "out")
+    net.to(device)
+    outs = [torch.rand(3, 6, 7, generator=g).to(device) - 0.5 for _ in range(2)]
+    outs[0][0, 0, :3] = torch.tensor([-0.0, float("nan"), float("inf")])
+    outs[0] = {
+        "plain": lambda x: x,
+        "double": lambda x: x.double() / 3,
+        "sparse": lambda x: x.to_sparse(),
+        "compressed": lambda x: (x + 1).to_sparse_csr(),
+        "turned": lambda x: x.transpose(1, 2).contiguous().transpose(1, 2),
+        "wrong size": lambda x: x[:1],
+        "number": lambda x: 0.5,
+    }[case](outs[0])
+    for used in (1, 2):
+        net.connections = {
+            ("in" if i == 0 else f"in{i}", "out"): SimpleNamespace(
+                source=net.layers["in"],
+                target=net.layers["out"],
+                compute=lambda s, i=i: outs[i],
+            )
+            for i in range(used)
+        }
+        want = torch.zeros(3, 6, 7, device=device)
+        for out in outs[:used]:
+            want += out
+        got = net._get_inputs()["out"]
+        assert got.dtype == want.dtype and got.stride() == want.stride()
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+        assert all(got is not out for out in outs)
+        if case != "number":
+            before = outs[0].to_dense().clone()
+            got.zero_()
+            assert torch.equal(outs[0].to_dense().nan_to_num(), before.nan_to_num())
+
+
+def test_stored_places_follow_the_value():
+    """``stored`` of a sparse weight is kept between calls. It is that of the value also
+    after an assignment, a copy into the value, a load, a copy of the network and a move.
+
+    Caught: kept as long as the number of stored weights is the same; kept for ever; the
+    index matrix not held, so that another one can take its address.
+    """
+
+    def right(f):
+        want = f.value._indices()[1:]
+        return all(torch.equal(a, b) for a, b in zip(f.stored, want, strict=True))
+
+    def matrix(seed):
+        # The same number of stored weights each time, in other places.
+        g = torch.Generator().manual_seed(seed)
+        w = torch.zeros(300)
+        w[torch.randperm(300, generator=g)[:40]] = 0.5
+        return w.view(20, 15)
+
+    def build(seed):
+        net = Network(dt=1.0)
+        net.add_layer(Input(n=20, traces=True), "in")
+        net.add_layer(LIFNodes(n=15, traces=True), "out")
+        rule = dict(learning_rule=MCC_learning.PostPre, nu=(1e-2, 1e-2))
+        f = Weight("w", matrix(seed), sparse=True, range=[0.0, 1.0], **rule)
+        layers = net.layers["in"], net.layers["out"]
+        net.add_connection(MulticompartmentConnection(*layers, "cpu", [f]), "in", "out")
+        return net, f
+
+    net, f = build(0)
+    assert right(f) and f.stored is f.stored
+    others = [matrix(seed)[None].to_sparse() for seed in range(1, 30)]
+    for other in others:  # memory that is given back is soon used again
+        f.value = None
+        f.value = other.clone()
+        assert right(f)
+    f.value.copy_(matrix(30)[None].to_sparse())
+    assert right(f)
+    other, g = build(31)
+    assert right(g)
+    other.load_state_dict(net.state_dict())
+    assert right(g) and torch.equal(g.value.to_dense(), f.value.to_dense())
+    twin = pickle.loads(pickle.dumps(net)).connections["in", "out"].pipeline[0]
+    assert twin._places is None and right(twin)
+    # Two index matrices with one start in memory and as many entries.
+    rows, size = torch.arange(80).view(2, 40).remainder(15), (1, 20, 15)
+    rows = torch.stack([torch.zeros_like(rows[0]), *rows])
+    for part in (rows[:, :20], rows[:, ::2]):
+        f.value = torch.sparse_coo_tensor(part, torch.ones(20), size)
+        assert f.value._indices().data_ptr() == rows.data_ptr() and right(f)
+    if torch.cuda.is_available():
+        net.to("cuda")
+        assert right(f) and f.stored[0].is_cuda
+        # Without entries both index matrices lie at the address 0.
+        empty = torch.zeros(1, 20, 15).to_sparse()
+        for device in ("cpu", "cuda"):
+            f.value = empty.to(device)
+            assert f.stored[0].device.type == device

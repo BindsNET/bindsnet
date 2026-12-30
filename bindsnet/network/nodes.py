@@ -16,6 +16,30 @@ def _warn_of_unused(layer, options: dict) -> None:
         )
 
 
+def _fill(x: torch.Tensor, where: torch.Tensor, value: torch.Tensor) -> None:
+    # ``x.masked_fill_(where, value)`` with ``value`` a tensor of one number. For this a GPU
+    # makes the program wait, which ``torch.where`` does not, and on a CPU ``torch.where``
+    # is faster for many neurons and slower for few. It would also take what
+    # ``masked_fill_`` refuses: one value for each neuron, or one too large for the type.
+    if (
+        (x.is_cuda or x.numel() >= 9216)
+        and isinstance(value, torch.Tensor)
+        and value.dim() == 0
+        and (
+            value.dtype is x.dtype
+            or (x.dtype is torch.float32 and not value.is_floating_point())
+        )
+        and where.dtype is torch.bool
+        and not (x.requires_grad or value.requires_grad)
+    ):
+        try:
+            torch.where(where, value, x, out=x)
+            return
+        except RuntimeError:
+            pass  # ``out`` is refused, for example under ``torch.func.vmap``
+    x.masked_fill_(where, value)
+
+
 class Nodes(torch.nn.Module):
     # language=rst
     """
@@ -129,7 +153,7 @@ class Nodes(torch.nn.Module):
             if self.traces_additive:
                 self.x.add_(self.trace_scale * self.s.float())
             else:
-                self.x.masked_fill_(self.s.bool(), self.trace_scale)
+                _fill(self.x, self.s.bool(), self.trace_scale)
 
         if self.sum_input:
             # Add current input to running sum.
@@ -435,8 +459,8 @@ class IFNodes(Nodes):
         self.s = self.v >= self.thresh
 
         # Refractoriness and voltage reset.
-        self.refrac_count.masked_fill_(self.s, self.refrac)
-        self.v.masked_fill_(self.s, self.reset)
+        _fill(self.refrac_count, self.s, self.refrac)
+        _fill(self.v, self.s, self.reset)
 
         # Voltage clipping to lower bound.
         if self.lbound is not None:
@@ -572,8 +596,8 @@ class LIFNodes(Nodes):
         self.s = self.v >= self.thresh
 
         # Refractoriness and voltage reset.
-        self.refrac_count.masked_fill_(self.s, self.refrac)
-        self.v.masked_fill_(self.s, self.reset)
+        _fill(self.refrac_count, self.s, self.refrac)
+        _fill(self.v, self.s, self.reset)
 
         # Voltage clipping to lower bound.
         if self.lbound is not None:
@@ -696,7 +720,7 @@ class BoostedLIFNodes(Nodes):
         self.s = self.v >= self.thresh
 
         # Refractoriness and voltage reset.
-        self.refrac_count.masked_fill_(self.s, self.refrac)
+        _fill(self.refrac_count, self.s, self.refrac)
         self.v.masked_fill_(self.s, 0)
 
         super().forward(x)
@@ -838,8 +862,8 @@ class CurrentLIFNodes(Nodes):
         self.s = self.v >= self.thresh
 
         # Refractoriness and voltage reset.
-        self.refrac_count.masked_fill_(self.s, self.refrac)
-        self.v.masked_fill_(self.s, self.reset)
+        _fill(self.refrac_count, self.s, self.refrac)
+        _fill(self.v, self.s, self.reset)
 
         # Voltage clipping to lower bound.
         if self.lbound is not None:
@@ -993,8 +1017,8 @@ class AdaptiveLIFNodes(Nodes):
         self.s = self.v >= self.thresh + self.theta
 
         # Refractoriness, voltage reset, and adaptive thresholds.
-        self.refrac_count.masked_fill_(self.s, self.refrac)
-        self.v.masked_fill_(self.s, self.reset)
+        _fill(self.refrac_count, self.s, self.refrac)
+        _fill(self.v, self.s, self.reset)
         if self.learning:
             self.theta.add_(self.theta_plus * self.s.float().sum(0))
 
@@ -1151,8 +1175,8 @@ class DiehlAndCookNodes(Nodes):
         self.s = self.v >= self.thresh + self.theta
 
         # Refractoriness, voltage reset, and adaptive thresholds.
-        self.refrac_count.masked_fill_(self.s, self.refrac)
-        self.v.masked_fill_(self.s, self.reset)
+        _fill(self.refrac_count, self.s, self.refrac)
+        _fill(self.v, self.s, self.reset)
         if self.learning:
             self.theta.add_(self.theta_plus * self.s.float().sum(0))
 
@@ -1741,8 +1765,8 @@ class SRM0Nodes(Nodes):
         self.s = torch.rand_like(self.s_prob) < self.s_prob
 
         # Refractoriness and voltage reset.
-        self.refrac_count.masked_fill_(self.s, self.refrac)
-        self.v.masked_fill_(self.s, self.reset)
+        _fill(self.refrac_count, self.s, self.refrac)
+        _fill(self.v, self.s, self.reset)
 
         # Voltage clipping to lower bound.
         if self.lbound is not None:
