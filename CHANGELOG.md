@@ -6,6 +6,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-06
+
 ### Results changes (read this before upgrading)
 - `IncreasingInhibitionNetwork` inhibits by default, as in its paper (Hazan et al. 2018,
   Fig. 3): from 0 for a neuron to itself to -17.5 for the farthest pair, with the square

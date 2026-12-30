@@ -187,8 +187,10 @@ of the training; the best `inh` was the highest value tried (50) for every versi
 `examples/mnist/SOM_LM-SNNs.py` with voltage jumps (60,000 training images, all-activity
 accuracy): 0.83 with the old, stronger inhibition and the repaired second showing of a
 digit, 0.54 with the schedule of Hazan et al. (2018). The example before both changes
-stopped with an error in all three runs. It now uses conductances; the last table below has
-the accuracy of its model with them, measured with a script of our own.
+stopped with an error in all three runs. It now uses conductances and reaches 0.796, 0.822
+and 0.834 (seeds 0, 1 and 2; mean 0.817). It gives the neurons their labels during the
+training. The last table below has 0.835 for its model, with 50,000 training images and
+labels given after the training.
 
 `examples/mnist/eth_mnist.py`, 20,000 training images, all-activity accuracy: 0.79 with the
 default synapses. With `--conductance`, but without the second showing of a digit with

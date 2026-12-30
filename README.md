@@ -179,10 +179,11 @@ The concept DOI below always resolves to the latest version:
 
 > BindsNET contributors. *BindsNET*. Zenodo. https://doi.org/10.5281/zenodo.20695115
 
-(For the exact release used, cite its version DOI; e.g. v0.3.4 is
-[10.5281/zenodo.20695116](https://doi.org/10.5281/zenodo.20695116). That archive is the
-GitHub tag `0.3.4`; the PyPI package `bindsnet==0.3.4` was built later and also
-contains the changes listed in `CHANGELOG.md` under 0.3.4 (PyPI).) A machine-readable
+(For the exact release used, cite its version DOI; e.g. v0.3.5 is
+[10.5281/zenodo.23783558](https://doi.org/10.5281/zenodo.23783558). The archive of v0.3.4,
+[10.5281/zenodo.20695116](https://doi.org/10.5281/zenodo.20695116), is the GitHub tag
+`0.3.4`; the PyPI package `bindsnet==0.3.4` was built later and also contains the changes
+listed in `CHANGELOG.md` under 0.3.4 (PyPI).) A machine-readable
 citation is provided in [`CITATION.cff`](https://github.com/BindsNET/bindsnet/blob/master/CITATION.cff).
 
 ## Contributors

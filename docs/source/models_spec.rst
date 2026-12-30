@@ -7,7 +7,7 @@ the default parameters with units. Equations and defaults below were transcribed
 the source (``bindsnet/network/nodes.py``, ``bindsnet/learning/MCC_learning.py`` and, for
 the older classes, ``bindsnet/learning/learning.py``); when
 in doubt, the source is authoritative. Parameter defaults are stated as of package
-version 0.3.5.
+version 0.4.0.
 
 Discretization
 --------------
