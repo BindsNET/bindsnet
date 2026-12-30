@@ -1220,7 +1220,10 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
         """
         for name in self.topology.state:
             if prefix + name in state_dict:
-                state_dict[f"{prefix}topology.{name}"] = state_dict.pop(prefix + name)
+                old = state_dict.pop(prefix + name)
+                if old.shape == (0,):  # saved before the first step: nothing counted
+                    old = torch.zeros_like(getattr(self.topology, name))
+                state_dict[f"{prefix}topology.{name}"] = old
         if self.topology.param_shape is None:
             # The older classes saved limits also where there is no weight.
             for name in ("wmin", "wmax"):

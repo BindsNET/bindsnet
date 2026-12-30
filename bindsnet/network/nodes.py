@@ -40,11 +40,21 @@ def _fill(x: torch.Tensor, where: torch.Tensor, value: torch.Tensor) -> None:
     x.masked_fill_(where, value)
 
 
+def _by_sign(x: torch.Tensor) -> torch.Tensor:
+    # What excites and what inhibits, both as positive numbers: ``[2, *x.shape]``.
+    x = x.float() if not x.is_floating_point() else x
+    return torch.stack((x.clamp(min=0), (-x).clamp(min=0)))
+
+
 class Nodes(torch.nn.Module):
     # language=rst
     """
     Abstract base class for groups of neurons.
     """
+
+    # Whether ``Network`` keeps the excitatory and the inhibitory input of the layer apart
+    # and gives ``forward`` both, ``[2, batch, *shape]``, in place of their sum.
+    splits_input: bool = False
 
     # The layer's name in its network, set by ``Network.add_layer``.
     name: Optional[str] = None
@@ -1069,6 +1079,10 @@ class DiehlAndCookNodes(Nodes):
     replication).
     """
 
+    # Also here for layers that were saved before these options existed.
+    one_spike_groups: int = 1
+    charge_losers: bool = True
+
     def __init__(
         self,
         n: Optional[int] = None,
@@ -1087,6 +1101,8 @@ class DiehlAndCookNodes(Nodes):
         tc_theta_decay: Union[float, torch.Tensor] = 1e7,
         lbound: float = None,
         one_spike: bool = True,
+        one_spike_groups: int = 1,
+        charge_losers: bool = True,
         **kwargs,
     ) -> None:
         # language=rst
@@ -1108,7 +1124,16 @@ class DiehlAndCookNodes(Nodes):
         :param theta_plus: Voltage increase of threshold after spiking.
         :param tc_theta_decay: Time constant of adaptive threshold decay.
         :param lbound: Lower bound of the voltage.
-        :param one_spike: Whether to allow only one spike per timestep.
+        :param one_spike: Whether to allow only one spike per timestep. It is drawn among
+            the neurons that reach their threshold.
+        :param one_spike_groups: Number of groups of neurons that each have a spike of
+            their own with ``one_spike``. Neuron ``i`` is in group ``i % one_spike_groups``,
+            so the filters of a convolution or a local connection compete at each place if
+            this is the number of places.
+        :param charge_losers: Whether a neuron that reaches its threshold and loses the
+            draw pays as if it had spiked: it is reset, refractory, and raises its
+            threshold. If ``False``, only the neuron that spikes does, as in Diehl & Cook
+            (2015).
         """
         _warn_of_unused(self, kwargs)
         super().__init__(
@@ -1150,6 +1175,13 @@ class DiehlAndCookNodes(Nodes):
 
         self.lbound = lbound  # Lower bound of voltage.
         self.one_spike = one_spike  # One spike per timestep.
+        if one_spike_groups < 1 or self.n % one_spike_groups:
+            raise ValueError(
+                f"one_spike_groups must divide the {self.n} neurons of the layer, and "
+                f"{one_spike_groups} does not"
+            )
+        self.one_spike_groups = one_spike_groups
+        self.charge_losers = charge_losers
 
     def forward(self, x: torch.Tensor) -> None:
         # language=rst
@@ -1158,15 +1190,10 @@ class DiehlAndCookNodes(Nodes):
 
         :param x: Inputs to the layer.
         """
-        # Decay voltages and adaptive thresholds.
-        # In place: same three operations in the same order as
-        # ``decay * (v - rest) + rest`` (bit-identical), without the temporaries.
-        self.v.sub_(self.rest).mul_(self.decay).add_(self.rest)
+        # Decay voltages and integrate inputs.
+        self._integrate(x)
         if self.learning:
             self.theta.mul_(self.theta_decay)
-
-        # Integrate inputs.
-        self.v.add_((self.refrac_count <= 0).float() * x)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
@@ -1174,28 +1201,46 @@ class DiehlAndCookNodes(Nodes):
         # Check for spiking neurons.
         self.s = self.v >= self.thresh + self.theta
 
+        if self.one_spike and not self.charge_losers:
+            self._draw_one_spike()
+
         # Refractoriness, voltage reset, and adaptive thresholds.
         _fill(self.refrac_count, self.s, self.refrac)
         _fill(self.v, self.s, self.reset)
         if self.learning:
             self.theta.add_(self.theta_plus * self.s.float().sum(0))
 
-        # Choose only a single neuron to spike.
-        if self.one_spike:
-            if self.s.any():
-                _any = self.s.view(self.batch_size, -1).any(1)
-                ind = torch.multinomial(
-                    self.s.float().view(self.batch_size, -1)[_any], 1
-                )
-                _any = _any.nonzero()
-                self.s.zero_()
-                self.s.view(self.batch_size, -1)[_any, ind] = 1
+        if self.one_spike and self.charge_losers:
+            self._draw_one_spike()
 
         # Voltage clipping to lower bound.
         if self.lbound is not None:
             self.v.masked_fill_(self.v < self.lbound, self.lbound)
 
         super().forward(x)
+
+    def _integrate(self, x: torch.Tensor) -> None:
+        # In place: same three operations in the same order as
+        # ``decay * (v - rest) + rest`` (bit-identical), without the temporaries.
+        self.v.sub_(self.rest).mul_(self.decay).add_(self.rest)
+        self.v.add_((self.refrac_count <= 0).float() * x)
+
+    def _draw_one_spike(self) -> None:
+        # Keeps one spike of each sample, or of each group of each sample, drawn at random.
+        if not self.s.any():
+            return
+        groups = self.one_spike_groups
+        s = self.s.view(self.batch_size, -1)
+        if groups > 1:  # one row per sample and group
+            s = s.view(self.batch_size, -1, groups).transpose(1, 2).flatten(0, 1)
+        _any = s.any(1)
+        ind = torch.multinomial(s.float()[_any], 1)
+        _any = _any.nonzero()
+        if groups > 1:
+            sample = torch.div(_any, groups, rounding_mode="floor")
+            ind, _any = ind * groups + _any % groups, sample
+        self.s.zero_()
+        self.s.view(self.batch_size, -1)[_any, ind] = 1
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -1229,6 +1274,163 @@ class DiehlAndCookNodes(Nodes):
         super().set_batch_size(batch_size=batch_size)
         self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
         self.refrac_count = torch.zeros_like(self.v, device=self.refrac_count.device)
+
+
+class ConductanceNodes(DiehlAndCookNodes):
+    # language=rst
+    """
+    Leaky integrate-and-fire neurons whose synapses are conductances, eqs. (1) and (2) of
+    `Diehl & Cook (2015) <https://doi.org/10.3389/fncom.2015.00099>`_ and of `Hazan et al.
+    (2019) <https://arxiv.org/abs/1906.11826>`_:
+
+    .. math::
+
+        \\tau \\frac{dv}{dt} = (E_\\text{rest} - v) + g_e (E_\\text{exc} - v)
+            + g_i (E_\\text{inh} - v), \\qquad
+        \\tau_{g_e} \\frac{dg_e}{dt} = -g_e, \\quad \\tau_{g_i} \\frac{dg_i}{dt} = -g_i
+
+    A spike raises :math:`g_e` by the weight of its synapse if the weight is positive, and
+    :math:`g_i` by its size if it is negative. Input given to the layer directly counts by
+    its sign, too. The voltage never leaves the range of the reversal potentials
+    :math:`E_\\text{exc}` and :math:`E_\\text{inh}`.
+
+    The weights of one connection must have one sign: the layer gets the sum over the
+    connection, in which excitation and inhibition can no longer be told apart.
+
+    Threshold, reset, refractory period, adaptation and ``one_spike`` are those of
+    ``DiehlAndCookNodes``. For neurons without adaptation pass ``theta_plus=0.0,
+    one_spike=False``.
+
+    A step takes the mean of each conductance over the step, and with that solves the
+    equation of the voltage exactly.
+    """
+
+    splits_input = True
+
+    def __init__(
+        self,
+        n: Optional[int] = None,
+        shape: Optional[Iterable[int]] = None,
+        traces: bool = False,
+        traces_additive: bool = False,
+        tc_trace: Union[float, torch.Tensor] = 20.0,
+        trace_scale: Union[float, torch.Tensor] = 1.0,
+        sum_input: bool = False,
+        thresh: Union[float, torch.Tensor] = -52.0,
+        rest: Union[float, torch.Tensor] = -65.0,
+        reset: Union[float, torch.Tensor] = -65.0,
+        refrac: Union[int, torch.Tensor] = 5,
+        tc_decay: Union[float, torch.Tensor] = 100.0,
+        theta_plus: Union[float, torch.Tensor] = 0.05,
+        tc_theta_decay: Union[float, torch.Tensor] = 1e7,
+        lbound: float = None,
+        one_spike: bool = True,
+        one_spike_groups: int = 1,
+        charge_losers: bool = True,
+        e_exc: Union[float, torch.Tensor] = 0.0,
+        e_inh: Union[float, torch.Tensor] = -100.0,
+        tc_g_exc: Union[float, torch.Tensor] = 1.0,
+        tc_g_inh: Union[float, torch.Tensor] = 2.0,
+        **kwargs,
+    ) -> None:
+        # language=rst
+        """
+        Instantiates a layer of neurons with conductances. The defaults of the four
+        arguments below are the values for the excitatory neurons in the program of Diehl &
+        Cook (github.com/peter-u-diehl/stdp-mnist); the paper gives none. For the other
+        arguments see ``DiehlAndCookNodes``.
+
+        :param e_exc: Reversal potential of the excitatory synapses.
+        :param e_inh: Reversal potential of the inhibitory synapses.
+        :param tc_g_exc: Time constant of the excitatory conductance.
+        :param tc_g_inh: Time constant of the inhibitory conductance.
+        """
+        _warn_of_unused(self, kwargs)
+        super().__init__(
+            n=n,
+            shape=shape,
+            traces=traces,
+            traces_additive=traces_additive,
+            tc_trace=tc_trace,
+            trace_scale=trace_scale,
+            sum_input=sum_input,
+            thresh=thresh,
+            rest=rest,
+            reset=reset,
+            refrac=refrac,
+            tc_decay=tc_decay,
+            theta_plus=theta_plus,
+            tc_theta_decay=tc_theta_decay,
+            lbound=lbound,
+            one_spike=one_spike,
+            one_spike_groups=one_spike_groups,
+            charge_losers=charge_losers,
+        )
+        self.register_buffer("e_exc", torch.tensor(e_exc))  # Reversal potentials.
+        self.register_buffer("e_inh", torch.tensor(e_inh))
+        self.register_buffer("tc_g_exc", torch.tensor(tc_g_exc))  # Time constants.
+        self.register_buffer("tc_g_inh", torch.tensor(tc_g_inh))
+        for name in ("g_exc_decay", "g_inh_decay", "g_exc_mean", "g_inh_mean"):
+            self.register_buffer(name, torch.empty(()))  # Set in compute_decays.
+        self.register_buffer("g_exc", torch.FloatTensor())  # Conductances.
+        self.register_buffer("g_inh", torch.FloatTensor())
+
+    def forward(self, x: torch.Tensor) -> None:
+        # language=rst
+        """
+        Runs a single simulation step.
+
+        :param x: Excitatory and inhibitory input, both positive, ``[2, batch, *shape]``; or
+            input of both signs, ``[batch, *shape]``.
+        """
+        if x.dim() == self.s.dim():
+            x = _by_sign(x)
+        self.g_exc.add_(x[0])
+        self.g_inh.add_(x[1])
+        super().forward(x[0] - x[1])
+        self.g_exc.mul_(self.g_exc_decay)
+        self.g_inh.mul_(self.g_inh_decay)
+
+    def _integrate(self, x: torch.Tensor) -> None:
+        # A refractory neuron only leaks. ``x`` is in the conductances already.
+        free = (self.refrac_count <= 0).float()
+        g_exc = self.g_exc * self.g_exc_mean * free
+        g_inh = self.g_inh * self.g_inh_mean * free
+        total = 1 + g_exc + g_inh
+        goal = (self.rest + g_exc * self.e_exc + g_inh * self.e_inh) / total
+        self.v.sub_(goal).mul_(torch.exp(-self.dt / self.tc_decay * total)).add_(goal)
+
+    def reset_state_variables(self) -> None:
+        # language=rst
+        """
+        Resets relevant state variables.
+        """
+        super().reset_state_variables()
+        self.g_exc.zero_()  # Conductances.
+        self.g_inh.zero_()
+
+    def compute_decays(self, dt) -> None:
+        # language=rst
+        """
+        Sets the relevant decays.
+        """
+        super().compute_decays(dt=dt)
+        self.g_exc_decay = torch.exp(-self.dt / self.tc_g_exc)
+        self.g_inh_decay = torch.exp(-self.dt / self.tc_g_inh)
+        # The mean over a step of a conductance that starts it at 1.
+        self.g_exc_mean = (1 - self.g_exc_decay) * self.tc_g_exc / self.dt
+        self.g_inh_mean = (1 - self.g_inh_decay) * self.tc_g_inh / self.dt
+
+    def set_batch_size(self, batch_size) -> None:
+        # language=rst
+        """
+        Sets mini-batch size. Called when layer is added to a network.
+
+        :param batch_size: Mini-batch size.
+        """
+        super().set_batch_size(batch_size=batch_size)
+        self.g_exc = torch.zeros_like(self.v)
+        self.g_inh = torch.zeros_like(self.v)
 
 
 class IzhikevichNodes(Nodes):

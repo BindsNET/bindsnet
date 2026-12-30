@@ -7,6 +7,8 @@ BindsNET is a spiking neural network simulation library geared towards the devel
 This package is used as part of ongoing research on applying SNNs, machine learning (ML) and reinforcement learning (RL) problems in the [Biologically Inspired Neural & Dynamical Systems (BINDS) lab](http://binds.cs.umass.edu/) and the Allen Discovery Center at Tufts University.
 
 
+New code builds connections with the functions `MCC_Connection`, `MCC_Conv2dConnection` and the others in `bindsnet.network.topology`, with the learning rules of `bindsnet.learning.MCC_learning`; the [user guide](https://bindsnet-docs.readthedocs.io) shows how, and how to change code that uses the older classes such as `Connection`.
+
 Check out the [BindsNET examples](https://github.com/BindsNET/bindsnet/tree/master/examples) for a collection of experiments, functions for the analysis of results, plots of experiment outcomes, and more. Documentation for the package can be found [here](https://bindsnet-docs.readthedocs.io).
 
 [![PyPI](https://img.shields.io/pypi/v/bindsnet.svg?cacheSeconds=3600)](https://pypi.org/project/bindsnet/)

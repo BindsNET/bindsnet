@@ -21,7 +21,7 @@ from bindsnet.network import Network
 # Build a simple two-layer, input-output network.
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input, LIFNodes
-from bindsnet.network.topology import Connection
+from bindsnet.network.topology import MCC_Connection
 from bindsnet.utils import get_square_weights
 
 parser = argparse.ArgumentParser()
@@ -76,10 +76,12 @@ output = network.add_layer(
 )
 # A connection knows its two layers, so their names need not be repeated.
 C1 = network.add_connection(
-    Connection(source=inpt, target=output, w=0.5 * torch.randn(inpt.n, output.n))
+    MCC_Connection(source=inpt, target=output, w=0.5 * torch.randn(inpt.n, output.n))
 )
 C2 = network.add_connection(
-    Connection(source=output, target=output, w=0.5 * torch.randn(output.n, output.n))
+    MCC_Connection(
+        source=output, target=output, w=0.5 * torch.randn(output.n, output.n)
+    )
 )
 
 # Monitors for visualizing activity

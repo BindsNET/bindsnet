@@ -5,11 +5,11 @@ import torch
 
 from bindsnet.encoding import bernoulli
 from bindsnet.environment import GymEnvironment
-from bindsnet.learning import Hebbian
+from bindsnet.learning.MCC_learning import Hebbian
 from bindsnet.network import Network
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input, LIFNodes
-from bindsnet.network.topology import Connection
+from bindsnet.network.topology import MCC_Connection
 from bindsnet.pipeline import EnvironmentPipeline
 from bindsnet.pipeline.action import select_multinomial
 
@@ -52,7 +52,7 @@ layers = {"X": inpt, "E": exc, "R": readout}
 # Connections between layers.
 # Input -> excitatory.
 w = 0.01 * torch.rand(layers["X"].n, layers["E"].n)
-input_exc_conn = Connection(
+input_exc_conn = MCC_Connection(
     source=layers["X"],
     target=layers["E"],
     w=0.1 * torch.rand(layers["X"].n, layers["E"].n),
@@ -61,7 +61,7 @@ input_exc_conn = Connection(
 )
 
 # Excitatory -> readout.
-exc_readout_conn = Connection(
+exc_readout_conn = MCC_Connection(
     source=layers["E"],
     target=layers["R"],
     w=0.1 * torch.rand(layers["E"].n, layers["R"].n),

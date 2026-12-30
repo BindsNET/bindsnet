@@ -1,13 +1,19 @@
 # Learning rules and their sources
 
-Every weight-changing rule in `bindsnet.learning` is validated step by step against
+The learning rules are in `bindsnet.learning.MCC_learning`. They work on a
+`MulticompartmentConnection`, which the functions `MCC_Connection`, `MCC_Conv2dConnection`
+and the others in `bindsnet.network.topology` return. The older connection classes have rules
+of the same names in `bindsnet.learning`; see "Moving from the older connection classes" in
+the [user guide](../../docs/source/guide/guide_moving.rst).
+
+Every weight-changing rule is validated step by step against
 the equations of the paper it implements. The equations are written out with their
 numbers in [`docs/source/models_spec.rst`](../../docs/source/models_spec.rst)
 ("Learning rules") and pinned by the tests in the last column, which drive the rule
 with the spike trains the network actually produces and compare the weights on every
 step against a from-scratch transcription of the paper.
 
-| Rule (`bindsnet.learning`) | Multicompartment twin (`bindsnet.learning.MCC_learning`) | Paper | Test |
+| Rule (`bindsnet.learning.MCC_learning`) | For the older classes (`bindsnet.learning`) | Paper | Test |
 |---|---|---|---|
 | `PostPre` | `PostPre` | Morrison, Diesmann & Gerstner (2008), *Biol. Cybern.* 98:459, eqs. 11-14: additive pair STDP with traces | `test/network/test_learning_rule_specs.py` |
 | `WeightDependentPostPre` | `WeightDependentPostPre` | same, soft-bounded: F+ = nu_post (w_max - w), F- = nu_pre (w - w_min) | same |
@@ -16,7 +22,7 @@ step against a from-scratch transcription of the paper.
 | `MSTDP`, `MSTDPET` | `MSTDP`, `MSTDPET` | Florian (2007), *Neural Comput.* 19:1468, eqs. 3.9-3.12 and 2.7-2.8 | `test/network/test_mstdp_florian.py` |
 | `Rmax` | `Rmax` | Vasilaki et al. (2009), *PLoS Comput. Biol.* 5:e1000586, eqs. 7, 8, 13 | `test/network/test_learning_rule_specs.py` |
 
-The multicompartment versions are compared step by step, on every connection shape, with a
+The rules of `MCC_learning` are compared step by step, on every connection shape, with a
 loop over all synapses in double precision (`test/network/shape_reference.py`):
 `test_shape_dense.py`, `test_shape_conv.py` and `test_shape_local.py`,
 `test_rule_weight_dependent.py`, `test_rule_rmax.py`, and `test_learning_rates.py` for one
@@ -31,7 +37,9 @@ rate per weight.
 - **`PostPre` is not the Diehl & Cook rule.** `PostPre` is standard pair STDP: pre
   spikes depress by the post trace, post spikes potentiate by the pre trace. The
   `DiehlAndCook2015` model uses it by default because that is what the published
-  BindsNET replication used. The paper's own rule is `DiehlAndCook` (below).
+  BindsNET replication used. The paper's main rule is `DiehlAndCook` (below). `PostPre`
+  comes close to another rule the paper tests (eqs. 5 and 6), without its weight
+  dependence and target trace.
 - **`Rmax` `tc_c`.** `tc_c = 0` is the strict policy-gradient rule; `tc_c = inf` is
   naive Hebbian (Vasilaki et al. eq. 8).
 - **`Rmax` needs `tc_trace` of the source equal to `tc_decay` of the target.** The paper
@@ -99,11 +107,14 @@ rate per weight.
 ## Using the Diehl & Cook (2015) rule
 
 ```python
-from bindsnet.learning import DiehlAndCook
-from bindsnet.network.topology import Connection
+from bindsnet.learning.MCC_learning import DiehlAndCook
+from bindsnet.network.nodes import DiehlAndCookNodes, Input
+from bindsnet.network.topology import MCC_Connection
 
-conn = Connection(source, target, nu=(0.0, 1e-2), update_rule=DiehlAndCook,
-                  wmin=0.0, wmax=1.0, x_tar=0.4, mu=1.0)
+source = Input(n=784, traces=True, traces_additive=True)
+target = DiehlAndCookNodes(n=100, traces=True)
+conn = MCC_Connection(source, target, nu=(0.0, 1e-2), update_rule=DiehlAndCook,
+                      wmin=0.0, wmax=1.0, x_tar=0.4, mu=1.0)
 ```
 
 `source` must record traces; use `traces_additive=True` on the source layer for the
@@ -138,6 +149,15 @@ for a dimension that shares its rates: on a dense connection `[source, target]`,
 convolution they have the form of the kernels.
 
 ```python
+import torch
+
+from bindsnet.learning.MCC_learning import PostPre
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology_features import Weight
+
+source = Input(n=100, traces=True)
+target = LIFNodes(n=10, traces=True)
+w = torch.rand(source.n, target.n)
 nu = (1e-4, torch.linspace(0, 1e-2, target.n).view(1, -1))  # one post rate per target
 weight = Weight("w", w, range=[0, 1], learning_rule=PostPre, nu=nu)
 ```
@@ -167,11 +187,15 @@ for sample in samples:
 
 ## A rule of your own on a `MulticompartmentConnection`
 
-Write the rule once and it works on every connection shape. Subclass `MCC_LearningRule`
+Write the rule once and it works on every connection shape that learns. Subclass `MCC_LearningRule`
 and define `update`:
 
 ```python
+import torch
+
 from bindsnet.learning.MCC_learning import MCC_LearningRule
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MulticompartmentConnection
 from bindsnet.network.topology_features import Weight
 
 class SignedPostPre(MCC_LearningRule):
@@ -184,7 +208,11 @@ class SignedPostPre(MCC_LearningRule):
             self.add(c.pre("x"), c.post("s"), self.nu[1], 1.0)
         super().update(**kwargs)  # the decay and the limits
 
-weight = Weight("w", w, range=[0, 1], learning_rule=SignedPostPre, nu=(1e-4, 1e-2))
+source = Input(n=100, traces=True)
+target = LIFNodes(n=10, traces=True)
+weight = Weight("w", torch.rand(100, 10), range=[0, 1], learning_rule=SignedPostPre,
+                nu=(1e-4, 1e-2))
+connection = MulticompartmentConnection(source, target, "cpu", [weight])
 ```
 
 - `c.pre(name)` and `c.post(name)` give a variable of the source or target layer (`"s"`

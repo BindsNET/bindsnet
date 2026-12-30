@@ -192,7 +192,7 @@ def plot_weights(
     """
     Plot a connection weight matrix.
 
-    :param weights: Weight matrix of ``Connection`` object.
+    :param weights: Weight matrix of a connection, ``connection.w``.
     :param wmin: Minimum allowed weight value.
     :param wmax: Maximum allowed weight value.
     :param im: Used for re-drawing the weights plot.
@@ -272,9 +272,9 @@ def plot_conv2d_weights(
 ) -> AxesImage:
     # language=rst
     """
-    Plot a connection weight matrix of a Conv2dConnection.
+    Plot the weights of a two-dimensional convolution.
 
-    :param weights: Weight matrix of Conv2dConnection object.
+    :param weights: The ``w`` of an ``MCC_Conv2dConnection`` (or ``Conv2dConnection``).
     :param wmin: Minimum allowed weight value.
     :param wmax: Maximum allowed weight value.
     :param im: Used for re-drawing the weights plot.
@@ -336,15 +336,16 @@ def plot_locally_connected_weights(
 ) -> AxesImage:
     # language=rst
     """
-    Plot a connection weight matrix of a :code:`Connection` with `locally connected
+    Plot the weights of a dense connection with `locally connected
     structure <http://yann.lecun.com/exdb/publis/pdf/gregor-nips-11.pdf>`_.
 
-    :param weights: Weight matrix of Conv2dConnection object.
+    :param weights: The ``w`` of an ``MCC_LocalConnection`` (or ``LocalConnection``).
     :param n_filters: No. of convolution kernels in use.
     :param kernel_size: Side length(s) of 2D convolution kernels.
     :param conv_size: Side length(s) of 2D convolution population.
     :param locations: Indices of input receptive fields for convolution population
-        neurons.
+        neurons: ``connection.topology.locations`` (``connection.locations`` on a
+        ``LocalConnection``).
     :param input_sqrt: Side length(s) of 2D input data.
     :param wmin: Minimum allowed weight value.
     :param wmax: Maximum allowed weight value.
@@ -414,7 +415,7 @@ def plot_local_connection_2d_weights(
 ) -> AxesImage:
     # language=rst
     """
-    Plot a connection weight matrix of a :code:`Connection` with `locally connected
+    Plot the weights of a dense connection with `locally connected
     structure <http://yann.lecun.com/exdb/publis/pdf/gregor-nips-11.pdf>`_.
     :param lc: A ``LocalConnection2D``, or the connection that ``MCC_LocalConnection2D``
         returns.

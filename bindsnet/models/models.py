@@ -6,14 +6,18 @@ from scipy.spatial.distance import euclidean
 from torch import device
 from torch.nn.modules.utils import _pair
 
-from bindsnet.learning import PostPre
 from bindsnet.learning.MCC_learning import DiehlAndCook as MMCDiehlAndCook
 from bindsnet.learning.MCC_learning import PostPre as MMCPostPre
 from bindsnet.network import Network
-from bindsnet.network.nodes import DiehlAndCookNodes, Input, LIFNodes
+from bindsnet.network.nodes import (
+    ConductanceNodes,
+    DiehlAndCookNodes,
+    Input,
+    LIFNodes,
+)
 from bindsnet.network.topology import (
-    Connection,
-    LocalConnection,
+    MCC_Connection,
+    MCC_LocalConnection,
     MulticompartmentConnection,
 )
 from bindsnet.network.topology_features import Weight
@@ -23,7 +27,7 @@ class TwoLayerNetwork(Network):
     # language=rst
     """
     Implements an ``Input`` instance connected to a ``LIFNodes`` instance with a
-    fully-connected ``Connection``.
+    fully-connected ``MCC_Connection``.
     """
 
     def __init__(
@@ -76,11 +80,11 @@ class TwoLayerNetwork(Network):
 
         w = 0.3 * torch.rand(self.n_inpt, self.n_neurons)
         self.add_connection(
-            Connection(
+            MCC_Connection(
                 source=self.layers["X"],
                 target=self.layers["Y"],
                 w=w,
-                update_rule=PostPre,
+                update_rule=MMCPostPre,
                 nu=nu,
                 reduction=reduction,
                 wmin=wmin,
@@ -122,6 +126,7 @@ class DiehlAndCook2015(Network):
         exc_thresh: float = -52.0,
         learning_rule: Optional[type] = None,
         learning_rule_kwargs: Optional[dict] = None,
+        conductance: bool = False,
     ) -> None:
         # language=rst
         """
@@ -154,6 +159,9 @@ class DiehlAndCook2015(Network):
             accumulating form (``traces_additive=True``).
         :param learning_rule_kwargs: Extra options for the rule, e.g.
             ``{"x_tar": 0.4, "mu": 1.0}`` for ``DiehlAndCook``.
+        :param conductance: Whether the synapses are conductances, as in the paper
+            (``ConductanceNodes``), and do not add their weight to the voltage. The neurons
+            then have the constants of the program of Diehl & Cook (2015).
         """
         super().__init__(dt=dt)
 
@@ -177,11 +185,11 @@ class DiehlAndCook2015(Network):
             traces_additive=paper_rule,
             tc_trace=20.0,
         )
-        exc_layer = DiehlAndCookNodes(
+        exc_layer = (ConductanceNodes if conductance else DiehlAndCookNodes)(
             n=self.n_neurons,
             traces=True,
             rest=-65.0,
-            reset=-60.0,
+            reset=-65.0 if conductance else -60.0,
             thresh=exc_thresh,
             refrac=5,
             tc_decay=100.0,
@@ -189,7 +197,7 @@ class DiehlAndCook2015(Network):
             theta_plus=theta_plus,
             tc_theta_decay=tc_theta_decay,
         )
-        inh_layer = LIFNodes(
+        inh_options = dict(
             n=self.n_neurons,
             traces=False,
             rest=-60.0,
@@ -199,6 +207,12 @@ class DiehlAndCook2015(Network):
             refrac=2,
             tc_trace=20.0,
         )
+        if conductance:
+            inh_layer = ConductanceNodes(
+                theta_plus=0.0, one_spike=False, e_inh=-85.0, **inh_options
+            )
+        else:
+            inh_layer = LIFNodes(**inh_options)
 
         # Connections
         w = 0.3 * torch.rand(self.n_inpt, self.n_neurons)
@@ -284,6 +298,9 @@ class DiehlAndCook2015v2(Network):
         tc_theta_decay: float = 1e7,
         inpt_shape: Optional[Iterable[int]] = None,
         exc_thresh: float = -52.0,
+        learning_rule: Optional[type] = None,
+        learning_rule_kwargs: Optional[dict] = None,
+        conductance: bool = False,
     ) -> None:
         # language=rst
         """
@@ -306,8 +323,20 @@ class DiehlAndCook2015v2(Network):
         :param tc_theta_decay: Time constant of ``DiehlAndCookNodes`` threshold
             potential decay.
         :param inpt_shape: The dimensionality of the input layer.
+        :param learning_rule: ``bindsnet.learning.MCC_learning`` rule for the input
+            weights. Default ``PostPre``. ``DiehlAndCook`` is the main rule of the paper; it
+            also switches the input traces to the paper's accumulating form.
+        :param learning_rule_kwargs: Extra options for the rule, e.g.
+            ``{"x_tar": 0.4, "mu": 1.0}`` for ``DiehlAndCook``.
+        :param conductance: Whether the synapses are conductances, as in the paper
+            (``ConductanceNodes``), and do not add their weight to the voltage. The neurons
+            then have the constants of the program of Diehl & Cook (2015).
         """
         super().__init__(dt=dt)
+
+        if learning_rule is None:
+            learning_rule = MMCPostPre
+        paper_rule = learning_rule is MMCDiehlAndCook
 
         self.n_inpt = n_inpt
         self.inpt_shape = inpt_shape
@@ -316,15 +345,19 @@ class DiehlAndCook2015v2(Network):
         self.dt = dt
 
         input_layer = Input(
-            n=self.n_inpt, shape=self.inpt_shape, traces=True, tc_trace=20.0
+            n=self.n_inpt,
+            shape=self.inpt_shape,
+            traces=True,
+            traces_additive=paper_rule,
+            tc_trace=20.0,
         )
         self.add_layer(input_layer, name="X")
 
-        output_layer = DiehlAndCookNodes(
+        output_layer = (ConductanceNodes if conductance else DiehlAndCookNodes)(
             n=self.n_neurons,
             traces=True,
             rest=-65.0,
-            reset=-60.0,
+            reset=-65.0 if conductance else -60.0,
             thresh=exc_thresh,
             refrac=5,
             tc_decay=100.0,
@@ -335,16 +368,17 @@ class DiehlAndCook2015v2(Network):
         self.add_layer(output_layer, name="Y")
 
         w = 0.3 * torch.rand(self.n_inpt, self.n_neurons)
-        input_connection = Connection(
+        input_connection = MCC_Connection(
             source=self.layers["X"],
             target=self.layers["Y"],
             w=w,
-            update_rule=PostPre,
+            update_rule=learning_rule,
             nu=nu,
             reduction=reduction,
             wmin=wmin,
             wmax=wmax,
             norm=norm,
+            **(learning_rule_kwargs or {}),
         )
         self.add_connection(input_connection, source="X", target="Y")
 
@@ -352,7 +386,7 @@ class DiehlAndCook2015v2(Network):
             torch.ones(self.n_neurons, self.n_neurons)
             - torch.diag(torch.ones(self.n_neurons))
         )
-        recurrent_connection = Connection(
+        recurrent_connection = MCC_Connection(
             source=self.layers["Y"],
             target=self.layers["Y"],
             w=w,
@@ -366,15 +400,20 @@ class IncreasingInhibitionNetwork(Network):
     # language=rst
     """
     Implements the inhibitory layer structure of the spiking neural network architecture
-    from `(Hazan et al. 2018) <https://arxiv.org/abs/1807.09374>`_
+    from `(Hazan et al. 2018) <https://arxiv.org/abs/1807.09374>`_: the output neurons
+    lie on a square lattice and inhibit each other in proportion to the square root of
+    their distance, so that neighbors learn similar filters.
+
+    The inhibition stays as it is built. The paper also lets it grow during the training
+    (Sect. II.C); for that, change the weights of the connection from ``Y`` to ``Y``.
     """
 
     def __init__(
         self,
         n_input: int,
         n_neurons: int = 100,
-        start_inhib: float = 1.0,
-        max_inhib: float = 100.0,
+        start_inhib: float = 0.0,
+        max_inhib: float = -17.5,
         dt: float = 1.0,
         nu: Optional[Union[float, Sequence[float]]] = (1e-4, 1e-2),
         reduction: Optional[callable] = None,
@@ -385,14 +424,24 @@ class IncreasingInhibitionNetwork(Network):
         tc_theta_decay: float = 1e7,
         inpt_shape: Optional[Iterable[int]] = None,
         exc_thresh: float = -52.0,
+        learning_rule: Optional[type] = None,
+        learning_rule_kwargs: Optional[dict] = None,
+        conductance: bool = False,
     ) -> None:
         # language=rst
         """
         Constructor for class ``IncreasingInhibitionNetwork``.
 
-        :param n_inpt: Number of input neurons. Matches the 1D size of the input data.
-        :param n_neurons: Number of excitatory, inhibitory neurons.
-        :param inh: Strength of synapse weights from inhibitory to excitatory layer.
+        The weight between two output neurons at distance ``d`` is
+        ``start_inhib + max_inhib * sqrt(d / d_max)``, where ``d_max`` is the largest
+        distance on the lattice. Negative weights inhibit, positive ones excite.
+
+        :param n_input: Number of input neurons. Matches the 1D size of the input data.
+        :param n_neurons: Number of output neurons.
+        :param start_inhib: Added to every weight between output neurons, also to that of
+            a neuron to itself.
+        :param max_inhib: What the distance adds to the weight of the farthest pair.
+            Negative to inhibit; the default is the maximum of the paper's Fig. 3.
         :param dt: Simulation time step.
         :param nu: Single or pair of learning rates for pre- and post-synaptic events,
             respectively.
@@ -407,8 +456,22 @@ class IncreasingInhibitionNetwork(Network):
         :param tc_theta_decay: Time constant of ``DiehlAndCookNodes`` threshold
             potential decay.
         :param inpt_shape: The dimensionality of the input layer.
+        :param learning_rule: ``bindsnet.learning.MCC_learning`` rule for the input
+            weights. Default ``PostPre``. ``WeightDependentPostPre`` is eq. (3) of
+            `Hazan et al. (2019) <https://arxiv.org/abs/1906.11826>`_, where this
+            architecture is described in more detail. ``DiehlAndCook`` also switches the
+            input traces to the accumulating form.
+        :param learning_rule_kwargs: Extra options for the rule, e.g.
+            ``{"x_tar": 0.4, "mu": 1.0}`` for ``DiehlAndCook``.
+        :param conductance: Whether the synapses are conductances, as in the paper
+            (``ConductanceNodes``), and do not add their weight to the voltage. The neurons
+            then have the constants of the program of Diehl & Cook (2015).
         """
         super().__init__(dt=dt)
+
+        if learning_rule is None:
+            learning_rule = MMCPostPre
+        paper_rule = learning_rule is MMCDiehlAndCook
 
         self.n_input = n_input
         self.n_neurons = n_neurons
@@ -419,15 +482,19 @@ class IncreasingInhibitionNetwork(Network):
         self.inpt_shape = inpt_shape
 
         input_layer = Input(
-            n=self.n_input, shape=self.inpt_shape, traces=True, tc_trace=20.0
+            n=self.n_input,
+            shape=self.inpt_shape,
+            traces=True,
+            traces_additive=paper_rule,
+            tc_trace=20.0,
         )
         self.add_layer(input_layer, name="X")
 
-        output_layer = DiehlAndCookNodes(
+        output_layer = (ConductanceNodes if conductance else DiehlAndCookNodes)(
             n=self.n_neurons,
             traces=True,
             rest=-65.0,
-            reset=-60.0,
+            reset=-65.0 if conductance else -60.0,
             thresh=exc_thresh,
             refrac=5,
             tc_decay=100.0,
@@ -438,16 +505,17 @@ class IncreasingInhibitionNetwork(Network):
         self.add_layer(output_layer, name="Y")
 
         w = 0.3 * torch.rand(self.n_input, self.n_neurons)
-        input_output_conn = Connection(
+        input_output_conn = MCC_Connection(
             source=self.layers["X"],
             target=self.layers["Y"],
             w=w,
-            update_rule=PostPre,
+            update_rule=learning_rule,
             nu=nu,
             reduction=reduction,
             wmin=wmin,
             wmax=wmax,
             norm=norm,
+            **(learning_rule_kwargs or {}),
         )
         self.add_connection(input_output_conn, source="X", target="Y")
 
@@ -464,7 +532,7 @@ class IncreasingInhibitionNetwork(Network):
                     w[i, j] = np.sqrt(euclidean([x1, y1], [x2, y2]))
         w = w / w.max()
         w = (w * self.max_inhib) + self.start_inhib
-        recurrent_output_conn = Connection(
+        recurrent_output_conn = MCC_Connection(
             source=self.layers["Y"], target=self.layers["Y"], w=w
         )
         self.add_connection(recurrent_output_conn, source="Y", target="Y")
@@ -475,7 +543,9 @@ class LocallyConnectedNetwork(Network):
     """
     Defines a two-layer network in which the input layer is "locally connected" to the
     output layer, and the output layer is recurrently inhibited connected such that
-    neurons with the same input receptive field inhibit each other.
+    neurons with the same input receptive field inhibit each other. This is the
+    architecture of `(Saunders et al. 2019) <https://arxiv.org/abs/1904.06269>`_, with the
+    neuron constants of its Sect. 3.1.
     """
 
     def __init__(
@@ -490,21 +560,24 @@ class LocallyConnectedNetwork(Network):
         nu: Optional[Union[float, Sequence[float]]] = (1e-4, 1e-2),
         reduction: Optional[callable] = None,
         theta_plus: float = 0.05,
-        tc_theta_decay: float = 1e7,
+        tc_theta_decay: float = 1e6,
         wmin: float = 0.0,
         wmax: float = 1.0,
         norm: Optional[float] = 0.2,
         exc_thresh: float = -52.0,
+        tc_decay: float = 20.0,
+        reset: float = -65.0,
+        one_spike_per_field: bool = True,
     ) -> None:
         # language=rst
         """
         Constructor for class ``LocallyConnectedNetwork``. Uses ``DiehlAndCookNodes`` to
-        avoid multiple spikes per timestep in the output layer population.
+        avoid multiple spikes per timestep among the neurons of one receptive field.
 
         :param n_inpt: Number of input neurons. Matches the 1D size of the input data.
         :param input_shape: Two-dimensional shape of input population.
         :param kernel_size: Size of input windows. Integer or two-tuple of integers.
-        :param stride: Length of horizontal, vertical stride across input space. Integer
+        :param stride: Length of vertical, horizontal stride across input space. Integer
             or two-tuple of integers.
         :param n_filters: Number of locally connected filters per input region. Integer
             or two-tuple of integers.
@@ -522,8 +595,14 @@ class LocallyConnectedNetwork(Network):
             threshold potential.
         :param tc_theta_decay: Time constant of ``DiehlAndCookNodes`` threshold
             potential decay.
-        :param norm: ``Input`` to ``DiehlAndCookNodes`` layer connection weights
-            normalization constant.
+        :param norm: Mean weight of a neuron's ``Input`` to ``DiehlAndCookNodes``
+            synapses after normalization. The paper's constant is their sum: ``norm``
+            times the number of inputs in the receptive field.
+        :param exc_thresh: Threshold voltage of the output neurons, before adaptation.
+        :param tc_decay: Time constant of the voltage of the output neurons.
+        :param reset: Voltage of an output neuron after its spike.
+        :param one_spike_per_field: Whether one neuron of each receptive field may spike
+            per timestep. If ``False``, one neuron of the whole layer.
         """
         super().__init__(dt=dt)
 
@@ -557,15 +636,18 @@ class LocallyConnectedNetwork(Network):
             n=self.n_filters * conv_size[0] * conv_size[1],
             traces=True,
             rest=-65.0,
-            reset=-60.0,
+            reset=reset,
             thresh=exc_thresh,
             refrac=5,
-            tc_decay=100.0,
+            tc_decay=tc_decay,
             tc_trace=20.0,
             theta_plus=theta_plus,
             tc_theta_decay=tc_theta_decay,
+            one_spike_groups=(
+                conv_size[0] * conv_size[1] if one_spike_per_field else 1
+            ),
         )
-        input_output_conn = LocalConnection(
+        input_output_conn = MCC_LocalConnection(
             input_layer,
             output_layer,
             kernel_size=kernel_size,
@@ -573,7 +655,7 @@ class LocallyConnectedNetwork(Network):
             n_filters=n_filters,
             nu=nu,
             reduction=reduction,
-            update_rule=PostPre,
+            update_rule=MMCPostPre,
             wmin=wmin,
             wmax=wmax,
             norm=norm,
@@ -592,7 +674,7 @@ class LocallyConnectedNetwork(Network):
             n_filters * conv_size[0] * conv_size[1],
             n_filters * conv_size[0] * conv_size[1],
         )
-        recurrent_conn = Connection(output_layer, output_layer, w=w)
+        recurrent_conn = MCC_Connection(output_layer, output_layer, w=w)
 
         self.add_layer(input_layer, name="X")
         self.add_layer(output_layer, name="Y")

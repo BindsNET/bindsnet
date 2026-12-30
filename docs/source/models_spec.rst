@@ -4,7 +4,8 @@ Neural model specifications
 This page gives the **mathematical specification** of the neuron, and learning-rule
 models BindsNET implements: the difference equations actually solved each timestep and
 the default parameters with units. Equations and defaults below were transcribed from
-the source (``bindsnet/network/nodes.py`` and ``bindsnet/learning/learning.py``); when
+the source (``bindsnet/network/nodes.py``, ``bindsnet/learning/MCC_learning.py`` and, for
+the older classes, ``bindsnet/learning/learning.py``); when
 in doubt, the source is authoritative. Parameter defaults are stated as of package
 version 0.3.5.
 
@@ -110,8 +111,39 @@ Diehl & Cook 2015 (``DiehlAndCookNodes``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Adaptive-threshold LIF tuned for the Diehl & Cook (2015) MNIST replication, with the
 additional ``one_spike`` option (default ``True``) that permits at most one spike per
-layer per timestep. Same parameter defaults as ``AdaptiveLIFNodes``. Used by the
+layer per timestep, or one per group with ``one_spike_groups``. ``charge_losers=False``
+leaves a neuron that loses the draw as it was: not reset, and its threshold not raised. Same parameter defaults as ``AdaptiveLIFNodes``. Used by the
 ``DiehlAndCook2015`` model and ``examples/mnist/eth_mnist.py``.
+
+Conductance-based LIF (``ConductanceNodes``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+``DiehlAndCookNodes`` with synapses as in eqs. (1) and (2) of Diehl & Cook (2015):
+
+.. math::
+
+   \tau \frac{dv}{dt} = (E_\text{rest} - v) + g_e (E_\text{exc} - v)
+   + g_i (E_\text{inh} - v), \qquad
+   \tau_{g_e} \frac{dg_e}{dt} = -g_e, \quad \tau_{g_i} \frac{dg_i}{dt} = -g_i
+
+A spike raises :math:`g_e` by a positive weight, or :math:`g_i` by the size of a negative
+one. All weights of one connection need the same sign. The step uses the mean
+:math:`\bar g` of each conductance over the step:
+
+.. math::
+
+   \bar g = g\,\frac{\tau_g}{dt}\left(1 - e^{-dt/\tau_g}\right), \qquad
+   G = 1 + \bar g_e + \bar g_i, \qquad
+   v_\infty = (E_\text{rest} + \bar g_e E_\text{exc} + \bar g_i E_\text{inh}) / G
+
+.. math::
+
+   v \leftarrow v_\infty + (v - v_\infty)\, e^{-G\,dt/\tau}
+
+Defaults: ``e_exc`` :math:`=0`, ``e_inh`` :math:`=-100`, ``tc_g_exc`` :math:`=1`\ ms,
+``tc_g_inh`` :math:`=2`\ ms, from the program of the paper's authors; the paper gives no
+values. ``DiehlAndCook2015``, ``DiehlAndCook2015v2`` and ``IncreasingInhibitionNetwork``
+use this layer with ``conductance=True``. Tested against a fine integration of the equations
+in ``test/network/test_conductance.py``.
 
 Izhikevich (``IzhikevichNodes``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -158,7 +190,10 @@ network; it has no internal membrane dynamics.
 Learning rules
 --------------
 
-Learning rules live in ``bindsnet.learning``. They modify connection weights ``w`` from
+Learning rules live in ``bindsnet.learning.MCC_learning``. They work on a
+``MulticompartmentConnection``, which the ``MCC_`` functions such as ``MCC_Connection``
+return. The older connection classes have rules of the same names in ``bindsnet.learning``
+(see :ref:`guide_moving`). The rules modify connection weights ``w`` from
 pre-synaptic spikes/traces (``source``) and post-synaptic spikes/traces (``target``).
 ``nu`` is the (pre, post) learning-rate pair; ``reduction`` aggregates over the batch;
 ``weight_decay`` optionally decays weights each step. Each of the two rates is a number or
@@ -169,7 +204,7 @@ changed during training with ``scale_learning_rates``, on a rule or on the whole
 Post-pre STDP (``PostPre``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Trace-based spike-timing-dependent plasticity (requires traces on both layers). For a
-dense ``Connection`` the per-step update is
+dense connection (``MCC_Connection``) the per-step update is
 
 .. math::
 
@@ -189,10 +224,14 @@ Validated in ``test/network/test_learning_rule_specs.py``.
 .. note::
 
    ``PostPre`` is **not** the rule of Diehl & Cook (2015) even though it is the rule
-   used by the ``DiehlAndCook2015`` model. Diehl & Cook change weights only on
-   post-synaptic spikes, :math:`\Delta w = \eta (x_\text{pre} - x_\text{tar})(w_\max - w)^\mu`,
+   used by the ``DiehlAndCook2015`` model. The paper's main rule, eq. (3), changes weights
+   only on post-synaptic spikes,
+   :math:`\Delta w = \eta (x_\text{pre} - x_\text{tar})(w_\max - w)^\mu`,
    with a target trace :math:`x_\text{tar}`; ``PostPre`` has no target trace and adds a
-   depression term on pre-synaptic spikes instead.
+   depression term on pre-synaptic spikes instead. The paper also tests three other rules.
+   One of them, eqs. (5) and (6), changes weights on pre- and post-synaptic spikes;
+   ``PostPre`` is that rule with :math:`\mu = 0` and :math:`x_\text{tar} = 0`, except that
+   its trace is set to 1 by a spike and not increased by 1.
 
 Hebbian (``Hebbian``)
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -222,9 +261,10 @@ pre-synaptic spike and decays exponentially (``traces_additive=True``),
 the synaptic weight will be"), :math:`w_\\max` is ``wmax`` and :math:`\\mu` the weight
 dependence. Pre-synaptic spikes do not change the weight. Keyword arguments ``x_tar``
 (default 0) and ``mu`` (default 1); the paper gives no numeric values for them. Only
-the post-synaptic learning rate ``nu[1]`` is used. Available for ``Connection`` /
-``LocalConnection`` and as ``MCC_learning.DiehlAndCook`` for multicompartment
-connections; ``DiehlAndCook2015(learning_rule=MCC_learning.DiehlAndCook, ...)``
+the post-synaptic learning rate ``nu[1]`` is used. ``MCC_learning.DiehlAndCook`` works on
+every connection shape that learns (for the older classes,
+``bindsnet.learning.DiehlAndCook`` works on ``Connection`` and ``LocalConnection``);
+``DiehlAndCook2015(learning_rule=MCC_learning.DiehlAndCook, ...)``
 switches the model to it. Validated in ``test/network/test_learning_rule_specs.py``.
 
 Reward-modulated STDP (``MSTDP``, ``MSTDPET``)
@@ -298,6 +338,26 @@ Known deviations from the papers
   ``DiehlAndCook2015`` model keeps ``PostPre`` as its default because that is what the
   published BindsNET replication used; the paper's rule is available as
   ``DiehlAndCook`` and can be selected with the model's ``learning_rule`` argument.
+  The same holds for ``DiehlAndCook2015v2``.
+* In ``DiehlAndCook2015``, ``DiehlAndCook2015v2`` and ``IncreasingInhibitionNetwork`` a
+  spike adds its weight to the voltage. The papers use synapses with conductances (Diehl &
+  Cook 2015, eqs. (1) and (2); Hazan et al. 2019, eqs. (1) and (2)), which keep the
+  voltage between the reversal potentials. In the models inhibition can push it far below
+  them. Pass ``conductance=True`` for the synapses of the papers.
+* ``DiehlAndCookNodes`` lets one neuron of the layer spike per step (``one_spike=True``),
+  chosen at random among those that reach the threshold; in ``LocallyConnectedNetwork`` one
+  neuron of each receptive field. The papers state no such rule. The others do not spike,
+  but they are reset and raise their threshold as well; in the papers only a neuron that
+  spikes does. ``charge_losers=False`` gives that: pass it to the layer, or set it on the
+  layer of a model (``network.layers["Y"].charge_losers = False``).
+* ``IncreasingInhibitionNetwork`` learns with ``PostPre`` by default; eq. (3) of Hazan et
+  al. (2019) has the weight-dependent factors of ``WeightDependentPostPre``, which can be
+  passed as ``learning_rule``. Its inhibition follows the square root of the distance, as
+  the text and the figure of both papers say (Fig. 3 of 2018, Fig. 2 of 2019); one square
+  root is missing in the printed eq. (4) of the 2019 paper. The growth of the inhibition
+  during the training is not part of the model; ``examples/mnist/SOM_LM-SNNs.py`` does it.
+* The Diehl & Cook models normalize the input weights with every learning rule; the paper
+  describes it for one of its four rules.
 * ``Rmax`` of the older connection classes reads the source trace of the present step,
   which already holds this step's spikes. ``Network.run`` delivers a spike to the voltage
   one step later, unless ``one_step=True``, so that rule is one step ahead of eq. (8) of
@@ -316,6 +376,7 @@ Known deviations from the papers
 .. note::
 
    Where this page does not reproduce an equation, consult
-   ``bindsnet/learning/learning.py`` for the authoritative form. If an implementation
+   ``bindsnet/learning/MCC_learning.py`` (for the older classes,
+   ``bindsnet/learning/learning.py``) for the authoritative form. If an implementation
    deviates from a textbook model, the code is the specification, and the deviation
    is listed above.

@@ -6,7 +6,7 @@ from bindsnet.encoding import bernoulli
 from bindsnet.environment import GymEnvironment
 from bindsnet.network import Network
 from bindsnet.network.nodes import Input, IzhikevichNodes
-from bindsnet.network.topology import Connection
+from bindsnet.network.topology import MCC_Connection
 from bindsnet.pipeline import EnvironmentPipeline
 from bindsnet.pipeline.action import select_softmax
 
@@ -19,8 +19,8 @@ middle = IzhikevichNodes(n=100, traces=True)
 out = IzhikevichNodes(n=4, traces=True)
 
 # Connections between layers.
-inpt_middle = Connection(source=inpt, target=middle, wmin=0, wmax=1)
-middle_out = Connection(source=middle, target=out, wmin=0, wmax=1)
+inpt_middle = MCC_Connection(source=inpt, target=middle, wmin=0, wmax=1)
+middle_out = MCC_Connection(source=middle, target=out, wmin=0, wmax=1)
 
 # Add all layers and connections to the network.
 network.add_layer(inpt, name="Input Layer")

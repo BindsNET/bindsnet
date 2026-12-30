@@ -37,6 +37,9 @@ parser.add_argument("--intensity", type=float, default=64)
 parser.add_argument("--progress_interval", type=int, default=10)
 parser.add_argument("--update_interval", type=int, default=250)
 parser.add_argument("--update_inhibation_weights", type=int, default=500)
+parser.add_argument("--c_min", type=float, default=0.5)
+parser.add_argument("--c_max", type=float, default=17.5)
+parser.add_argument("--p_grow", type=float, default=1.0)
 parser.add_argument("--plot_interval", type=int, default=250)
 parser.add_argument("--plot", dest="plot", action="store_true")
 parser.add_argument("--gpu", dest="gpu", action="store_true")
@@ -60,6 +63,7 @@ update_interval = args.update_interval
 plot = args.plot
 gpu = args.gpu
 update_inhibation_weights = args.update_inhibation_weights
+c_min, c_max, p_grow = args.c_min, args.c_max, args.p_grow
 
 # Sets up Gpu use
 # Seeds the CPU generator (weight init, Poisson encoding, shuffling) and every GPU.
@@ -84,12 +88,11 @@ start_intensity = intensity
 network = IncreasingInhibitionNetwork(
     n_input=784,
     n_neurons=n_neurons,
-    start_inhib=10,
-    max_inhib=-40.0,
     theta_plus=0.05,
     tc_theta_decay=1e7,
     inpt_shape=(1, 28, 28),
     nu=(1e-4, 1e-2),
+    conductance=True,  # as in the paper, whose c_max of 17.5 is a conductance
 )
 
 network.to(device)
@@ -150,11 +153,44 @@ save_assaiments_fn = "plots/assaiments/assaiments.png"
 
 directorys = ["plots", "plots/weights", "plots/performance", "plots/assaiments"]
 for directory in directorys:
-    if not os.path.exists(directory):
-        os.makedirs(directory)
+    os.makedirs(directory, exist_ok=True)
 
-# diagonal weights for increassing the inhibitiosn
-weights_mask = (1 - torch.diag(torch.ones(n_neurons))).to(device)
+# Distances between the neurons on the lattice.
+side = int(np.sqrt(n_neurons))
+index = torch.arange(n_neurons)
+place = torch.stack((index // side, index % side), 1).float()
+distance = torch.cdist(place, place).to(device)
+
+
+def set_inhibition(progress):
+    # Hazan et al. (2018), Sect. II.B and II.C: the inhibition is c * sqrt(distance), at
+    # most c_max, and c grows linearly from c_min to c_max during the first p_grow of the
+    # training. At the end every neuron inhibits all others alike.
+    c = c_min + (c_max - c_min) * min(progress / p_grow, 1.0)
+    network.Y_to_Y.w.copy_(-(c * distance.sqrt()).clamp(max=c_max))
+
+
+def show(inputs, image):
+    """
+    Shows a digit to the network. A digit with fewer than five spikes is shown again with a
+    highest rate that is 32 Hz higher, as in Diehl & Cook (2015): with conductances the
+    thresholds come so near to the reversal potential that a weak input gives no spike.
+    """
+    network.run(inputs=inputs, time=time)
+    for again in range(1, 20):
+        if spikes["Y"].get("s").sum() >= 5:
+            break
+        network.reset_state_variables()
+        stronger = 1 + 32 * again / intensity
+        rates = (stronger * image).clamp(max=1000 / dt)
+        again_inputs = poisson(
+            datum=rates, dt=dt, time=int(time / dt), spike_dtype=torch.bool
+        )
+        inputs["X"] = again_inputs.view(int(time / dt), 1, 1, 28, 28).to(device)
+        network.run(inputs=inputs, time=time)
+
+
+n_steps = n_epochs * min(n_train, len(dataset))
 
 # Train the network.
 print("\nBegin training.\n")
@@ -182,15 +218,11 @@ for epoch in range(n_epochs):
             "X": batch["encoded_image"].view(int(time / dt), 1, 1, 28, 28).to(device)
         }
 
-        if step > 0:
-            if step % update_inhibation_weights == 0:
-                if step % (update_inhibation_weights * 10) == 0:
-                    network.Y_to_Y.w -= weights_mask * 50
-                else:
-                    # Inhibit the connection even more
-                    # network.Y_to_Y.w -= weights_mask * network.Y_to_Y.w.abs()*0.2
-                    network.Y_to_Y.w -= weights_mask * 0.5
+        if step % update_inhibation_weights == 0:
+            seen = epoch * min(n_train, len(dataset)) + step
+            set_inhibition(seen / n_steps)
 
+        if step > 0:
             if step % update_interval == 0:
                 # Convert the array of labels into a tensor
                 label_tensor = torch.tensor(labels, device=device)
@@ -248,29 +280,9 @@ for epoch in range(n_epochs):
 
         labels.append(batch["label"])
 
-        temp_spikes = 0
-        factor = 1.2
-        for retry in range(5):
-            # Run the network on the input.
-            network.run(inputs=inputs, time=time)
-
-            # Get spikes from the network
-            temp_spikes = spikes["Y"].get("s").squeeze()
-
-            if temp_spikes.sum().sum() < 2:
-                inputs["X"] *= (
-                    poisson(
-                        datum=factor * batch["image"].clamp(min=0),
-                        dt=dt,
-                        time=int(time / dt),
-                        spike_dtype=torch.bool,
-                    )
-                    .to(device)
-                    .view(int(time / dt), 1, 1, 28, 28)
-                )
-                factor *= factor
-            else:
-                break
+        # Run the network on the input.
+        show(inputs, batch["image"])
+        temp_spikes = spikes["Y"].get("s").squeeze()
 
         # Get voltage recording.
         exc_voltages = som_voltage_monitor.get("v")
@@ -313,6 +325,7 @@ for epoch in range(n_epochs):
 
 print("Progress: %d / %d (%.4f seconds)" % (epoch + 1, n_epochs, t() - start))
 print("Training complete.\n")
+set_inhibition(1.0)
 
 # Load MNIST data.
 test_dataset = MNIST(
@@ -347,7 +360,7 @@ for step, batch in enumerate(test_dataset):
         inputs = {k: v.cuda() for k, v in inputs.items()}
 
     # Run the network on the input.
-    network.run(inputs=inputs, time=time)
+    show(inputs, batch["image"])
 
     # Add to spikes recording.
     spike_record[0] = spikes["Y"].get("s").squeeze()

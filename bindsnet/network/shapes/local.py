@@ -29,6 +29,11 @@ class Local(Topology):
     dimensions of the kernel in one.
     """
 
+    # In 3D: the source neurons that the kernels read. In a tuple, so that a move of the
+    # connection does not take them along: they are made again on the new device, and
+    # ``to_empty`` would leave any numbers in them.
+    _reads: Optional[Tuple[torch.Tensor]] = None
+
     def __init__(
         self,
         kernel_size: Union[int, Sequence[int]],
@@ -71,7 +76,7 @@ class Local(Topology):
             prod(self.conv_size),
             prod(self.kernel_size),
         )
-        self._reads = None  # see _windows
+        self._reads = None
 
     def _windows(self, x: torch.Tensor) -> torch.Tensor:
         # What the kernels read at each location, ``[batch, in_channels, 1, locations,
@@ -88,18 +93,19 @@ class Local(Topology):
             x = self._unfold(x)
         else:
             # In 3D one index is faster than the copy of three unfolds.
-            if self._reads is None or self._reads.device != x.device:
+            if self._reads is None or self._reads[0].device != x.device:
                 neurons = torch.arange(self.source.n, device=x.device)
-                self._reads = self._unfold(neurons).flatten()
+                self._reads = (self._unfold(neurons).flatten(),)
+            (reads,) = self._reads
             x = x.reshape(-1, self.source.n)
             # The same numbers either way. On a CPU ``index_select`` works with one thread,
             # and is faster unless several can share a large result. Its gradient adds in
             # another order, which on a GPU changes from call to call.
-            large = x.is_cpu and len(x) * len(self._reads) >= 2**15
+            large = x.is_cpu and len(x) * len(reads) >= 2**15
             if x.requires_grad or (large and torch.get_num_threads() > 1):
-                x = x[:, self._reads]
+                x = x[:, reads]
             else:
-                x = x.index_select(1, self._reads)
+                x = x.index_select(1, reads)
         return x.reshape(-1, channels, 1, locations, kernel)
 
     def _unfold(self, x: torch.Tensor) -> torch.Tensor:

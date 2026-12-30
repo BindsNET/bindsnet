@@ -1,4 +1,4 @@
-### Toy example to test LocanConnection1D (the dataset used is MNIST but each image is raveled (each sample has shape (784,)).
+### Toy example to test MCC_LocalConnection1D (the dataset used is MNIST but each image is raveled (each sample has shape (784,)).
 
 import os
 from time import time as t
@@ -10,11 +10,11 @@ from tqdm import tqdm
 
 from bindsnet.datasets import MNIST
 from bindsnet.encoding import PoissonEncoder
-from bindsnet.learning import PostPre
+from bindsnet.learning.MCC_learning import PostPre
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.network import Network
 from bindsnet.network.nodes import AdaptiveLIFNodes, Input
-from bindsnet.network.topology import Connection, LocalConnection1D
+from bindsnet.network.topology import MCC_Connection, MCC_LocalConnection1D
 
 # Hyperparameters
 in_channels = 1
@@ -58,7 +58,7 @@ output_layer = AdaptiveLIFNodes(
     tc_theta_decay=tc_theta_decay,
 )
 
-input_output_conn = LocalConnection1D(
+input_output_conn = MCC_LocalConnection1D(
     input_layer,
     output_layer,
     kernel_size=kernel_size,
@@ -78,7 +78,7 @@ for c in range(n_filters):
         w_inh_LC[c, w1, c, w1] = 0
 
 w_inh_LC = w_inh_LC.reshape(output_layer.n, output_layer.n)
-recurrent_conn = Connection(output_layer, output_layer, w=w_inh_LC)
+recurrent_conn = MCC_Connection(output_layer, output_layer, w=w_inh_LC)
 
 network.add_layer(input_layer, name="X")
 network.add_layer(output_layer, name="Y")

@@ -9,7 +9,12 @@ from torch.nn.modules.utils import _pair
 import bindsnet.network.nodes as nodes
 import bindsnet.network.topology as topology
 from bindsnet.conversion.nodes import PassThroughNodes, SubtractiveResetIFNodes
-from bindsnet.conversion.topology import ConstantPad2dConnection, PermuteConnection
+from bindsnet.conversion.topology import (
+    ConstantPad2dConnection,
+    PermuteConnection,
+    _Padded,
+    _Permuted,
+)
 from bindsnet.network import Network
 
 
@@ -172,6 +177,12 @@ def data_based_normalization(
     return ann
 
 
+def _size_after(size: int, module: nn.Module, i: int) -> int:
+    # Size of dimension ``i`` behind a convolution or a pooling, as torch computes it.
+    kernel = module.dilation[i] * (module.kernel_size[i] - 1) + 1
+    return (size + 2 * module.padding[i] - kernel) // module.stride[i] + 1
+
+
 def _ann_to_snn_helper(prev, current, node_type, last=False, **kwargs):
     # language=rst
     """
@@ -193,36 +204,34 @@ def _ann_to_snn_helper(prev, current, node_type, last=False, **kwargs):
             sum_input=last,
             **kwargs,
         )
-        bias = current.bias if current.bias is not None else torch.zeros(layer.n)
-        connection = topology.Connection(
-            source=prev, target=layer, w=current.weight.t(), b=bias
+        w = current.weight.detach().t()
+        bias = current.bias if current.bias is not None else w.new_zeros(layer.n)
+        connection = topology.MCC_Connection(
+            source=prev, target=layer, w=w, b=bias.detach()
         )
 
     elif isinstance(current, nn.Conv2d):
         input_height, input_width = prev.shape[1], prev.shape[2]
         out_channels = current.out_channels
 
-        width = (
-            input_height - current.kernel_size[0] + 2 * current.padding[0]
-        ) / current.stride[0] + 1
-        height = (
-            input_width - current.kernel_size[1] + 2 * current.padding[1]
-        ) / current.stride[1] + 1
-        shape = (out_channels, int(width), int(height))
+        width = _size_after(input_height, current, 0)
+        height = _size_after(input_width, current, 1)
+        shape = (out_channels, width, height)
 
         layer = node_type(
             shape=shape, reset=0, thresh=1, refrac=0, sum_input=last, **kwargs
         )
-        bias = current.bias if current.bias is not None else torch.zeros(layer.shape[1])
-        connection = topology.Conv2dConnection(
+        w = current.weight.detach()
+        bias = current.bias if current.bias is not None else w.new_zeros(out_channels)
+        connection = topology.MCC_Conv2dConnection(
             source=prev,
             target=layer,
             kernel_size=current.kernel_size,
             stride=current.stride,
             padding=current.padding,
             dilation=current.dilation,
-            w=current.weight,
-            b=bias,
+            w=w,
+            b=bias.detach(),
         )
 
     elif isinstance(current, nn.MaxPool2d):
@@ -230,17 +239,14 @@ def _ann_to_snn_helper(prev, current, node_type, last=False, **kwargs):
         current.kernel_size = _pair(current.kernel_size)
         current.padding = _pair(current.padding)
         current.stride = _pair(current.stride)
+        current.dilation = _pair(current.dilation)
 
-        width = (
-            input_height - current.kernel_size[0] + 2 * current.padding[0]
-        ) / current.stride[0] + 1
-        height = (
-            input_width - current.kernel_size[1] + 2 * current.padding[1]
-        ) / current.stride[1] + 1
-        shape = (prev.shape[0], int(width), int(height))
+        width = _size_after(input_height, current, 0)
+        height = _size_after(input_width, current, 1)
+        shape = (prev.shape[0], width, height)
 
         layer = PassThroughNodes(shape=shape)
-        connection = topology.MaxPool2dConnection(
+        connection = topology.MCC_MaxPool2dConnection(
             source=prev,
             target=layer,
             kernel_size=current.kernel_size,
@@ -251,23 +257,17 @@ def _ann_to_snn_helper(prev, current, node_type, last=False, **kwargs):
         )
 
     elif isinstance(current, Permute):
-        layer = PassThroughNodes(
-            shape=[
-                prev.shape[current.dims[0]],
-                prev.shape[current.dims[1]],
-                prev.shape[current.dims[2]],
-            ]
-        )
+        layer = PassThroughNodes(shape=_Permuted(current.dims).output_shape(prev.shape))
 
         connection = PermuteConnection(source=prev, target=layer, dims=current.dims)
 
     elif isinstance(current, nn.ConstantPad2d):
+        if current.value != 0:
+            raise NotImplementedError(
+                f"ann_to_snn converts ConstantPad2d with the value 0, not {current.value}"
+            )
         layer = PassThroughNodes(
-            shape=[
-                prev.shape[0],
-                current.padding[0] + current.padding[1] + prev.shape[1],
-                current.padding[2] + current.padding[3] + prev.shape[2],
-            ]
+            shape=_Padded(current.padding).output_shape(prev.shape)
         )
 
         connection = ConstantPad2dConnection(

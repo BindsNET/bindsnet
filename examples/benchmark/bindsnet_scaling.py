@@ -18,7 +18,7 @@ import torch
 from bindsnet.encoding import poisson
 from bindsnet.network import Network
 from bindsnet.network.nodes import Input, LIFNodes
-from bindsnet.network.topology import Connection
+from bindsnet.network.topology import MCC_Connection
 
 
 def run_once(n, time, dt, device):
@@ -32,7 +32,7 @@ def run_once(n, time, dt, device):
     network.add_layer(Input(n=n), name="X")
     network.add_layer(LIFNodes(n=n), name="Y")
     network.add_connection(
-        Connection(network.layers["X"], network.layers["Y"], w=torch.randn(n, n)),
+        MCC_Connection(network.layers["X"], network.layers["Y"], w=torch.randn(n, n)),
         source="X",
         target="Y",
     )

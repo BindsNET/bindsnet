@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "time_steps counts the steps of a run without losing one to rounding; Updating.compute asks whether the network learns",
+  "reason": "ConductanceNodes, eqs. (1) and (2) of Diehl & Cook 2015, and the option conductance of the three models that use them; Nodes.splits_input for the layers that need excitation and inhibition apart",
   "date": "2026-12-25",
-  "commit": "327e837",
+  "commit": "1f0ad60",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -156,6 +156,26 @@
    "date": "2026-12-25",
    "commit": "327e837",
    "reason": "time_steps counts the steps of a run without losing one to rounding; Updating.compute asks whether the network learns"
+  },
+  {
+   "date": "2026-12-25",
+   "commit": "1f0ad60",
+   "reason": "PermuteConnection and ConstantPad2dConnection, which could not be built, are weightless MulticompartmentConnections now: no nu, weight_decay or **kwargs, and compute is inherited"
+  },
+  {
+   "date": "2026-12-25",
+   "commit": "1f0ad60",
+   "reason": "IncreasingInhibitionNetwork inhibits by default, as in Hazan et al. 2018: start_inhib 0 and max_inhib -17.5 in place of 1 and 100"
+  },
+  {
+   "date": "2026-12-25",
+   "commit": "1f0ad60",
+   "reason": "as in the papers: one spike per receptive field and the neuron constants of LocallyConnectedNetwork, charge_losers and one_spike_groups of DiehlAndCookNodes, learning_rule of DiehlAndCook2015v2 and IncreasingInhibitionNetwork"
+  },
+  {
+   "date": "2026-12-25",
+   "commit": "1f0ad60",
+   "reason": "ConductanceNodes, eqs. (1) and (2) of Diehl & Cook 2015, and the option conductance of the three models that use them; Nodes.splits_input for the layers that need excitation and inhibition apart"
   }
  ],
  "surface": {
@@ -210,10 +230,8 @@
   "bindsnet.conversion.nodes.SubtractiveResetIFNodes.forward": "(self, x)",
   "bindsnet.conversion.nodes.SubtractiveResetIFNodes.reset_state_variables": "(self)",
   "bindsnet.conversion.nodes.SubtractiveResetIFNodes.set_batch_size": "(self, batch_size)",
-  "bindsnet.conversion.topology.ConstantPad2dConnection": "(source, target, padding, nu=None, weight_decay=0.0, **kwargs)",
-  "bindsnet.conversion.topology.ConstantPad2dConnection.compute": "(self, s)",
-  "bindsnet.conversion.topology.PermuteConnection": "(source, target, dims, nu=None, weight_decay=0.0, **kwargs)",
-  "bindsnet.conversion.topology.PermuteConnection.compute": "(self, s)",
+  "bindsnet.conversion.topology.ConstantPad2dConnection": "(source, target, padding)",
+  "bindsnet.conversion.topology.PermuteConnection": "(source, target, dims)",
   "bindsnet.datasets.alov300.ALOV300": "(root, transform, input_size, download=False)",
   "bindsnet.datasets.alov300.ALOV300.get_bb": "(self, ann)",
   "bindsnet.datasets.alov300.ALOV300.get_orig_sample": "(self, idx, i=1)",
@@ -373,10 +391,10 @@
   "bindsnet.learning.reward.MovingAvgRPE": "(**kwargs)",
   "bindsnet.learning.reward.MovingAvgRPE.compute": "(self, **kwargs)",
   "bindsnet.learning.reward.MovingAvgRPE.update": "(self, **kwargs)",
-  "bindsnet.models.models.DiehlAndCook2015": "(n_inpt, device='cpu', batch_size=None, sparse=False, n_neurons=100, exc=22.5, inh=17.5, dt=1.0, nu=(0.0001, 0.01), reduction=None, wmin=0.0, wmax=1.0, w_dtype=torch.float32, norm=78.4, theta_plus=0.05, tc_theta_decay=10000000.0, inpt_shape=None, inh_thresh=-40.0, exc_thresh=-52.0, learning_rule=None, learning_rule_kwargs=None)",
-  "bindsnet.models.models.DiehlAndCook2015v2": "(n_inpt, n_neurons=100, inh=17.5, dt=1.0, nu=(0.0001, 0.01), reduction=None, wmin=0.0, wmax=1.0, norm=78.4, theta_plus=0.05, tc_theta_decay=10000000.0, inpt_shape=None, exc_thresh=-52.0)",
-  "bindsnet.models.models.IncreasingInhibitionNetwork": "(n_input, n_neurons=100, start_inhib=1.0, max_inhib=100.0, dt=1.0, nu=(0.0001, 0.01), reduction=None, wmin=0.0, wmax=1.0, norm=78.4, theta_plus=0.05, tc_theta_decay=10000000.0, inpt_shape=None, exc_thresh=-52.0)",
-  "bindsnet.models.models.LocallyConnectedNetwork": "(n_inpt, input_shape, kernel_size, stride, n_filters, inh=25.0, dt=1.0, nu=(0.0001, 0.01), reduction=None, theta_plus=0.05, tc_theta_decay=10000000.0, wmin=0.0, wmax=1.0, norm=0.2, exc_thresh=-52.0)",
+  "bindsnet.models.models.DiehlAndCook2015": "(n_inpt, device='cpu', batch_size=None, sparse=False, n_neurons=100, exc=22.5, inh=17.5, dt=1.0, nu=(0.0001, 0.01), reduction=None, wmin=0.0, wmax=1.0, w_dtype=torch.float32, norm=78.4, theta_plus=0.05, tc_theta_decay=10000000.0, inpt_shape=None, inh_thresh=-40.0, exc_thresh=-52.0, learning_rule=None, learning_rule_kwargs=None, conductance=False)",
+  "bindsnet.models.models.DiehlAndCook2015v2": "(n_inpt, n_neurons=100, inh=17.5, dt=1.0, nu=(0.0001, 0.01), reduction=None, wmin=0.0, wmax=1.0, norm=78.4, theta_plus=0.05, tc_theta_decay=10000000.0, inpt_shape=None, exc_thresh=-52.0, learning_rule=None, learning_rule_kwargs=None, conductance=False)",
+  "bindsnet.models.models.IncreasingInhibitionNetwork": "(n_input, n_neurons=100, start_inhib=0.0, max_inhib=-17.5, dt=1.0, nu=(0.0001, 0.01), reduction=None, wmin=0.0, wmax=1.0, norm=78.4, theta_plus=0.05, tc_theta_decay=10000000.0, inpt_shape=None, exc_thresh=-52.0, learning_rule=None, learning_rule_kwargs=None, conductance=False)",
+  "bindsnet.models.models.LocallyConnectedNetwork": "(n_inpt, input_shape, kernel_size, stride, n_filters, inh=25.0, dt=1.0, nu=(0.0001, 0.01), reduction=None, theta_plus=0.05, tc_theta_decay=1000000.0, wmin=0.0, wmax=1.0, norm=0.2, exc_thresh=-52.0, tc_decay=20.0, reset=-65.0, one_spike_per_field=True)",
   "bindsnet.models.models.TwoLayerNetwork": "(n_inpt, n_neurons=100, dt=1.0, wmin=0.0, wmax=1.0, nu=(0.0001, 0.01), reduction=None, norm=78.4)",
   "bindsnet.network.monitors.AbstractMonitor": "()",
   "bindsnet.network.monitors.Monitor": "(obj, state_vars, time=None, batch_size=1, device='cpu', sparse=False)",
@@ -422,12 +440,17 @@
   "bindsnet.network.nodes.CSRMNodes.forward": "(self, x)",
   "bindsnet.network.nodes.CSRMNodes.reset_state_variables": "(self)",
   "bindsnet.network.nodes.CSRMNodes.set_batch_size": "(self, batch_size)",
+  "bindsnet.network.nodes.ConductanceNodes": "(n=None, shape=None, traces=False, traces_additive=False, tc_trace=20.0, trace_scale=1.0, sum_input=False, thresh=-52.0, rest=-65.0, reset=-65.0, refrac=5, tc_decay=100.0, theta_plus=0.05, tc_theta_decay=10000000.0, lbound=None, one_spike=True, one_spike_groups=1, charge_losers=True, e_exc=0.0, e_inh=-100.0, tc_g_exc=1.0, tc_g_inh=2.0, **kwargs)",
+  "bindsnet.network.nodes.ConductanceNodes.compute_decays": "(self, dt)",
+  "bindsnet.network.nodes.ConductanceNodes.forward": "(self, x)",
+  "bindsnet.network.nodes.ConductanceNodes.reset_state_variables": "(self)",
+  "bindsnet.network.nodes.ConductanceNodes.set_batch_size": "(self, batch_size)",
   "bindsnet.network.nodes.CurrentLIFNodes": "(n=None, shape=None, traces=False, traces_additive=False, tc_trace=20.0, trace_scale=1.0, sum_input=False, thresh=-52.0, rest=-65.0, reset=-65.0, refrac=5, tc_decay=100.0, tc_i_decay=2.0, lbound=None, **kwargs)",
   "bindsnet.network.nodes.CurrentLIFNodes.compute_decays": "(self, dt)",
   "bindsnet.network.nodes.CurrentLIFNodes.forward": "(self, x)",
   "bindsnet.network.nodes.CurrentLIFNodes.reset_state_variables": "(self)",
   "bindsnet.network.nodes.CurrentLIFNodes.set_batch_size": "(self, batch_size)",
-  "bindsnet.network.nodes.DiehlAndCookNodes": "(n=None, shape=None, traces=False, traces_additive=False, tc_trace=20.0, trace_scale=1.0, sum_input=False, thresh=-52.0, rest=-65.0, reset=-65.0, refrac=5, tc_decay=100.0, theta_plus=0.05, tc_theta_decay=10000000.0, lbound=None, one_spike=True, **kwargs)",
+  "bindsnet.network.nodes.DiehlAndCookNodes": "(n=None, shape=None, traces=False, traces_additive=False, tc_trace=20.0, trace_scale=1.0, sum_input=False, thresh=-52.0, rest=-65.0, reset=-65.0, refrac=5, tc_decay=100.0, theta_plus=0.05, tc_theta_decay=10000000.0, lbound=None, one_spike=True, one_spike_groups=1, charge_losers=True, **kwargs)",
   "bindsnet.network.nodes.DiehlAndCookNodes.compute_decays": "(self, dt)",
   "bindsnet.network.nodes.DiehlAndCookNodes.forward": "(self, x)",
   "bindsnet.network.nodes.DiehlAndCookNodes.reset_state_variables": "(self)",

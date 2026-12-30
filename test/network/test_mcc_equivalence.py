@@ -495,3 +495,14 @@ def test_meanfield_as_a_plain_weight_is_within_rounding():
     ``w / n`` once per spike instead of multiplying the mean by ``w``. The ``MeanField``
     feature is tested in ``test_shape_dense.py``."""
     _compare("meanfield", "NoOp", w_atol=1e-5, v_atol=1e-4)
+
+
+@pytest.mark.parametrize("cls", [MeanFieldConnection, MCC_MeanFieldConnection])
+def test_meanfield_accepts_a_reduction(cls):
+    """The old class takes it and, without a rule, does not use it.
+
+    Caught: ``reduction`` passed on twice, a ``TypeError``.
+    """
+    conn = cls(Input(20), LIFNodes(10), w=torch.tensor(0.5), reduction=torch.sum)
+    out = conn.compute(torch.ones(2, 20))
+    assert torch.equal(out, torch.full_like(out, 0.5))

@@ -84,6 +84,41 @@ def test_examples_seed_cpu_generator_unconditionally():
     assert not missing, f"--seed does not seed torch unconditionally in: {missing}"
 
 
+# These two time the older classes on purpose.
+OLD_CLASS_BENCHMARKS = {"hot_path_bench.py", "mcc_vs_old_bench.py"}
+
+
+def _old_names(tree):
+    """Names of older connection classes and learning rules that a file imports."""
+    old = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        for name in (alias.name for alias in node.names):
+            if node.module == "bindsnet.network.topology":
+                if name.endswith("Connection") and not name.startswith("MCC_"):
+                    if name != "MulticompartmentConnection":
+                        old.append(name)
+            elif node.module in ("bindsnet.learning", "bindsnet.learning.learning"):
+                old.append(name)
+    return old
+
+
+def test_examples_use_no_old_connection_class_or_rule():
+    """
+    Examples show the ``MCC_`` functions and the rules of ``MCC_learning`` only.
+
+    Caught: ``Connection`` imported again in ``examples/mnist/reservoir.py``.
+    """
+    found = {}
+    for path in sorted((ROOT / "examples").rglob("*.py")):
+        if path.name not in OLD_CLASS_BENCHMARKS:
+            old = _old_names(ast.parse(path.read_text()))
+            if old:
+                found[str(path.relative_to(ROOT))] = old
+    assert not found, f"examples use older classes or rules: {found}"
+
+
 def test_publish_workflow_reads_project_version():
     # The version lives in [project]; [tool.poetry] has none since 0.3.4, so a
     # release's tag check that reads tool.poetry.version fails with KeyError.

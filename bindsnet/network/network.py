@@ -8,7 +8,7 @@ import torch
 from bindsnet.encoding.streams import Stream
 from bindsnet.learning.reward import AbstractReward
 from bindsnet.network.monitors import AbstractMonitor
-from bindsnet.network.nodes import AbstractInput, CSRMNodes, Input, Nodes
+from bindsnet.network.nodes import AbstractInput, CSRMNodes, Input, Nodes, _by_sign
 from bindsnet.network.topology import (
     AbstractConnection,
     AbstractMulticompartmentConnection,
@@ -90,7 +90,7 @@ class Network(torch.nn.Module):
 
         X = nodes.Input(100)  # Input layer.
         Y = nodes.LIFNodes(100)  # Layer of LIF neurons.
-        C = topology.Connection(source=X, target=Y, w=torch.rand(X.n, Y.n))  # Connection from X to Y.
+        C = topology.MCC_Connection(source=X, target=Y, w=torch.rand(X.n, Y.n))  # Connection from X to Y.
 
         # Spike monitor objects.
         M1 = monitors.Monitor(obj=X, state_vars=['s'])
@@ -105,7 +105,7 @@ class Network(torch.nn.Module):
 
         # Create Poisson-distributed spike train inputs.
         data = 15 * torch.rand(100)  # Generate random Poisson rates for 100 input neurons.
-        train = encoding.poisson(datum=data, time=5000)  # Encode input as 5000ms Poisson spike trains.
+        train = encoding.poisson(datum=data, time=5000, spike_dtype=torch.bool)  # Encode input as 5000ms Poisson spike trains.
 
         # Simulate network on generated spike trains.
         inputs = {'X' : train}  # Create inputs mapping.
@@ -116,7 +116,7 @@ class Network(torch.nn.Module):
 
         fig, axes = plt.subplots(2, 1, figsize=(12, 7))
         for i, layer in enumerate(spikes):
-            axes[i].matshow(spikes[layer], cmap='binary')
+            axes[i].matshow(spikes[layer].squeeze(1).T, cmap='binary')  # [neuron, time]
             axes[i].set_title('%s spikes' % layer)
             axes[i].set_xlabel('Time'); axes[i].set_ylabel('Index of neuron')
             axes[i].set_xticks(()); axes[i].set_yticks(())
@@ -215,7 +215,8 @@ class Network(torch.nn.Module):
         ``source`` and ``target`` can be left out: the connection knows its two layers,
         and their names are looked up. Add the layers first.
 
-        :param connection: An instance of class ``Connection``.
+        :param connection: A connection, for example what ``topology.MCC_Connection``
+            returns.
         :param source: The connection's source layer, or its logical name.
         :param target: The connection's target layer, or its logical name.
         :return: The connection.
@@ -369,7 +370,7 @@ class Network(torch.nn.Module):
 
             X = nodes.Input(100)  # Input layer.
             Y = nodes.LIFNodes(100)  # Layer of LIF neurons.
-            C = topology.Connection(source=X, target=Y, w=torch.rand(X.n, Y.n))  # Connection from X to Y.
+            C = topology.MCC_Connection(source=X, target=Y, w=torch.rand(X.n, Y.n))  # Connection from X to Y.
 
             # Add everything to the network object.
             network.add_layer(layer=X, name='X')
@@ -416,6 +417,12 @@ class Network(torch.nn.Module):
                 # Fetch source and target populations.
                 source = self.connections[c].source
                 target = self.connections[c].target
+
+                if target.splits_input:
+                    out = self.connections[c].compute(source.s)
+                    out = _by_sign(out.reshape(self.batch_size, *target.shape))
+                    inputs[c[1]] = inputs[c[1]] + out if c[1] in inputs else out
+                    continue
 
                 if not c[1] in inputs:
                     if target.s.is_cuda and not isinstance(target, CSRMNodes):
@@ -658,6 +665,8 @@ class Network(torch.nn.Module):
                 # For an ``Updating`` sub-feature, which learns inside ``compute``.
                 c.__dict__["_learning"] = self.learning
 
+        self._check_signs()
+
         # Simulate network activity for `time` timesteps.
         for t in range(timesteps):
             # Get input to all layers (synchronous mode).
@@ -669,7 +678,10 @@ class Network(torch.nn.Module):
                 # Update each layer of nodes.
                 if l in inputs:
                     if l in current_inputs:
-                        current_inputs[l] += inputs[l][t]
+                        x = inputs[l][t]
+                        if self.layers[l].splits_input:
+                            x = _by_sign(x)
+                        current_inputs[l] += x
                     elif isinstance(self.layers[l], AbstractInput):
                         current_inputs[l] = inputs[l][t]
                     else:
@@ -753,6 +765,24 @@ class Network(torch.nn.Module):
         # Re-normalize connections.
         for c in self.connections:
             self.connections[c].normalize()
+
+    def _check_signs(self) -> None:
+        # A layer that wants excitation and inhibition apart gets one number per neuron from
+        # each connection, so all its weights must have the same sign.
+        for names, c in self.connections.items():
+            if not c.target.splits_input:
+                continue
+            for part in getattr(c, "pipeline", [c]):
+                w = getattr(part, "value", getattr(part, "w", None))
+                if not isinstance(w, torch.Tensor) or w.dtype is torch.bool:
+                    continue
+                w = w.coalesce().values() if w.is_sparse else w
+                if w.numel() and w.min() < 0 < w.max():
+                    raise ValueError(
+                        f"connection {names} has weights of both signs, and a "
+                        f"{type(c.target).__name__} layer needs excitation and inhibition "
+                        "from two connections, each with weights of one sign"
+                    )
 
     def _warn_of_unknown_names(self, inputs: dict, options: dict) -> None:
         # What ``run`` is given under a name the network does not have is not used, and a

@@ -1927,3 +1927,26 @@ def test_full_in_a_network(name):
     _close(conn.w, reference.w)
     assert not conn.w[~c.field].any()
     _moved(conn.w, w0)
+
+
+@pytest.mark.parametrize("sizes", [(6,), (6, 5), (6, 5, 4)], ids=["1d", "2d", "3d"])
+def test_empty_move_and_load_after_a_run(sizes):
+    """``to_empty`` leaves every tensor with what the memory held; a ``state_dict`` then
+    fills them. The places that the kernels read are in no file, so they must survive.
+
+    Caught: the kept index of 3D moved with the tensors of the shape.
+    """
+    build = MCC_LOCAL[len(sizes)]
+    places = torch.Size(n - 1 for n in sizes).numel()
+    net = Network()
+    source = net.add_layer(Input(shape=(2, *sizes)), name="in")
+    target = net.add_layer(LIFNodes(n=3 * places), name="out")
+    conn = net.add_connection(
+        build(source, target, kernel_size=2, stride=1, n_filters=3)
+    )
+    x = (torch.rand(1, 2, *sizes) < 0.5).float()
+    want, state = conn.compute(x).clone(), copy.deepcopy(net.state_dict())
+    # What ``to_empty`` does, with a memory that holds a wrong number for certain.
+    net._apply(lambda t: torch.full_like(t, 1))
+    net.load_state_dict(state)
+    assert torch.equal(conn.compute(x), want)

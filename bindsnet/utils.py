@@ -197,9 +197,9 @@ def reshape_locally_connected_weights(
 def reshape_conv2d_weights(weights: torch.Tensor) -> torch.Tensor:
     # language=rst
     """
-    Flattens a connection weight matrix of a Conv2dConnection
+    Flattens the weights of a two-dimensional convolution
 
-    :param weights: Weight matrix of Conv2dConnection object.
+    :param weights: The ``w`` of an ``MCC_Conv2dConnection`` (or ``Conv2dConnection``).
     :param wmin: Minimum allowed weight value.
     :param wmax: Maximum allowed weight value.
     """
@@ -239,13 +239,15 @@ def reshape_local_connection_2d_weights(
 ) -> torch.Tensor:
     # language=rst
     """
-    Reshape a slice of weights of a LocalConnection2D slice for plotting.
-    :param w: Slice of weights from a LocalConnection2D object.
+    Reshape a slice of the weights of a two-dimensional local connection for plotting.
+
+    :param w: Slice of the ``w`` of an ``MCC_LocalConnection2D`` (or
+        ``LocalConnection2D``).
     :param n_filters: Number of filters (output channels).
     :param kernel_size: Side length(s) of convolutional kernel.
     :param conv_size: Side length(s) of convolution population.
     :param input_sqrt: Sides length(s) of input neurons.
-    :return: A slice of LocalConnection2D weights reshaped as a collection of spatially ordered square grids.
+    :return: The slice of weights reshaped as a collection of spatially ordered square grids.
     """
 
     k1, k2 = kernel_size
