@@ -192,8 +192,8 @@ Learning rules
 
 Learning rules live in ``bindsnet.learning.MCC_learning``. They work on a
 ``MulticompartmentConnection``, which the ``MCC_`` functions such as ``MCC_Connection``
-return. The older connection classes have rules of the same names in ``bindsnet.learning``
-(see :ref:`guide_moving`). The rules modify connection weights ``w`` from
+return. The older connection classes have rules of the same names in ``bindsnet.learning``;
+both are deprecated and will be removed in 0.5.0 (see :ref:`guide_moving`). The rules modify connection weights ``w`` from
 pre-synaptic spikes/traces (``source``) and post-synaptic spikes/traces (``target``).
 ``nu`` is the (pre, post) learning-rate pair; ``reduction`` aggregates over the batch;
 ``weight_decay`` optionally decays weights each step. Each of the two rates is a number or

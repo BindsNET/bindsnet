@@ -6,7 +6,8 @@ Moving from the older connection classes
 BindsNET has two sets of connections. The newer one is a set of functions whose names begin with :code:`MCC_`. Each
 returns a :py:class:`bindsnet.network.topology.MulticompartmentConnection`. The older set is one class for each shape,
 such as :code:`Connection` or :code:`Conv2dConnection`, with the learning rules of :code:`bindsnet.learning`. The older
-classes are still in the package and work as before. This page shows how to change code that uses them.
+classes and their rules are deprecated since BindsNET 0.4.0 and will be removed in 0.5.0. Until then they work as before,
+and each gives a :code:`FutureWarning` the first time it is used. This page shows how to change code that uses them.
 
 A first example
 ---------------
@@ -79,8 +80,8 @@ Import each new name from :code:`bindsnet.network.topology`.
        differs between the dimensions. A given :code:`b` is added.
    * - :code:`MaxPool1dConnection`, :code:`MaxPool2dConnection`
      - :code:`MCC_MaxPool1dConnection`, :code:`MCC_MaxPool2dConnection`
-     - :code:`w`, :code:`b`, :code:`norm`, :code:`wmin`, :code:`wmax` and :code:`update_rule` raise an error. The old
-       classes ignore them. A target layer of the wrong size raises an error.
+     - :code:`w`, :code:`b`, :code:`norm`, :code:`wmin` and :code:`wmax` raise an error. The old classes ignore them. (An
+       :code:`update_rule` is an error in both.) A target layer of the wrong size raises an error.
    * - :code:`MaxPoo3dConnection`
      - :code:`MCC_MaxPool3dConnection`
      - The spelling of the name. Otherwise as above.
@@ -122,11 +123,12 @@ The attributes
    * - Old
      - New
    * - :code:`c.w`, :code:`c.wmin`, :code:`c.wmax`, :code:`c.norm`
-     - the same. :code:`wmin` and :code:`wmax` are a number or a tensor, as you gave them. The :code:`w` of a sparse
+     - the same. :code:`wmin` and :code:`wmax` are a number or a tensor, as you gave them (a tensor that holds one number
+       is read as a number). The :code:`w` of a sparse
        connection is for reading; to change it, assign a new tensor to :code:`c.w`.
    * - :code:`c.b`
-     - the same if you gave :code:`b`. Without it :code:`c.b` is :code:`None`, where the old convolution and local
-       classes hold zeros.
+     - the same if you gave :code:`b`. Without it :code:`c.b` is :code:`None`. The old convolutions and
+       :code:`LocalConnection` hold zeros, and :code:`LocalConnection1D`, :code:`2D` and :code:`3D` an empty tensor.
    * - :code:`c.kernel_size`, :code:`c.stride`, :code:`c.padding`, :code:`c.dilation`, :code:`c.n_filters`,
        :code:`c.conv_size`, :code:`c.locations`
      - :code:`c.topology.kernel_size` and so on. Sizes are one number per dimension, also in one dimension, where the old
@@ -156,6 +158,9 @@ connection), :code:`Mean`, :code:`Conv`, :code:`Local` and :code:`MaxPool`. :cod
 
 A class of your own
 -------------------
+
+The base classes :code:`AbstractConnection` and :code:`bindsnet.learning.LearningRule` will be removed in 0.5.0 too, so a
+class of your own needs a new parent, also if that is one of the older classes.
 
 If you subclassed a connection class to change how spikes cross the weights, subclass its shape instead, and pass an
 object of it as :code:`topology=`:
@@ -209,4 +214,6 @@ Calls by hand and saved networks
 - A :code:`state_dict` saved from a network with an old class loads into the same network built with the new function.
   Give :code:`b` to the new function if the saved bias is not 0. (The old mean field ignores :code:`b` and does not save
   it, so load its file into a connection built without :code:`b`.)
-  A network saved whole with :code:`Network.save` still opens with the old classes in it.
+- A network saved whole with :code:`Network.save` still opens with the old classes in it, with a :code:`FutureWarning`.
+  From 0.5.0 it will not open. Before that, load it, save its :code:`state_dict`, and load that into the same network built
+  with the new functions.

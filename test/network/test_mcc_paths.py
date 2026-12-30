@@ -357,11 +357,6 @@ def test_diehl_and_cook_refuses_an_open_upper_limit_when_built():
         _connect(tf.Weight("w", torch.ones(FORM), range=[0.0, np.inf], **rule))
 
 
-def test_the_old_name_for_no_learning_gives_no_warning(recwarn):
-    conn = _connect(tf.Weight("w", torch.ones(FORM), learning_rule=learning.NoOp))
-    assert isinstance(conn.update_rule, M.NoOp) and not recwarn.list
-
-
 @pytest.mark.parametrize("takes_all", [False, True])
 def test_only_a_rule_that_takes_any_option_is_asked_nothing(takes_all, recwarn):
     class Any(M.MCC_LearningRule):

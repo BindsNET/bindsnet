@@ -1,28 +1,9 @@
-import os
-import sys
-import warnings
 from typing import Optional
 
 import torch
 
+from bindsnet._deprecation import REMOVED, SINCE, announce
 from bindsnet.utils import time_steps
-
-_ENCODING_DIR = os.path.dirname(os.path.abspath(__file__))
-
-
-def _caller_stacklevel() -> int:
-    # language=rst
-    """
-    ``stacklevel`` for a warning raised in :func:`_spike_dtype` that points at the
-    first caller outside ``bindsnet/encoding`` (so ``Encoder.__call__`` and the
-    loaders are skipped and the user's own line is reported).
-    """
-    level, frame = 2, sys._getframe(2)
-    while frame is not None and os.path.abspath(frame.f_code.co_filename).startswith(
-        _ENCODING_DIR + os.sep
-    ):
-        frame, level = frame.f_back, level + 1
-    return level
 
 
 def _spike_dtype(spike_dtype: Optional[torch.dtype], name: str) -> torch.dtype:
@@ -31,19 +12,17 @@ def _spike_dtype(spike_dtype: Optional[torch.dtype], name: str) -> torch.dtype:
     Resolve the ``spike_dtype`` argument of the spike encoders.
 
     ``None`` keeps the old ``torch.uint8`` output and warns that the default becomes
-    ``torch.bool`` in BindsNET 0.4.0 (deprecated in 0.3.6). Spike values are the same
+    ``torch.bool`` in BindsNET 0.5.0 (deprecated in 0.4.0). Spike values are the same
     with either type; only arithmetic on the returned tensor differs.
     """
     if spike_dtype is None:
-        warnings.warn(
-            f"bindsnet.encoding.{name} returns torch.uint8 spikes by default; "
-            "from BindsNET 0.4.0 the default becomes torch.bool (deprecated in 0.3.6). "
-            "With torch.bool, `1 - spikes` raises an error and `spikes + spikes` is a "
-            "logical OR, not a count. Pass spike_dtype=torch.bool to use the new type "
-            "now, or spike_dtype=torch.uint8 to keep the old one and silence this "
-            "warning.",
-            FutureWarning,
-            stacklevel=_caller_stacklevel(),
+        announce(
+            f"bindsnet.encoding.{name} returns torch.uint8 spikes by default. This is "
+            f"deprecated since BindsNET {SINCE}, and from {REMOVED} the default is "
+            "torch.bool. With torch.bool, `1 - spikes` raises an error and "
+            "`spikes + spikes` is a logical OR, not a count. Pass spike_dtype=torch.bool "
+            "to use the new type now, or spike_dtype=torch.uint8 to keep the old one and "
+            "silence this warning."
         )
         return torch.uint8
     if spike_dtype not in (torch.bool, torch.uint8):
@@ -130,7 +109,7 @@ def single(
         spikes.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
         ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
-        default becomes ``torch.bool`` in 0.4.0.
+        default becomes ``torch.bool`` in 0.5.0.
     :return: Tensor of shape ``[time, n_1, ..., n_k]``.
     """
     spike_dtype = _spike_dtype(spike_dtype, "single")
@@ -175,7 +154,7 @@ def bernoulli(
     :param dt: Simulation time step.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
         ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
-        default becomes ``torch.bool`` in 0.4.0.
+        default becomes ``torch.bool`` in 0.5.0.
     :return: Tensor of shape ``[time, n_1, ..., n_k]`` of Bernoulli-distributed spikes.
 
     Keyword arguments:
@@ -243,7 +222,7 @@ def poisson(
         says.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
         ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
-        default becomes ``torch.bool`` in 0.4.0.
+        default becomes ``torch.bool`` in 0.5.0.
     :param true_poisson: ``True`` for a Poisson process, where a rate above
         ``1000 / dt`` Hz (one spike per step) raises an error; ``False`` for the more
         regular trains of the versions before 0.4.0.
@@ -306,7 +285,7 @@ def rank_order(
     :param dt: Simulation time step.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
         ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
-        default becomes ``torch.bool`` in 0.4.0.
+        default becomes ``torch.bool`` in 0.5.0.
     :return: Tensor of shape ``[time, n_1, ..., n_k]`` of rank order-encoded spikes.
     """
     spike_dtype = _spike_dtype(spike_dtype, "rank_order")

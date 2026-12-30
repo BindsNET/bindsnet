@@ -10,6 +10,7 @@ from torch import device
 from torch.nn import Module, Parameter
 from torch.nn.modules.utils import _pair, _triple
 
+from bindsnet._deprecation import warn_if_old
 from bindsnet.network.nodes import Nodes
 from bindsnet.network.shapes import (
     Dense,
@@ -63,6 +64,10 @@ class AbstractConnection(ABC, Module):
     # language=rst
     """
     Abstract base method for connections between ``Nodes``.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. For a connection of your own, make a subclass of a shape in
+        ``bindsnet.network.shapes``; see :ref:`guide_moving`.
     """
 
     def __init__(
@@ -100,6 +105,7 @@ class AbstractConnection(ABC, Module):
             where True means force zero or positive values and False means force zero or negative values.
         """
         super().__init__()
+        warn_if_old(self)
 
         assert isinstance(source, Nodes), "Source is not a Nodes object"
         assert isinstance(target, Nodes), "Target is not a Nodes object"
@@ -547,6 +553,10 @@ class Connection(AbstractConnection):
     # language=rst
     """
     Specifies synapses between one or two populations of neurons.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_Connection`.
     """
 
     def __init__(
@@ -1544,6 +1554,10 @@ class Conv1dConnection(AbstractConnection):
     # language=rst
     """
     Specifies one-dimensional convolutional synapses between one or two populations of neurons.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_Conv1dConnection`.
     """
 
     def __init__(
@@ -1692,6 +1706,10 @@ class Conv2dConnection(AbstractConnection):
     # language=rst
     """
     Specifies two-dimensional convolutional synapses between one or two populations of neurons.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_Conv2dConnection`.
     """
 
     def __init__(
@@ -1855,6 +1873,10 @@ class Conv3dConnection(AbstractConnection):
     # language=rst
     """
     Specifies three-dimensional convolutional synapses between one or two populations of neurons.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_Conv3dConnection`.
     """
 
     def __init__(
@@ -2039,6 +2061,10 @@ class MaxPool1dConnection(AbstractConnection):
     """
     Specifies max-pooling synapses between one or two populations of neurons by keeping
     online estimates of maximally firing neurons.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_MaxPool1dConnection`.
     """
 
     def __init__(
@@ -2140,6 +2166,10 @@ class MaxPool2dConnection(AbstractConnection):
     """
     Specifies max-pooling synapses between one or two populations of neurons by keeping
     online estimates of maximally firing neurons.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_MaxPool2dConnection`.
     """
 
     def __init__(
@@ -2235,6 +2265,10 @@ class MaxPoo3dConnection(AbstractConnection):
     """
     Specifies max-pooling synapses between one or two populations of neurons by keeping
     online estimates of maximally firing neurons.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_MaxPool3dConnection`.
     """
 
     def __init__(
@@ -2329,6 +2363,10 @@ class LocalConnection(AbstractConnection):
     # language=rst
     """
     Specifies a locally connected connection between one or two populations of neurons.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_LocalConnection`.
     """
 
     def __init__(
@@ -2515,6 +2553,10 @@ class LocalConnection1D(AbstractConnection):
     """
     Specifies a one-dimensional local connection between one or two population of neurons supporting multi-channel inputs with shape (C, H);
     The logic is different from the original LocalConnection implementation (where masks were used with normal dense connections).
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_LocalConnection1D`.
     """
 
     def __init__(
@@ -2659,6 +2701,10 @@ class LocalConnection2D(AbstractConnection):
     """
     Specifies a two-dimensional local connection between one or two population of neurons supporting multi-channel inputs with shape (C, H, W);
     The logic is different from the original LocalConnection implementation (where masks were used with normal dense connections)
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_LocalConnection2D`.
     """
 
     def __init__(
@@ -2814,6 +2860,10 @@ class LocalConnection3D(AbstractConnection):
     """
     Specifies a three-dimensional local connection between one or two population of neurons supporting multi-channel inputs with shape (C, H, W, D);
     The logic is different from the original LocalConnection implementation (where masks were used with normal dense connections)
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_LocalConnection3D`.
     """
 
     def __init__(
@@ -2974,6 +3024,10 @@ class MeanFieldConnection(AbstractConnection):
     A connection between one or two populations of neurons which computes a summary of
     the pre-synaptic population to use as weighted input to the post-synaptic
     population.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_MeanFieldConnection`.
     """
 
     def __init__(
@@ -3067,6 +3121,10 @@ class SparseConnection(Connection):
     # language=rst
     """
     Specifies sparse synapses between one or two populations of neurons.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:func:`bindsnet.network.topology.MCC_SparseConnection`.
     """
 
     def __init__(self, *args, **kwargs):

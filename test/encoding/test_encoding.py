@@ -85,8 +85,8 @@ class TestEncodings:
 
 class TestSpikeDtype:
     """
-    ``spike_dtype`` (deprecated default, 0.3.6): unset keeps ``torch.uint8`` and warns
-    that the default becomes ``torch.bool`` in 0.4.0; ``torch.bool`` and
+    ``spike_dtype`` (deprecated default, 0.4.0): unset keeps ``torch.uint8`` and warns
+    that the default becomes ``torch.bool`` in 0.5.0; ``torch.bool`` and
     ``torch.uint8`` give the same spike values; anything else is refused.
     """
 
@@ -121,7 +121,9 @@ class TestSpikeDtype:
 
     def test_default_is_uint8_and_warns_at_the_callers_line(self):
         for name, call in self._calls().items():
-            with pytest.warns(FutureWarning, match="0.4.0") as record:
+            with pytest.warns(
+                FutureWarning, match="from 0.5.0 the default is"
+            ) as record:
                 spikes = call()
             assert spikes.dtype == torch.uint8, name
             # The warning names this file, not bindsnet's encoder or loader code.

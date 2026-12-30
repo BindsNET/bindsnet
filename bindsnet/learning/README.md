@@ -3,8 +3,9 @@
 The learning rules are in `bindsnet.learning.MCC_learning`. They work on a
 `MulticompartmentConnection`, which the functions `MCC_Connection`, `MCC_Conv2dConnection`
 and the others in `bindsnet.network.topology` return. The older connection classes have rules
-of the same names in `bindsnet.learning`; see "Moving from the older connection classes" in
-the [user guide](../../docs/source/guide/guide_moving.rst).
+of the same names in `bindsnet.learning`; both are deprecated and will be removed in 0.5.0. See
+"Moving from the older connection classes" in the
+[user guide](../../docs/source/guide/guide_moving.rst).
 
 Every weight-changing rule is validated step by step against
 the equations of the paper it implements. The equations are written out with their

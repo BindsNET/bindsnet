@@ -8,6 +8,7 @@ import torch.nn.functional as F
 import torch.nn.grad as conv_grad
 from torch.nn.modules.utils import _pair
 
+from bindsnet._deprecation import warn_if_old
 from bindsnet.utils import im2col_indices
 
 from ..network.nodes import SRM0Nodes
@@ -153,6 +154,10 @@ class LearningRule(ABC):
     # language=rst
     """
     Abstract base class for learning rules.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. For a rule of your own, make a subclass of
+        :py:class:`bindsnet.learning.MCC_learning.MCC_LearningRule`.
     """
 
     def __init__(
@@ -175,6 +180,8 @@ class LearningRule(ABC):
             dimension.
         :param weight_decay: Coefficient controlling rate of decay of the weights each iteration.
         """
+        warn_if_old(self)
+
         # Connection parameters.
         self.connection = connection
         self.source = connection.source
@@ -301,6 +308,10 @@ class PostPre(LearningRule):
     """
     Simple STDP rule involving both pre- and post-synaptic spiking activity. By default,
     pre-synaptic update is negative and the post-synaptic update is positive.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.PostPre`.
     """
 
     def __init__(
@@ -715,6 +726,10 @@ class WeightDependentPostPre(LearningRule):
     STDP rule involving both pre- and post-synaptic spiking activity. The post-synaptic
     update is positive and the pre- synaptic update is negative, and both are dependent
     on the magnitude of the synaptic weights.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.WeightDependentPostPre`.
     """
 
     def __init__(
@@ -1191,6 +1206,10 @@ class Hebbian(LearningRule):
     # language=rst
     """
     Simple Hebbian learning rule. Pre- and post-synaptic updates are both positive.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.Hebbian`.
     """
 
     def __init__(
@@ -1589,6 +1608,10 @@ class DiehlAndCook(LearningRule):
     :math:`\\mu` sets the weight dependence. Pre-synaptic spikes do not change the
     weight, unlike ``PostPre``. The paper gives no numeric values for
     :math:`x_\\text{tar}` and :math:`\\mu`; the defaults here (0 and 1) are BindsNET's.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.DiehlAndCook`.
     """
 
     def __init__(
@@ -1674,6 +1697,10 @@ class MSTDP(LearningRule):
     """
     Reward-modulated STDP. Adapted from `(Florian 2007)
     <https://florian.io/papers/2007_Florian_Modulated_STDP.pdf>`_.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.MSTDP`.
     """
 
     _step_state = ("p_plus", "p_minus", "eligibility")
@@ -2179,6 +2206,10 @@ class MSTDPET(LearningRule):
     """
     Reward-modulated STDP with eligibility trace. Adapted from
     `(Florian 2007) <https://florian.io/papers/2007_Florian_Modulated_STDP.pdf>`_.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.MSTDPET`.
     """
 
     _step_state = ("p_plus", "p_minus", "eligibility", "eligibility_trace")
@@ -2717,6 +2748,10 @@ class Rmax(LearningRule):
     Reward-modulated learning rule derived from reward maximization principles. Adapted
     from `(Vasilaki et al., 2009)
     <https://intranet.physio.unibe.ch/Publikationen/Dokumente/Vasilaki2009PloSComputBio_1.pdf>`_.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.Rmax`.
     """
 
     _step_state = ("eligibility_trace",)

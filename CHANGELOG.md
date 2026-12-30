@@ -575,8 +575,31 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   rules of `bindsnet.learning.MCC_learning` first.
 
 ### Deprecated
+- The older connection classes and their learning rules will be removed in 0.5.0. Until
+  then they work as before. Each gives a `FutureWarning` the first time it is used, which
+  names what replaces it and the main difference. So does loading a network saved whole
+  with such a connection in it, because that file will not open in 0.5.0. "Moving from the older
+  connection classes" in the guide shows how to change code and saved networks.
+
+  | Deprecated, in `bindsnet.network.topology` | Use, from the same module |
+  |---|---|
+  | `Connection` | `MCC_Connection` |
+  | `SparseConnection` | `MCC_SparseConnection` |
+  | `MeanFieldConnection` | `MCC_MeanFieldConnection` |
+  | `Conv1dConnection`, `Conv2dConnection`, `Conv3dConnection` | `MCC_Conv1dConnection`, `MCC_Conv2dConnection`, `MCC_Conv3dConnection` |
+  | `MaxPool1dConnection`, `MaxPool2dConnection`, `MaxPoo3dConnection` | `MCC_MaxPool1dConnection`, `MCC_MaxPool2dConnection`, `MCC_MaxPool3dConnection` |
+  | `LocalConnection` | `MCC_LocalConnection` |
+  | `LocalConnection1D`, `LocalConnection2D`, `LocalConnection3D` | `MCC_LocalConnection1D`, `MCC_LocalConnection2D`, `MCC_LocalConnection3D` |
+
+  The rules `PostPre`, `WeightDependentPostPre`, `Hebbian`, `DiehlAndCook`, `MSTDP`,
+  `MSTDPET`, `Rmax` and `NoOp` of `bindsnet.learning` are replaced by the rules of the
+  same names in `bindsnet.learning.MCC_learning`.
+
+  The base classes `AbstractConnection` and `bindsnet.learning.LearningRule` go too.
+  Affects connections and rules of your own: make them subclasses of a shape in
+  `bindsnet.network.shapes`, and of `bindsnet.learning.MCC_learning.MCC_LearningRule`.
 - The spike encoders (`single`, `bernoulli`, `poisson`, `rank_order`, their `Encoder`
-  classes and loaders) will return `torch.bool` instead of `torch.uint8` from 0.4.0.
+  classes and loaders) will return `torch.bool` instead of `torch.uint8` from 0.5.0.
   Until then they return `torch.uint8` and raise a `FutureWarning` unless you pass
   the new `spike_dtype` argument. Spike values are the same with either type, but
   arithmetic differs: with `torch.bool`, `1 - spikes` raises an error and

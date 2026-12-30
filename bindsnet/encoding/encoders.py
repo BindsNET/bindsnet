@@ -50,7 +50,7 @@ class SingleEncoder(Encoder):
 
         :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
             ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
-            default becomes ``torch.bool`` in 0.4.0.
+            default becomes ``torch.bool`` in 0.5.0.
         """
         super().__init__(time, dt=dt, sparsity=sparsity, **kwargs)
 
@@ -87,7 +87,7 @@ class BernoulliEncoder(Encoder):
         :param float max_prob: Maximum probability of spike per time step.
         :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
             ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
-            default becomes ``torch.bool`` in 0.4.0.
+            default becomes ``torch.bool`` in 0.5.0.
         """
         super().__init__(time, dt=dt, **kwargs)
 
@@ -118,7 +118,7 @@ class PoissonEncoder(Encoder):
 
         :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
             ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
-            default becomes ``torch.bool`` in 0.4.0.
+            default becomes ``torch.bool`` in 0.5.0.
         """
         super().__init__(
             time, dt=dt, approx=approx, true_poisson=true_poisson, **kwargs
@@ -141,7 +141,7 @@ class RankOrderEncoder(Encoder):
 
         :param spike_dtype: Type of the returned spikes, ``torch.bool`` or
             ``torch.uint8``. Unset means ``torch.uint8`` with a ``FutureWarning``: the
-            default becomes ``torch.bool`` in 0.4.0.
+            default becomes ``torch.bool`` in 0.5.0.
         """
         super().__init__(time, dt=dt, **kwargs)
 

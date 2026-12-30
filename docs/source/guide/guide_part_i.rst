@@ -156,8 +156,8 @@ A convolution with a learning rule, for example:
         wmin=0, wmax=1, update_rule=PostPre, nu=(1e-4, 1e-2)
     )
 
-BindsNET also still has the older connection classes, such as :code:`Connection`. See :ref:`guide_moving` to change code
-that uses them.
+The older connection classes, such as :code:`Connection`, are deprecated and will be removed in BindsNET 0.5.0. See
+:ref:`guide_moving` to change code that uses them.
 
 To add a connection to the network, use the :code:`add_connection` function, and pass the names given to source and
 target populations as :code:`source` and :code:`target` arguments. Make sure that the source and target neurons are

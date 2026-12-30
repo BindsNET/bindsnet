@@ -5,6 +5,7 @@ from typing import Dict, Iterable, Optional, Sequence, Type, Union
 
 import torch
 
+from bindsnet._deprecation import REMOVED, announce, warn_of_old_file
 from bindsnet.encoding.streams import Stream
 from bindsnet.learning.reward import AbstractReward
 from bindsnet.network.monitors import AbstractMonitor
@@ -59,6 +60,7 @@ def load(
     )
     if learning is not None and "learning" in vars(network):
         network.train(learning)  # its layers too, whose thresholds may adapt
+    warn_of_old_file(file_name, network)
 
     return network
 
@@ -225,13 +227,11 @@ class Network(torch.nn.Module):
         target = self._layer_name(connection, "target", target)
 
         if self.connections.get((source, target), connection) is not connection:
-            warnings.warn(
+            announce(
                 f"The network already has a connection {(source, target)}. The new one "
-                "replaces it, and the first one no longer acts. From BindsNET 0.5.0 "
-                "this will be an error. To replace it on purpose, first do "
-                f"`del network.connections[{(source, target)}]`.",
-                FutureWarning,
-                stacklevel=2,
+                "replaces it, and the first one no longer acts. From BindsNET "
+                f"{REMOVED} this will be an error. To replace it on purpose, first do "
+                f"`del network.connections[{(source, target)}]`."
             )
 
         self.connections[(source, target)] = connection
@@ -304,12 +304,10 @@ class Network(torch.nn.Module):
                     effect = "The spikes arrive nowhere as long as there is none"
                 if role == "source":
                     effect = "The spikes come from the layer it was built with"
-                warnings.warn(
+                announce(
                     f"add_connection got {role}={given!r}, but {problem}. {effect}. From "
-                    "BindsNET 0.5.0 this will be an error. Add both layers first, then "
-                    "leave out source and target to have the names looked up.",
-                    FutureWarning,
-                    stacklevel=3,
+                    f"BindsNET {REMOVED} this will be an error. Add both layers first, "
+                    "then leave out source and target to have the names looked up."
                 )
             return given
 
