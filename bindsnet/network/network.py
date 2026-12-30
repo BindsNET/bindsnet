@@ -196,7 +196,7 @@ class Network(torch.nn.Module):
 
         self.layers[name] = layer
         self.add_module(name, layer)
-        layer.name = name
+        self._tell_name(layer, name)
 
         layer.train(self.learning)
         layer.compute_decays(self.dt)
@@ -262,6 +262,14 @@ class Network(torch.nn.Module):
         monitor.dt = self.dt
 
         return monitor
+
+    @staticmethod
+    def _tell_name(layer: Nodes, name: str) -> None:
+        # A layer class of a user may have a ``name`` that cannot be set, and keeps it. The
+        # network finds its layers by the keys of ``layers``, never by ``layer.name``.
+        own = getattr(type(layer), "name", None)
+        if not (isinstance(own, property) and own.fset is None):
+            layer.name = name
 
     @staticmethod
     def _automatic_name(item, group: dict, prefix: str) -> str:
@@ -337,7 +345,7 @@ class Network(torch.nn.Module):
         super().__setstate__(state)
         for name, layer in self.layers.items():
             if layer.name is None:
-                layer.name = name
+                self._tell_name(layer, name)
 
     def save(self, file_name: str) -> None:
         # language=rst

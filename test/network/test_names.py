@@ -127,6 +127,38 @@ def test_layer_name():
     assert "name" not in "".join(net.state_dict())
 
 
+class OwnName(LIFNodes):
+    """A layer of a user whose name cannot be set."""
+
+    @property
+    def name(self):
+        return "mine"
+
+
+class NoName(LIFNodes):
+    @property
+    def name(self):
+        return None
+
+
+@pytest.mark.parametrize("cls", [OwnName, NoName])
+def test_layer_whose_name_cannot_be_set(cls, tmp_path, no_warnings):
+    """It keeps its own, and the network finds it by the name that it was added with.
+
+    Caught: ``layer.name`` set in ``add_layer`` or in ``__setstate__`` all the same.
+    """
+    net = Network()
+    source, layer = net.add_layer(Input(20), "X"), net.add_layer(cls(8, thresh=-64.0))
+    net.add_connection(MCC_Connection(source, layer, w=torch.ones(20, 8)))
+    assert list(net.connections) == [("X", f"{cls.__name__}_1")]
+    nets = [net, net.clone(), copy.deepcopy(net), in_file(net, tmp_path)]
+    for other in nets:
+        other.run({"X": spikes()}, TIME)
+        there = other.layers[f"{cls.__name__}_1"]
+        assert there.name == cls(8).name
+        assert torch.equal(there.v, layer.v)
+
+
 def test_automatic_names(no_warnings):
     """``<class name>_<k>`` and ``monitor_<k>``, counted from 1, past names in use.
 

@@ -100,8 +100,9 @@ added to the network.
 Custom nodes objects can be implemented by sub-classing :py:class:`bindsnet.network.nodes.Nodes`, an abstract class with
 common logic for neuron simulation. The functions :code:`forward(self, x: torch.Tensor)` (computes effects of input
 data on neuron population; e.g., voltage changes, spike occurrences, etc.), :code:`reset_state_variables(self)` (resets neuron state
-variables to default values), and :code:`_compute_decays(self)` must be implemented, as they are included as abstract
-functions of :py:class:`bindsnet.network.nodes.Nodes`.
+variables to default values), and :code:`compute_decays(self, dt)` (computes what depends on the time step) are the ones to
+write. Each should also call the function of the same name in :py:class:`bindsnet.network.nodes.Nodes`, which takes care of
+the spikes and their traces.
 
 Creating and adding connections
 *******************************
@@ -179,6 +180,7 @@ A connection knows its two layers, so their names can be left out. This builds t
 
 .. code-block:: python
 
+    network = Network()
     source_layer = network.add_layer(Input(n=100), name="A")
     target_layer = network.add_layer(LIFNodes(n=1000), name="B")
     connection = network.add_connection(MCC_Connection(source_layer, target_layer))
@@ -253,6 +255,15 @@ Example 2: A different value for each sample, with the batch dimension first:
 A sparse Probability feature draws separately for each sample, so give it the batch_size parameter.
 
 A learning rule changes only the values that are stored: a synapse that is missing at the start stays missing.
+
+.. _sparse_memory:
+
+Between layers with up to 2\ :sup:`28` pairs of neurons (16,384 by 16,384), a sparse weight saves memory before and after
+a run, but not during it: while the network runs, the connection keeps the full matrix, because that is several times
+faster. On a GPU, 12,000 by 12,000 neurons with 1% of the weights stored needed up to 597 MB, about as much as dense
+weights (558 MB), and the older :code:`SparseConnection` 116 MB; with :code:`PostPre` the older class needed as much, too.
+Between larger layers the matrix always stays sparse, and what would need the full one, such as a learning rate for
+every pair of neurons, raises an error.
 
 Note that subtraction and addition operations for sparse tensors are 90 times slower than those for dense tensors (tested on RTX 3060)
 
@@ -360,7 +371,7 @@ For example, spikes can be stored efficiently using a sparse monitor:
 Performance Considerations:
 
 
-While sparse tensors reduce memory usage when the percentage of non-zero values is below 4% (see table below),
+While sparse tensors reduce the memory for recorded spikes when the percentage of non-zero values is below 4% (see table below),
 there is a trade-off in computational speed. Benchmarks on an RTX 3070 GPU show:
 
 * Sparse runtime: 1.2 seconds

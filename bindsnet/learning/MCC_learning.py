@@ -271,7 +271,8 @@ class MCC_LearningRule(ABC):
                 "nu takes one learning rate, or a pair for pre- and post-synaptic "
                 f"events, not {len(pair)}"
             )
-        if not all(n.to_dense().isfinite().all() for n in pair):
+        numbers = (n.coalesce().values() if n.is_sparse else n for n in pair)
+        if not all(n.isfinite().all() for n in numbers):
             raise ValueError("nu takes finite learning rates")
         if all(n.numel() == 1 for n in pair):
             return torch.tensor([float(n) for n in pair], dtype=torch.float)
@@ -286,6 +287,15 @@ class MCC_LearningRule(ABC):
                     f"shape {tuple(shape)}: give one per weight, with 1 for a dimension "
                     "that shares its rates"
                 )
+        sizes = zip(*(n.shape for n in pair if n.numel() > 1))
+        too_many = self.connection.topology._large and all(max(s) > 1 for s in sizes)
+        if too_many and self.feature.value.is_sparse:
+            raise ValueError(
+                f"feature {self.feature.name!r}: a learning rate for every pair of "
+                f"{shape[0]} and {shape[1]} neurons is too much for a sparse weight. "
+                "Give one per source neuron, [source, 1], or one per target neuron, "
+                "[1, target]"
+            )
         pair = [n.to_dense().to(device, torch.float) for n in pair]
         pair = [n.reshape([1] * len(shape)) if n.numel() == 1 else n for n in pair]
         return torch.stack(torch.broadcast_tensors(*pair))
@@ -486,8 +496,10 @@ class MCC_LearningRule(ABC):
         dtype, grad = w.dtype, torch.is_grad_enabled()
         for x in (w, *others):
             kind = getattr(x, "dtype", dtype)
-            if kind is not dtype and torch.promote_types(kind, dtype) != dtype:
-                return False
+            # A number of NumPy has a type too, but counts as one of Python.
+            if kind is not dtype and isinstance(kind, torch.dtype):
+                if torch.promote_types(kind, dtype) != dtype:
+                    return False
             if grad and getattr(x, "requires_grad", False):
                 return False
         return True
@@ -1054,8 +1066,21 @@ def _read_reward(rule, kwargs: dict, samples: int):
             "Network.run(..., reward=...)"
         )
     reward = kwargs["reward"]
+    if isinstance(reward, np.ndarray) and reward.dtype.kind in "biuf":
+        # Always a copy: torch warns if it shares an array that cannot be written to.
+        reward = (
+            reward.item()
+            if reward.size == 1
+            else torch.tensor(
+                reward,
+                dtype=torch.get_default_dtype(),
+                device=rule.feature_value.device,
+            )
+        )
     if not isinstance(reward, (float, int, torch.Tensor, Number)):
-        raise TypeError(f"reward takes a number or a tensor, not {reward!r:.60}")
+        raise TypeError(
+            f"reward takes a number, a tensor or an array, not {reward!r:.60}"
+        )
     return _fit_reward(reward, rule.connection.topology, rule.feature.stored, samples)
 
 
@@ -1212,8 +1237,8 @@ class MSTDP(MCC_LearningRule):
 
         Keyword arguments:
 
-        :param Union[float, torch.Tensor] reward: Reward signal from reinforcement
-            learning task.
+        :param Union[float, torch.Tensor, np.ndarray] reward: Reward signal from
+            reinforcement learning task.
             A per-sample reward has shape ``[batch, 1, 1]``. Any other tensor
             broadcasts to ``[batch, *weights]``: ``[target.n]`` rewards each target
             neuron by itself.
@@ -1222,15 +1247,15 @@ class MSTDP(MCC_LearningRule):
         """
         c, f = self.connection, self.feature
         s_pre, s_post = c.pre("s"), c.post("s")
-        reward = _read_reward(self, kwargs, len(s_pre))
+        reward = _read_reward(self, kwargs, s_pre.size(0))
         _update_decays(self)
         past = self._prev_source_s
-        if past is not None and len(past) != len(s_pre):  # another batch size
+        if past is not None and past.size(0) != s_pre.size(0):  # another batch size
             self.p_plus = self.p_minus = None
             self._prev_source_s = self._prev_target_s = None
-        if self.p_plus is None or len(self.p_plus) != len(s_pre):
+        if self.p_plus is None or self.p_plus.size(0) != s_pre.size(0):
             self.p_plus = torch.zeros_like(s_pre)
-        if self.p_minus is None or len(self.p_minus) != len(s_post):
+        if self.p_minus is None or self.p_minus.size(0) != s_post.size(0):
             self.p_minus = torch.zeros_like(s_post)
         if self.zero_lag:
             self._remember(s_pre, s_post, kwargs)
@@ -1348,8 +1373,8 @@ class MSTDPET(MCC_LearningRule):
 
         Keyword arguments:
 
-        :param Union[float, torch.Tensor] reward: Reward signal from reinforcement
-            learning task.
+        :param Union[float, torch.Tensor, np.ndarray] reward: Reward signal from
+            reinforcement learning task.
             A per-sample reward has shape ``[batch, 1, 1]``. Any other tensor
             broadcasts to ``[batch, *weights]``: ``[target.n]`` rewards each target
             neuron by itself.
@@ -1561,8 +1586,8 @@ class Rmax(MCC_LearningRule):
 
         Keyword arguments:
 
-        :param Union[float, torch.Tensor] reward: Reward signal from reinforcement
-            learning task.
+        :param Union[float, torch.Tensor, np.ndarray] reward: Reward signal from
+            reinforcement learning task.
             A per-sample reward has shape ``[batch, 1, 1]``. Any other tensor
             broadcasts to ``[batch, *weights]``: ``[target.n]`` rewards each target
             neuron by itself.

@@ -16,13 +16,11 @@ the data it needs (declared in [DATA.md](DATA.md)).
 > reproduced with the release it was produced on; please name that release in the
 > publication, ideally by its version DOI (see "Citing the software" in the README).
 
-> **Input spikes since 0.4.0.** The numbers below were measured with the input trains of
-> the versions before 0.4.0, which were more regular than a Poisson process. The scripts
-> now draw a Poisson process, so the same commands give other numbers. For the old trains,
-> add `true_poisson=False` to each `PoissonEncoder(...)` or `poisson(...)` in the script.
-> For the batched ETH MNIST row, seeds 0 to 4 on an A100 GPU gave the same mean test
-> accuracy with both: all-activity 0.816 and 0.816, proportion-weighting 0.827 (old) and
-> 0.826 (new). The other rows have not been measured again.
+> **Input spikes since 0.4.0.** The accuracies and rewards below were measured with the
+> input spikes of 0.4.0, a Poisson process. Versions before it drew more regular trains.
+> For those, add `true_poisson=False` to each `PoissonEncoder(...)` or `poisson(...)` in
+> the script: the same commands then give the numbers of 0.3.5 to the last digit (checked
+> in all 25 runs). [Old and new input spikes](#old-and-new-input-spikes) compares both.
 
 ## Model → code → command map
 
@@ -33,24 +31,27 @@ GPU runs follow different learning trajectories (see [Determinism](#determinism)
 
 | Claim / source | Model class | Script | Command | Seed | Measured output | Data |
 |----------------|-------------|--------|---------|------|-----------------|------|
-| Diehl & Cook 2015 MNIST replication (DOI `10.3389/fncom.2015.00099`) | `DiehlAndCook2015` | `examples/mnist/eth_mnist.py` | `CUDA_VISIBLE_DEVICES= python eth_mnist.py --n_neurons 100 --n_epochs 1 --time 250 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.75**, proportion-weighting **0.76**. 2.06 h. | MNIST |
-| Batched ETH MNIST | `DiehlAndCook2015` | `examples/mnist/batch_eth_mnist.py` | `python batch_eth_mnist.py --n_neurons 100 --batch_size 32 --time 100 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | GPU (RTX 2070). Test accuracy: all-activity **0.81**, proportion-weighting **0.83**. 7.6 min. | MNIST |
-| Supervised MNIST (label-clamped) | `DiehlAndCook2015` | `examples/mnist/supervised_mnist.py` | `CUDA_VISIBLE_DEVICES= python supervised_mnist.py --n_neurons 100 --time 250 --intensity 32 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.64**, proportion-weighting **0.64**. 2.06 h. | MNIST |
-| Convolutional SNN on MNIST | (in-script conv network) | `examples/mnist/conv_mnist.py` | `CUDA_VISIBLE_DEVICES= python conv_mnist.py --time 50 --batch_size 1 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.12**, proportion-weighting **0.14**. It learns early (0.27 / 0.28 after 1,000 images) and then declines; see [conv_mnist over training](#conv_mnist-over-training). 1.58 h. | MNIST |
-| Reservoir / liquid-state MNIST | (in-script reservoir) | `examples/mnist/reservoir.py` | `python reservoir.py --n_neurons 500 --n_epochs 100 --time 250 --seed 0` | `--seed 0` | CPU. Readout accuracy on 500 held-out test images: **53.00 %** (trained on 500 images, the script's default `--examples`). 5.8 min. | MNIST |
+| Diehl & Cook 2015 MNIST replication (DOI `10.3389/fncom.2015.00099`) | `DiehlAndCook2015` | `examples/mnist/eth_mnist.py` | `CUDA_VISIBLE_DEVICES= python eth_mnist.py --n_neurons 100 --n_epochs 1 --time 250 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.79**, proportion-weighting **0.79**. 46 min. | MNIST |
+| Batched ETH MNIST | `DiehlAndCook2015` | `examples/mnist/batch_eth_mnist.py` | `python batch_eth_mnist.py --n_neurons 100 --batch_size 32 --time 100 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | GPU (A100). Test accuracy: all-activity **0.81**, proportion-weighting **0.82**. 1.8 min. | MNIST |
+| Supervised MNIST (label-clamped) | `DiehlAndCook2015` | `examples/mnist/supervised_mnist.py` | `CUDA_VISIBLE_DEVICES= python supervised_mnist.py --n_neurons 100 --time 250 --intensity 32 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.62**, proportion-weighting **0.62**. 44 min. | MNIST |
+| Convolutional SNN on MNIST | (in-script conv network) | `examples/mnist/conv_mnist.py` | `CUDA_VISIBLE_DEVICES= python conv_mnist.py --time 50 --batch_size 1 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.18**, proportion-weighting **0.18**. It learns early and then declines; see [conv_mnist over training](#conv_mnist-over-training). 13 min. | MNIST |
+| Reservoir / liquid-state MNIST | (in-script reservoir) | `examples/mnist/reservoir.py` | `python reservoir.py --n_neurons 500 --n_epochs 100 --time 250 --seed 0` | `--seed 0` | CPU. Readout accuracy on 500 held-out test images: **56.00 %** (trained on 500 images, the script's default `--examples`). 3.8 min. | MNIST |
 | Scaling benchmark (Hazan et al. 2018, DOI `10.3389/fninf.2018.00089`) | `Input` + `LIFNodes` via `MCC_Connection` | `examples/benchmark/bindsnet_scaling.py`, `examples/benchmark/benchmark.py` | `python examples/benchmark/bindsnet_scaling.py --csv bindsnet_scaling.csv` | `--seed 0` | Simulation time for 1,000 ms; see [Scaling benchmark](#scaling-benchmark). | synthetic Poisson drive (DATA.md) |
-| Atari Breakout (ANN→SNN demo) | trained ANN + SNN pipeline | `examples/breakout/play_breakout_from_ANN.py` | `cd examples/breakout && python play_breakout_from_ANN.py` | `@@seed 42` (default) | GPU (RTX 2070). Reward per episode over the default 10 episodes: 5, 5, 9, 5, 5, 4, 5, 6, 4, 6 (mean **5.4**), identical in two runs. 73 min (the two runs ran at the same time). Writes `play-breakout_results.csv` in the working directory. | Atari Breakout (DATA.md) |
+| Atari Breakout (ANN→SNN demo) | trained ANN + SNN pipeline | `examples/breakout/play_breakout_from_ANN.py` | `cd examples/breakout && python play_breakout_from_ANN.py` | `@@seed 42` (default) | GPU (A100). Reward per episode over the default 10 episodes: 5, 4, 3, 4, 5, 4, 4, 5, 3, 3 (mean **4.0**). Writes `play-breakout_results.csv` in the working directory. | Atari Breakout (DATA.md) |
 
-Times are wall-clock times for training plus testing. The four CPU runs and the GPU run
-ran at the same time, each pinned to its own 12 CPU cores; a run with the machine to
-itself can be faster.
+Times are wall-clock times for training plus testing, the mean over the seeds. Each CPU run
+had one core.
 
 ## Measurement setup
 
-- Commit `f392a65` (`git worktree` of the branch, so no uncommitted change was used).
-- AMD Ryzen Threadripper 2990WX (32 cores), NVIDIA GeForce RTX 2070 (driver 615.71.09).
-- Python 3.11.9, PyTorch 2.14.0 (CUDA 13.0 build), the dependency versions in
-  `poetry.lock`.
+- The accuracies and rewards in the table: the code of 0.4.0 before its release, 2026-12,
+  one core of an Intel Xeon Gold 6438M for each CPU run, an NVIDIA A100 for the GPU runs,
+  PyTorch 2.14.1 (CUDA 12.6 build).
+- The scaling benchmark and the notes below, unless they say otherwise: commit `f392a65`,
+  AMD Ryzen Threadripper 2990WX (32 cores), NVIDIA GeForce RTX 2070 (driver 615.71.09),
+  Python 3.11.9, PyTorch 2.14.0 (CUDA 13.0 build), the dependency versions in
+  `poetry.lock`. On this machine `eth_mnist.py` gave 0.75 / 0.76 with the old input
+  spikes, where the Xeon gave 0.77 / 0.78 with the same code and seed.
 - MNIST as downloaded by torchvision.
 
 ## Notes
@@ -80,6 +81,25 @@ itself can be faster.
 - `test/repro/test_smoke_repro.py` runs a tiny network end-to-end on CPU and asserts an
   exact pre-measured output in CI. `test/repro/test_packaging_consistency.py` checks
   that every example with `--seed` seeds torch unconditionally.
+
+### Old and new input spikes
+The commands of the table with more seeds: all-activity accuracy (the reservoir: readout
+accuracy; Breakout: reward per episode), mean over the seeds and lowest to highest. Each
+seed ran with both kinds of spikes on the same machine.
+
+| Script | Seeds | Poisson process (0.4.0) | Old trains (`true_poisson=False`) |
+|--------|-------|-------------------------|-----------------------------------|
+| `eth_mnist.py` | 0 to 2 | 0.788 (0.782 to 0.796) | 0.780 (0.769 to 0.798) |
+| `batch_eth_mnist.py` | 0 to 2 | 0.809 (0.800 to 0.817) | 0.814 (0.809 to 0.818) |
+| `supervised_mnist.py` | 0 to 9 | 0.597 (0.558 to 0.624) | 0.614 (0.572 to 0.643) |
+| `conv_mnist.py` | 0 to 2 | 0.160 (0.147 to 0.175) | 0.150 (0.124 to 0.186) |
+| `reservoir.py` | 0 to 2 | 0.551 (0.506 to 0.586) | 0.557 (0.530 to 0.574) |
+| `play_breakout_from_ANN.py` | 42 to 44 | 4.6 (4.0 to 5.2) | 5.2 (5.0 to 5.4) |
+
+`supervised_mnist.py` loses 0.017 with a Poisson process, on every one of the ten seeds
+(95% interval of the mean 0.013 to 0.021). For the others three seeds do not show a
+difference: it is smaller than the spread between seeds, or, for Breakout, not clear from
+30 episodes (-0.6, 95% interval -1.25 to +0.05).
 
 ### Scaling benchmark
 The README and the 2018 paper describe: n Poisson inputs with rates from U(0, 100) Hz,
@@ -126,7 +146,7 @@ across simulators was outside its scope. Full results:
 
 ### conv_mnist over training
 Same command with different training lengths (CPU, seed 0, 1,000 test images unless
-noted):
+noted), measured with the input spikes of the versions before 0.4.0:
 
 | Training images | All-activity | Proportion-weighting |
 |-----------------|--------------|----------------------|

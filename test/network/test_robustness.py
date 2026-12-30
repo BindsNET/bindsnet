@@ -4,6 +4,8 @@ error that names the mistake, and nothing half done after a refusal.
 Each test failed on the code before the repair it belongs to.
 """
 
+import copy
+import gc
 import io
 import math
 import re
@@ -144,6 +146,100 @@ def test_a_feature_learns_in_one_connection():
         _connect(fixed, layers=_layers(N_IN, 1))
 
 
+def _adaptation():
+    ann = [torch.ones(3, 2), torch.ones(1, 3)]  # it decides after every second step
+    return tf.AdaptationBaseSynapsHistory("w", FULL - 0.5, ann_values=ann)
+
+
+CHANGE_THEMSELVES = {
+    "weight": ("decays", lambda: tf.Weight("w", FULL.clone(), decay=0.1)),
+    "probability": ("decays", lambda: tf.Probability("w", FULL.clone(), decay=0.1)),
+    "adaptation": ("adapts", _adaptation),
+}
+
+
+@pytest.mark.parametrize("kind", CHANGE_THEMSELVES)
+def test_a_feature_that_changes_without_a_rule_has_one_place(kind):
+    """In two places it would do so twice per step: ``decay=0.1`` left 0.81 of a value,
+    not 0.90, without a message.
+
+    Caught: only a learning rule counted, in another connection and in one pipeline; the
+    adaptation features left out.
+    """
+    how, make = CHANGE_THEMSELVES[kind]
+    feature = make()
+    conn = _connect(feature)
+    with pytest.raises(ValueError, match=f"'w' {how} in another connection already"):
+        _connect(feature)
+    twice = f"'w' {how}, and is in a pipeline twice"
+    with pytest.raises(ValueError, match=twice):
+        conn.append_pipeline(feature)
+    assert conn.pipeline == [feature]
+    with pytest.raises(ValueError, match=twice):
+        _connect(*[make()] * 2)
+
+
+@pytest.mark.parametrize("kind", ["rule", "decay"])
+def test_an_updating_entry_has_one_place(kind):
+    """Its parent changed twice per step. With a parent that never changes it may stand
+    anywhere, and does nothing.
+
+    Caught: no check of the sub-feature; it refused for every parent.
+    """
+    options = PAIR if kind == "rule" else {"decay": 0.1}
+    weight = tf.Weight("w", FULL.clone(), **options)
+    entry = tf.Updating("u", weight)
+    with pytest.raises(ValueError, match="'u' updates 'w', and is in a pipeline twice"):
+        _connect(weight, entry, entry)
+    _connect(weight, entry)
+    fixed = tf.Weight("w", FULL.clone())
+    entry = tf.Updating("u", fixed)
+    _run(_in_network(_connect(entry, fixed, entry)))
+    assert torch.equal(fixed.value, FULL)
+
+
+@pytest.mark.parametrize("how", ["taken out", "copied", "deleted"])
+def test_a_feature_that_decays_can_move(how):
+    """To another connection, once the first one no longer uses it. There it decays once
+    per step, and has its one place again.
+
+    Caught: refused as soon as it once had a connection; only the first connection
+    asked, so that the move left it free for a third.
+    """
+    weight = tf.Weight("w", FULL.clone(), decay=0.5)
+    first = _connect(weight)
+    if how == "taken out":
+        first.remove_pipeline(weight)
+    elif how == "copied":
+        weight = copy.deepcopy(weight)
+    else:
+        del first
+        gc.collect()
+    net = _in_network(_connect(weight))
+    _run(net, steps=1)
+    torch.testing.assert_close(weight.value.data, FULL * 0.5)
+    with pytest.raises(ValueError, match="decays in another connection"):
+        _connect(weight)
+
+
+def test_features_that_may_have_two_places():
+    """What a step leaves alone, and a normalization, which finds its work done.
+
+    Caught: a feature with ``norm`` refused too.
+    """
+    norm, chance = tf.Weight("w", FULL.clone(), norm=2.0), tf.Probability("p", 0.5)
+    again = tf.Normalization("n", norm)
+    source, net = Input(N_IN), Network()
+    net.add_layer(source, "a")
+    for name in "bc":
+        target = net.add_layer(LIFNodes(N_OUT), name)
+        conn = _connect(norm, again, chance, again, layers=(source, target))
+        net.add_connection(conn, "a", name)
+    net.run({"a": _spikes(5)}, time=5)
+    torch.testing.assert_close(norm.value.sum(0), torch.full((N_OUT,), 2.0))
+    assert chance.value.eq(0.5).all()
+
+
 def test_a_feature_taken_out_can_be_put_back():
     weight, half = tf.Weight("w", _uniform(N_IN, N_OUT), **PAIR), tf.Intensity("w", 0.5)
     conn = _connect(weight, half)
@@ -266,6 +362,18 @@ REFUSED = {
     "reward left out, MSTDPET": (lambda: _in_run(M.MSTDPET), "learns from a reward"),
     "reward text": (lambda: _in_run(M.MSTDP, reward="1"), "reward takes"),
     "reward None": (lambda: _in_run(M.MSTDPET, reward=None), "reward takes"),
+    "reward text in an array": (
+        lambda: _in_run(M.MSTDP, reward=np.array("1")),
+        "reward takes",
+    ),
+    "reward array of text": (
+        lambda: _in_run(M.MSTDP, reward=np.array(["1", "2"])),
+        "reward takes",
+    ),
+    "reward array size": (
+        lambda: _in_run(M.MSTDP, reward=np.ones(9)),
+        r"reward of shape \(9,\)",
+    ),
     "mask of numbers": (lambda: _masked(torch.ones(N_IN, N_OUT)), "mask takes"),
     "mask size": (lambda: _masked(torch.ones(9, 9).bool()), "mask of shape"),
     "mask size, sparse": (
@@ -405,6 +513,87 @@ def test_a_failed_step_keeps_the_signs():
     with pytest.raises(RuntimeError, match="wrong"):
         _run(net)
     assert torch.equal(conn.w, before)
+
+
+READ_ONLY = np.linspace(-1, 1, 3).reshape(3, 1, 1)
+READ_ONLY.flags.writeable = False
+REWARDS = {
+    "a number": np.array(0.7),
+    "a whole number": np.array(2),
+    "one number in a list": np.array([0.7]),
+    "one per sample": np.linspace(-1, 1, 3).reshape(3, 1, 1),
+    "one per sample, float32": np.array([[[0.5]], [[-1.0]], [[2.0]]], np.float32),
+    "one per sample, read only": READ_ONLY,
+    "one per target": np.arange(N_OUT) - 1.3,
+}
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("rule", [M.MSTDP, M.MSTDPET, M.Rmax])
+@pytest.mark.parametrize("form", REWARDS)
+def test_a_reward_as_a_numpy_array(form, rule, sparse):
+    """As a game environment returns it: the weights are those of the same numbers in a
+    tensor of torch's default type, or, for one number, of the number.
+
+    Caught: the array refused; its float64 numbers used as they are, which changes the
+    last digits; a warning for an array that cannot be written to.
+    """
+    given, weights = REWARDS[form], []
+    same = given.item() if given.size == 1 else torch.tensor(given.tolist())
+    for reward in (given, same):
+        source = Input(N_IN, traces=True, traces_additive=True)
+        target = SRM0Nodes(N_OUT, tc_decay=20.0)
+        if rule is not M.Rmax:
+            target = LIFNodes(N_OUT, traces=True, thresh=-60.0)
+        w = tf.Weight(
+            "w", FULL.clone(), sparse=sparse, learning_rule=rule, nu=(0.1, 0.1)
+        )
+        net = _in_network(_connect(w, layers=(source, target)))
+        torch.manual_seed(0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _run(net, batch=3, reward=reward)
+        weights.append(net.connections["a", "b"].w.to_dense())
+    assert torch.equal(*weights)
+    assert not torch.equal(weights[0], FULL)
+
+
+LIMIT_RULES = [M.PostPre, M.Hebbian, M.MSTDP, M.WeightDependentPostPre, M.DiehlAndCook]
+
+
+@pytest.mark.parametrize("how", ["range", "wmax"])
+@pytest.mark.parametrize(
+    "kind", [np.float64, np.float32, np.float16, np.int64, np.array]
+)
+@pytest.mark.parametrize("rule", LIMIT_RULES)
+def test_a_limit_as_a_numpy_number(rule, kind, how):
+    """As ``x.max()`` of an array returns it, or in an array of its own: the weights are
+    those of the same number of Python, also where they are large enough for kept memory.
+
+    Caught: the type of the number read as one of torch, and the array stored as it is,
+    which are errors; the limit left out.
+    """
+    n, m = 200, 180
+    weights = []
+    for low, high in ((kind(0), kind(1)), (0.0, 1.0)):
+        layers = _layers(n, m)
+        w = tf.Weight(
+            "w",
+            _uniform(n, m) * 0.2 + 0.8,
+            range=[low, high] if how == "range" else [0.0, 5.0],
+            learning_rule=rule,
+            nu=(0.01, 0.1),
+        )
+        conn = _connect(w, layers=layers)
+        assert conn.update_rule._large_dense(conn.w)
+        if how == "wmax":
+            conn.wmin, conn.wmax = low, high
+        spikes = _uniform(10, 1, n, seed=1) < 0.5
+        _in_network(conn).run({"a": spikes}, time=10, reward=1.0)
+        weights.append(conn.w.clone())
+    assert torch.equal(*weights)
+    assert weights[0].max() <= 1
+    assert not torch.equal(weights[0], _uniform(n, m) * 0.2 + 0.8)
 
 
 def test_a_step_without_its_reward_changes_nothing():

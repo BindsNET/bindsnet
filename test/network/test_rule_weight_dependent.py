@@ -891,6 +891,8 @@ def _compare(name, w_atol=0.0, v_atol=0.0, device="cpu", **kw):
     start = [net.connections[("in", "out")].w.to_dense().clone() for net in nets]
     assert torch.equal(*start)
     runs = [_run(net, device) for net in nets]
+    if name == "sparse" and torch.__version__ >= (2, 16):
+        v_atol = max(v_atol, 2e-5)  # as in ``test_mcc_equivalence.py``
     for i, ((s0, v0, w0), (s1, v1, w1)) in enumerate(zip(*runs, strict=True)):
         assert s0.any()
         assert torch.equal(s0, s1), f"spikes differ in chunk {i}"

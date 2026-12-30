@@ -417,6 +417,7 @@ def plot_local_connection_2d_weights(
     """
     Plot the weights of a dense connection with `locally connected
     structure <http://yann.lecun.com/exdb/publis/pdf/gregor-nips-11.pdf>`_.
+
     :param lc: A ``LocalConnection2D``, or the connection that ``MCC_LocalConnection2D``
         returns.
     :param input_channel: The input channel to plot its corresponding weights, default is the first channel

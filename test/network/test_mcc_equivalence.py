@@ -179,6 +179,10 @@ def _run(built, rule, x, dt, reference=True, device="cpu", as_reward=float):
 # On a torch without Intel's maths library, voltages near -60 behind sparse weights
 # differed from the old class by up to 7.7e-6 (measured on emulated ARM).
 ROUNDING = 0.0 if torch.backends.mkl.is_available() else 2e-5
+# Torch 2.16 has a newer version of that library, which rounds a product with a full
+# matrix (the new class) differently, but not one with a sparse matrix (the old class):
+# voltages differed by up to 7.7e-6.
+SPARSE_ROUNDING = 2e-5 if torch.__version__ >= (2, 16) else 0.0
 
 
 def _assert_same(a, b, w_atol=0.0, v_atol=0.0):
@@ -212,6 +216,8 @@ def _compare(
     build = build or _new
     twin = build(kind, rule, w0, low, dt, twin_kw=twin_kw, batch=batch, **kw)
     new = _run(twin, rule, x, dt, reference=False, **how)
+    if kind == "sparse":
+        v_atol = max(v_atol, SPARSE_ROUNDING)
     _assert_same(old, new, w_atol, v_atol)
 
 
