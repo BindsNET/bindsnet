@@ -23,12 +23,26 @@ the library provides.
 - **Used in:** `examples/mnist/*.py`
   (e.g. `eth_mnist.py`, `batch_eth_mnist.py`, `supervised_mnist.py`, `conv_mnist.py`,
   `reservoir.py`, `MCC_reservoir.py`, `conv1d_MNIST.py`, `conv3d_MNIST.py`,
-  `loc1d_mnist.py`, `loc2d_mnist.py`, `loc3d_mnist.py`, `SOM_LM-SNNs.py`).
+  `loc1d_mnist.py`, `loc2d_mnist.py`, `loc3d_mnist.py`, `SOM_LM-SNNs.py`) and
+  `examples/delay_lines/delay_lines.py`.
 - **Preprocessing → spikes:** `transforms.ToTensor()` then scaling by `--intensity`
   (default 128 in `eth_mnist.py`), then rate coding via
   `bindsnet.encoding.PoissonEncoder(time, dt)` — pixel intensities become the rates (Hz)
   of Poisson spike trains over `time` ms at step `dt`. Before 0.4.0 the trains were more
   regular than a Poisson process (`true_poisson=False` in `bindsnet.encoding.poisson`).
+
+### Spiking Heidelberg Digits (SHD)
+- **Loader:** `from bindsnet.datasets import SHD` (`bindsnet/datasets/shd.py`); it needs
+  `h5py`.
+- **Upstream source:** https://zenkelab.org/datasets/shd/ (Cramer et al. 2020, DOI
+  `10.1109/TNNLS.2020.3044364`).
+- **Version/snapshot:** the two zip files are checked against their MD5 sums.
+- **Obtained by:** automatic download on first run (169 MB for both parts).
+- **License:** CC BY 4.0 (verify upstream).
+- **Used in:** `examples/delay_lines/delay_lines.py`.
+- **Preprocessing → spikes:** the data are spikes already, on 700 channels. The example
+  puts them on steps of 1 ms, cuts the silence at the end and, for its own network, joins
+  ten neighbouring channels into one.
 
 ### Atari — Breakout (and Space Invaders)
 - **Loader:** `bindsnet.environment.GymEnvironment("BreakoutDeterministic-v4")`

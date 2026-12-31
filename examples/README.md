@@ -174,3 +174,20 @@ parameters|default|description
 ## Short-term plasticity example
 */examples/short_term/*  
 ```python response_against_rate.py```: the steady response of a synapse that tires and of one that strengthens for a short time, against the rate of regular spikes, beside the values of the equations (Tsodyks, Pawelzik & Markram 1998, https://doi.org/10.1162/089976698300017502). It runs in a few seconds. `--plot figure.png` draws the two curves.
+
+***
+## Delay lines example
+*/examples/delay_lines/*  
+```python delay_lines.py --data shd``` (spoken digits, needs ```pip install h5py```) or ```--data mnist``` (handwritten digits): two networks whose wiring does much of the work. The spoken digits reach a random network eight times, each copy 30 ms later, and only small groups of neurons compete; nothing learns. On the handwritten digits 25 groups each see one patch of the image and learn. Beside each stand the same network with learning switched, the usual network of Diehl & Cook (2015) and a classifier on the spike counts of the input, read by a linear classifier and, where there are neurons, by their vote. Explanation and results: [the guide](../docs/source/guide/guide_delay_lines.rst).
+
+parameters|default|description
+-|:-:|-
+--data |shd| spoken digits (shd) or handwritten digits (mnist)
+--data_path |data/SHD or data/MNIST| folder of the data
+--seed |0| seed of the wiring, of the choice of examples and of the spikes of the images
+--n_train |3000| number of training examples
+--n_adapt |300| how many of them the thresholds adapt to after the learning
+--n_test |all| number of test examples
+--rows |all| only these networks, for example `--rows example counts`
+--threads |1| number of CPU threads
+--out |None| also write the results into this JSON file

@@ -104,7 +104,7 @@ class Speech:
     n_inputs, n_classes = 700, 20
 
     def __init__(self, path, train, seed):
-        self.data = SHD(str(path), train=train, dt=DT)
+        self.data = SHD(str(path), train=train, download=True, dt=DT)
         self.labels = self.data.labels
 
     def __getitem__(self, i):

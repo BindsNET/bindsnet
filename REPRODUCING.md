@@ -8,7 +8,8 @@ the data it needs (declared in [DATA.md](DATA.md)).
 > produced by the command next to it, at commit `f392a65`, on the machine described
 > under [Measurement setup](#measurement-setup). The runs are short (one pass over
 > 20,000 training images, 100 neurons), so they serve as reference points for checking
-> a reproduction; Diehl & Cook (2015) report up to 95% with 6,400 neurons.
+> a reproduction; Diehl & Cook (2015) report up to 95% with 6,400 neurons. The two rows on
+> delay lines were measured later, with other sizes: see [Delay lines](#delay-lines).
 
 > **Which release.** Each BindsNET release is an archived snapshot. BindsNET is a
 > research package that keeps gaining features and fixes, and results can also depend
@@ -24,7 +25,8 @@ the data it needs (declared in [DATA.md](DATA.md)).
 
 ## Model → code → command map
 
-Run the MNIST commands from `examples/mnist/` (the scripts read and download MNIST at
+Run the MNIST commands from `examples/mnist/`, except the one of
+[Delay lines](#delay-lines), which runs from the root of the repository (the scripts read and download MNIST at
 `../../data/MNIST`). `CUDA_VISIBLE_DEVICES=` runs the script on the CPU; leave it out
 to use a GPU. Runs with the same seed on the same device repeat exactly, and CPU and
 GPU runs follow different learning trajectories (see [Determinism](#determinism)).
@@ -37,6 +39,8 @@ GPU runs follow different learning trajectories (see [Determinism](#determinism)
 | Convolutional SNN on MNIST | (in-script conv network) | `examples/mnist/conv_mnist.py` | `CUDA_VISIBLE_DEVICES= python conv_mnist.py --time 50 --batch_size 1 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.18**, proportion-weighting **0.18**. It learns early and then declines; see [conv_mnist over training](#conv_mnist-over-training). 13 min. | MNIST |
 | Reservoir / liquid-state MNIST | (in-script reservoir) | `examples/mnist/reservoir.py` | `python reservoir.py --n_neurons 500 --n_epochs 100 --time 250 --seed 0` | `--seed 0` | CPU. Readout accuracy on 500 held-out test images: **56.00 %** (trained on 500 images, the script's default `--examples`). 3.8 min. | MNIST |
 | Scaling benchmark (Hazan et al. 2018, DOI `10.3389/fninf.2018.00089`) | `Input` + `LIFNodes` via `MCC_Connection` | `examples/benchmark/bindsnet_scaling.py`, `examples/benchmark/benchmark.py` | `python examples/benchmark/bindsnet_scaling.py --csv bindsnet_scaling.csv` | `--seed 0` | Simulation time for 1,000 ms; see [Scaling benchmark](#scaling-benchmark). | synthetic Poisson drive (DATA.md) |
+| Delay lines, small groups and two readouts, spoken digits | (in-script network) | `examples/delay_lines/delay_lines.py` | `python examples/delay_lines/delay_lines.py --data shd --seed 20 --rows example` | `--seed 20` to `39` | CPU. Test accuracy, mean of 20 seeds: linear readout **0.831**, vote **0.280**. 5 min. All rows: [Delay lines](#delay-lines). | SHD (DATA.md) |
+| The same on handwritten digits | (in-script network) | `examples/delay_lines/delay_lines.py` | `python examples/delay_lines/delay_lines.py --data mnist --seed 20 --rows example` | `--seed 20` to `39` | CPU. Test accuracy, mean of 20 seeds: linear readout **0.922**, vote **0.733**. 11 min. | MNIST |
 | Atari Breakout (ANN→SNN demo) | trained ANN + SNN pipeline | `examples/breakout/play_breakout_from_ANN.py` | `cd examples/breakout && python play_breakout_from_ANN.py` | `@@seed 42` (default) | GPU (A100). Reward per episode over the default 10 episodes: 5, 4, 3, 4, 5, 4, 4, 5, 3, 3 (mean **4.0**). Writes `play-breakout_results.csv` in the working directory. | Atari Breakout (DATA.md) |
 
 Times are wall-clock times for training plus testing, the mean over the seeds. Each CPU run
@@ -217,6 +221,29 @@ tried, so a wider search may find better ones. Hazan et al. (2018), Table II, re
 for a fixed inhibition and 0.811 for one with two levels, and give no number for the growing
 schedule. With conductances a digit is shown about five times, and the training took four to
 six times as long.
+
+### Delay lines
+
+`examples/delay_lines/delay_lines.py`, run from the root of the repository, seeds 20 to 39,
+400 neurons, 3,000 training examples, the whole test part. Mean accuracy, and in brackets the standard
+deviation over the seeds. `--rows` takes the name of the row. Measured 2026-12 on one core of
+an Intel Xeon (Sapphire Rapids) for each run, PyTorch 2.14.1 (CUDA 12.6 build), with the first version of the example.
+
+| Data | Row | Vote | Linear readout | Minutes |
+|------|-----|------|----------------|---------|
+| `shd` | `example` (does not learn) | 0.280 (0.028) | 0.831 (0.014) | 5.3 |
+| `shd` | `example_learning` | 0.251 (0.031) | 0.812 (0.013) | 37.9 |
+| `shd` | `usual` | 0.143 (0.015) | 0.257 (0.026) | 25.2 |
+| `shd` | `usual_no_learning` | 0.115 (0.009) | 0.147 (0.013) | 3.7 |
+| `shd` | `counts` (no network) | | 0.520 (0.010) | 0.1 |
+| `mnist` | `example` (learns) | 0.733 (0.011) | 0.922 (0.004) | 10.8 |
+| `mnist` | `example_no_learning` | 0.564 (0.016) | 0.836 (0.006) | 2.4 |
+| `mnist` | `usual` | 0.785 (0.015) | 0.878 (0.007) | 10.9 |
+| `mnist` | `usual_no_learning` | 0.323 (0.011) | 0.503 (0.009) | 2.3 |
+| `mnist` | `counts` (no network) | | 0.896 (0.003) | 0.4 |
+
+What the numbers say, and what they do not, is in
+[the guide](docs/source/guide/guide_delay_lines.rst).
 
 ### Data
 All datasets and synthetic stimuli these scripts use are declared in
