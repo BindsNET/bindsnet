@@ -44,6 +44,14 @@ bindsnet.datasets.preprocess module
    :undoc-members:
    :show-inheritance:
 
+bindsnet.datasets.shd module
+----------------------------
+
+.. automodule:: bindsnet.datasets.shd
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 bindsnet.datasets.spoken\_mnist module
 --------------------------------------
 
