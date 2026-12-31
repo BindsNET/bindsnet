@@ -241,3 +241,84 @@ def test_one_input_tensor_used_twice_in_a_run(cls, shared):
         net.run(inputs=inputs, time=30)
         spikes.append(torch.stack([m.get("s") for m in net.monitors.values()]))
     assert spikes[0].any() and torch.equal(*spikes)
+
+
+class _Stops(LIFNodes):
+    """Stops a run at step ``at``, before or after its own step, as Ctrl-C would."""
+
+    at, early = None, False
+
+    def forward(self, x):
+        if self.at is not None:
+            self.at -= 1
+        if self.at == 0 and self.early:
+            raise KeyboardInterrupt
+        super().forward(x)
+        if self.at == 0:
+            raise KeyboardInterrupt
+
+
+def _stopped(early, **options):
+    # A network whose second run was stopped at its second step.
+    net = Network(dt=1.0)
+    net.add_layer(Input(n=4), "in")
+    net.add_layer(_Stops(n=3), "out")
+    w = torch.ones(4, 3)
+    net.add_connection(Connection(*net.layers.values(), w=w), "in", "out")
+    spikes = torch.zeros(3, 1, 4, dtype=torch.bool)
+    net.run({"in": spikes}, 3)
+    net.layers["out"].at, net.layers["out"].early = 2, early
+    with pytest.raises(KeyboardInterrupt):
+        net.run({"in": spikes}, 3, **options)
+    net.layers["out"].at = None
+    return net, spikes
+
+
+def test_the_input_may_be_filled_again_after_a_run_that_was_stopped():
+    """The next run delivers the spikes that the stopped one had, not the new ones.
+
+    Caught: only the end of a run lets go of the caller's tensor.
+    """
+    net, spikes = _stopped(early=False)
+    spikes.fill_(True)
+    before = net.layers["out"].v.clone()
+    net.run({"in": torch.zeros(1, 1, 4, dtype=torch.bool)}, 1)
+    assert (net.layers["out"].v <= before).all()
+
+
+@pytest.mark.parametrize("option", ["clamp", "unclamp"])
+def test_a_clamp_ends_with_a_run_that_was_stopped(option):
+    """Caught: the layer that was stopped keeps it for the first step of the next run."""
+    mask = {"out": torch.tensor([True, False, False])}
+    net, spikes = _stopped(early=True, **{option: mask})
+    net.reset_state_variables()
+    drive = torch.full((1, 1, 3), 1000.0 if option == "unclamp" else 0.0)
+    net.run({"in": spikes, "out": drive}, 1)
+    assert (net.layers["out"].s == (option == "unclamp")).all()
+
+
+class _Odd(Input):
+    """Cannot be tidied up: it holds no spikes when it stops the run."""
+
+    def forward(self, x):
+        self.s = None
+        raise ZeroDivisionError("of my own")
+
+
+def test_the_error_that_stopped_a_run_is_the_one_that_is_seen():
+    """What cannot be tidied up is told with it, and the rest is tidied up all the same.
+
+    Caught: the error of the tidying in its place; no word of it; the first failure ends
+    the tidying.
+    """
+    net, spikes = Network(dt=1.0), torch.zeros(2, 1, 4)
+    for name, layer in (("odd", _Odd(n=4)), ("in", Input(n=4)), ("out", LIFNodes(n=3))):
+        net.add_layer(layer, name)
+    net.layers["in"].s = spikes[0]
+    net.layers["out"]._clamp = torch.ones(3, dtype=torch.bool)
+    with pytest.raises(ZeroDivisionError, match="of my own") as stop:
+        net.run({"odd": spikes}, 2)
+    assert ["_Odd" in note for note in stop.value.__notes__] == [True]
+    assert net.layers["in"].s is not spikes[0] and net.layers["out"]._clamp is None
+    spikes.fill_(1)
+    assert not net.layers["in"].s.any()

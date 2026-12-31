@@ -2885,6 +2885,85 @@ def test_a_limit_written_through_data_is_seen_after_normalize():
     assert (f.bounds[1] == 0.5).all()
 
 
+class _Stop(Monitor):
+    """Stops a run after its second step, as Ctrl-C would."""
+
+    def record(self):
+        self.steps = getattr(self, "steps", 0) + 1
+        if self.steps == 2:
+            raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("reset", [False, True])
+@pytest.mark.parametrize("written", ["weight", "limit", "mask"])
+def test_a_run_after_one_that_was_stopped(written, reset):
+    """It sees what was written through ``.data``, as after a run that ended.
+
+    Caught: a stop forgets nothing of what a connection remembers; only the combined
+    weights; all but one of the three.
+    """
+    limit, mask = torch.ones(N_IN, N_OUT), _uniform(N_IN, N_OUT) < 0.3
+    more = {}
+    if written == "limit":  # with the signs held, new limits are made from them
+        more = dict(learning_rule=M.PostPre, nu=NU, enforce_polarity=True)
+    elif written == "mask":
+        more = dict(mask=mask)
+    value = _uniform(N_IN, N_OUT).masked_fill(mask, 0)
+    pipeline = [tf.Weight("w", value, range=[0.0, limit], **more)]
+    if written == "weight":  # two features: their product is kept
+        pipeline.append(tf.Intensity("i", _uniform(N_IN, N_OUT)))
+
+    net = Network(dt=1.0)
+    net.add_layer(Input(n=N_IN, traces=True), "in")
+    net.add_layer(LIFNodes(n=N_OUT, traces=True), "out")
+    conn = _connection(*pipeline, layers=tuple(net.layers.values()))
+    net.add_connection(conn, "in", "out")
+    spikes = {"in": _uniform(6, 1, N_IN) < 0.7}
+    net.run(spikes, 6)
+    net.add_monitor(_Stop(conn, []), "stop")
+    with pytest.raises(KeyboardInterrupt):
+        net.run(spikes, 6)
+    del net.monitors["stop"]
+    ended = copy.deepcopy(net)
+    ended.connections["in", "out"].normalize()
+
+    runs = []
+    for each in (net, ended):
+        f = each.connections["in", "out"].pipeline[0]
+        if written == "limit":
+            f.range[1].data.fill_(0.01)
+        else:
+            f.value.data.fill_(0.9)
+        if reset:
+            each.reset_state_variables()
+        each.add_monitor(Monitor(each.layers["out"], ["v"], time=6), "v")
+        each.add_monitor(Monitor(f, ["value"], time=6), "w")
+        each.run(spikes, 6)
+        runs.append([each.monitors["v"].get("v"), each.monitors["w"].get("value")])
+    for stopped, whole in zip(*runs):
+        assert torch.equal(stopped, whole)
+    if written == "limit":
+        assert (runs[0][1][0] <= 0.01).all()
+
+
+def test_a_step_by_hand_before_a_run_can_pass_its_gradient_back():
+    """A run that ends as usual writes a mask only where that is needed.
+
+    Caught: the start of every run forgets that the mask holds, so its first step writes
+    into weights that the gradient still needs.
+    """
+    mask = _uniform(N_IN, N_OUT) < 0.3
+    conn = _connection(tf.Weight("w", _uniform(N_IN, N_OUT), mask=mask))
+    net = Network(dt=1.0)
+    net.add_layer(conn.source, "in"), net.add_layer(conn.target, "out")
+    net.add_connection(conn, "in", "out")
+    s = _uniform(1, N_IN).requires_grad_()
+    out = conn.compute(s)
+    net.run({"in": _uniform(3, 1, N_IN) < 0.5}, 3)
+    out.sum().backward()
+    assert torch.allclose(s.grad[0], conn.w.sum(1))
+
+
 def test_monitors():
     """``Monitor`` reads ``w``. ``NetworkMonitor`` records it by default only for the
     connections made by an ``MCC_`` function, as for the old classes.

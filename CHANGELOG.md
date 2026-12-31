@@ -19,6 +19,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   as one outside it. A network that is built in that mode can still be used only there. A
   layer, monitor or reward function of your own that keeps a tensor made in that mode, and
   writes into it during a run, now stops there: make the tensor before the mode.
+- After a run that Ctrl-C or an error stopped, the next run goes on as after one that
+  ended: it sees weights, limits and masked places that were written through `.data`,
+  delivers the spikes the stopped run had also if the input tensor was filled again, and
+  keeps no clamp. Before, with learning on, 0.4.0 went on with old combined weights where
+  0.3.5 did not. The weights are not normalized after a stop.
 
 ## [0.4.0] - 2027-01-06
 

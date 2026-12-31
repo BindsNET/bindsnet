@@ -15,8 +15,26 @@ from bindsnet.network.shapes.base import change_count
 from bindsnet.network.topology import (
     AbstractConnection,
     AbstractMulticompartmentConnection,
+    MulticompartmentConnection,
 )
 from bindsnet.utils import time_steps
+
+
+def _tidy_when_stopped(run):
+    """
+    ``run`` of a network, which leaves nothing half done when Ctrl-C or an error stops it:
+    the next run then starts as after one that ended.
+    """
+
+    @functools.wraps(run)
+    def tidy(self, *args, **kwargs):
+        try:
+            return run(self, *args, **kwargs)
+        except BaseException as stop:
+            self._after_a_stop(stop)
+            raise
+
+    return tidy
 
 
 def _outside_inference_mode(method):
@@ -522,6 +540,7 @@ class Network(torch.nn.Module):
             seen[id(stream)] = name
 
     @_outside_inference_mode
+    @_tidy_when_stopped
     def run(
         self,
         inputs: Dict[str, Union[torch.Tensor, Stream]],
@@ -791,6 +810,33 @@ class Network(torch.nn.Module):
         # Re-normalize connections.
         for c in self.connections:
             self.connections[c].normalize()
+
+    def _after_a_stop(self, stop: BaseException) -> None:
+        # As at the end of a run, but the weights are not normalized. What a class of your
+        # own refuses is told with ``stop``, the error that the user has to see.
+        def let_go(layer):
+            layer.s = layer.s.clone()
+
+        def end_clamps(layer):  # those of a step that was not made
+            for name in ("_clamp", "_unclamp"):
+                if getattr(layer, name, None) is not None:
+                    setattr(layer, name, None)
+
+        layers, connections = self.layers.values(), self.connections.values()
+        folded = [c for c in connections if isinstance(c, MulticompartmentConnection)]
+        for tidy, parts in (
+            (let_go, [layer for layer in layers if isinstance(layer, Input)]),
+            (end_clamps, layers),
+            (MulticompartmentConnection._drop_remembered, folded),
+        ):
+            for part in parts:
+                try:
+                    tidy(part)
+                except Exception as error:
+                    stop.add_note(
+                        f"{type(part).__name__} could not be tidied up after the stop, "
+                        f"so the next run may differ: {error!r}"
+                    )
 
     def _made_in_inference_mode(self) -> bool:
         # In whole or in part. Torch counts no changes of a tensor that was made there.
