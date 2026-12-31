@@ -383,6 +383,14 @@ class Topology(ABC):
         e = self.corr(p_plus, s_post, stored)
         return e.add_(self.corr(s_pre, p_minus, stored))
 
+    def _with_delays(self, steps: torch.Tensor) -> "Topology":
+        # language=rst
+        """
+        This shape as it was when its synapses had the delays ``steps``. A shape without a
+        delay per synapse is always the same.
+        """
+        return self
+
     def rewarded_sum(self, past, reward, reduction, stored=None) -> torch.Tensor:
         # language=rst
         """

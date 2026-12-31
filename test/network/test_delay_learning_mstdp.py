@@ -354,8 +354,7 @@ def test_learning_off_and_on(on):
     """The rule rests while learning is off: P+, P- and the eligibility of the last learned
     step stay, and so do the delays that it belongs to. Also if the first steps do not learn.
 
-    Caught: the delays of the last step in the place of those of the last learned step; the
-    choice whether to keep them made only when the delays change.
+    Caught: the delays of the next step.
     """
     spikes, reward = random_spikes(STEPS, 2, SOURCE), rewards()
     learning = [5 <= t < 18 or t >= on for t in range(STEPS)]
@@ -486,7 +485,7 @@ def test_delays_set_between_two_steps():
 def test_a_new_longest_delay():
     """The rule starts anew, for it keeps one P+ for every delay that is possible.
 
-    Caught: old delays with the new number of steps.
+    Caught: the old eligibility used after the change.
     """
     net = network(2)
     run(net, random_spikes(STEPS, 2, SOURCE), rewards().tolist())
@@ -495,6 +494,48 @@ def test_a_new_longest_delay():
     run(net, random_spikes(1, 2, SOURCE), [1.0])
     assert torch.equal(learned(net)[1], before)
     run(net, random_spikes(STEPS, 2, SOURCE), rewards().tolist())
+
+
+@pytest.mark.parametrize("one_step", [False, True])
+def test_one_long_run(one_step):
+    """Many runs of one step, as in the other tests, are one run of many steps.
+
+    Caught: the delays of the next step, except in the first step of a run.
+    """
+    spikes = random_spikes(STEPS, 2, SOURCE)
+    whole, parted = network(2), network(2)
+    whole.run({"in": spikes.clone()}, time=STEPS, reward=0.7, one_step=one_step)
+    run(parted, spikes, [0.7] * STEPS, one_step=one_step)
+    for a, b in zip(learned(whole), learned(parted), strict=True):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("longest", [0.0, 0.4, 3.0])
+@pytest.mark.parametrize("then", [None, 0.0])
+def test_a_delay_taken_out(longest, then):
+    """Or one for all in its place. A ``Delay`` that holds no whole step leaves the rule its
+    state, and the network goes on as one with no delay.
+
+    Caught: a plain shape asked for the delays of an earlier step.
+    """
+    spikes, reward = random_spikes(STEPS, 2, SOURCE), rewards().tolist()
+    results = []
+    for learns in (True, False):
+        late = dict(learning_rule=M.DelaySTDP, nu=(0.1, 0.1)) if learns else {}
+        net = network(2)
+        conn = parts(net)[1]
+        conn.remove_pipeline(conn.pipeline[0])
+        start = torch.full((N, K), longest)
+        conn.insert_pipeline(tf.Delay("d", start, max_delay=longest, **late), 0)
+        run(net, spikes[:20], reward[:20])
+        conn.remove_pipeline(conn.pipeline[0])
+        if then is not None:
+            conn.insert_pipeline(tf.Delay("e", then), 0)
+        run(net, spikes[20:], reward[20:])
+        results.append(conn.w.data)
+    if longest < 0.5:
+        assert torch.equal(*results)
+    assert not torch.equal(results[0], W)
 
 
 def test_eligibility_can_be_read():
@@ -558,13 +599,15 @@ def test_graphics_card(batch, form):
     form = (batch, *form) if len(form) == 2 else form
     spikes, reward = random_spikes(STEPS, batch, SOURCE), rewards(STEPS, *form)
     net, moves = network(batch, device="cuda"), network(batch)
-    out = run(net, spikes, reward.cuda())
-    run(moves, spikes[:20], reward[:20])
+    out = {
+        net: run(net, spikes, reward.cuda()),
+        moves: run(moves, spikes[:20], reward[:20]),
+    }
     moves.to("cuda")
-    run(moves, spikes[20:], reward[20:].cuda())
+    out[moves] = torch.cat((out[moves], run(moves, spikes[20:], reward[20:].cuda())))
     reward = reward.view(STEPS, *[1] * (3 - len(form)), *form)
-    for net in (net, moves):
-        assert_as_the_loop(net, spikes, out, reward)
+    for net, fired in out.items():
+        assert_as_the_loop(net, spikes, fired, reward)
 
 
 def test_not_refused():

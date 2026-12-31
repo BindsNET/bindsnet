@@ -310,7 +310,7 @@ class _DenseArrivals(Dense):
     # Not pickled or copied: made again from the delays. A move of the connection moves
     # those that are tensors.
     _made = ("_entry", "_used", "_rows", "_place", "_matrix", "_by_target", "_in_order")
-    _earlier = None  # this shape with the delays it had before, see with_delays
+    _earlier = None  # this shape with the delays it had before, see _with_delays
     # Elements of the largest tensor that is made for some of the synapses at a time: it
     # stays in the cache of a processor.
     _piece = 2**17
@@ -351,21 +351,16 @@ class _DenseArrivals(Dense):
         self._forget()
         self._delays = steps
 
-    def with_delays(self, steps: Optional[torch.Tensor]) -> "_DenseArrivals":
-        # language=rst
-        """
-        This shape as it was when its synapses had the delays ``steps``, for a rule that
-        goes back to an earlier step. None stands for the present ones.
-        """
-        if steps is None or steps is self._delays:
+    def _with_delays(self, steps: torch.Tensor) -> "_DenseArrivals":
+        # For a rule that goes back to an earlier step.
+        if steps is self._delays:
             return self
         if self._earlier is None:
             self._earlier = _DenseArrivals(self.plain)
         self._earlier.changing = self.changing
-        there = self._earlier
-        if there._delays is not steps or there.length != self.length:
-            there.set_delays(steps, self.length)
-        return there
+        if self._earlier._delays is not steps:
+            self._earlier.set_delays(steps, self.length)
+        return self._earlier
 
     def _entries(self) -> torch.Tensor:
         # The entry of ``pre`` that each synapse reads, ``param_shape``.

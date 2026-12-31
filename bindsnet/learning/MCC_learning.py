@@ -1294,7 +1294,7 @@ class MSTDP(MCC_LearningRule):
     def _past_shape(self):
         # The shape with the delays of the last step, by which its arrivals are read.
         shape, delays = self.connection.topology, self._past_delays
-        return shape if delays is None else shape.with_delays(delays)
+        return shape if delays is None else shape._with_delays(delays)
 
     @property
     def eligibility(self) -> Optional[torch.Tensor]:
