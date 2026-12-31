@@ -11,22 +11,22 @@ class TestAnalyzer:
     Sanity checks all plotting functions for analyzers
     """
 
-    def test_init(self):
+    def test_init(self, tmp_path):
         ma = MatplotlibAnalyzer()
         assert plt.isinteractive()
 
-        ta = TensorboardAnalyzer("./logs/init")
+        ta = TensorboardAnalyzer(str(tmp_path / "init"))
 
         # check to ensure path was written
-        assert os.path.isdir("./logs/init")
+        assert os.path.isdir(tmp_path / "init")
 
         # check to ensure we can write data
         ta.writer.add_scalar("init_scalar", 100.0, 0)
         ta.writer.close()
 
-    def test_plot_runs(self):
+    def test_plot_runs(self, tmp_path):
         ma = MatplotlibAnalyzer()
-        ta = TensorboardAnalyzer("./logs/runs")
+        ta = TensorboardAnalyzer(str(tmp_path / "runs"))
 
         for analyzer in [ma, ta]:
             obs = torch.rand(1, 28, 28)
@@ -53,10 +53,3 @@ class TestAnalyzer:
             analyzer.finalize_step()
 
         ta.writer.close()
-
-
-if __name__ == "__main__":
-    tester = TestAnalyzer()
-
-    tester.test_init()
-    tester.test_plot_runs()
