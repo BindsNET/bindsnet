@@ -1511,15 +1511,6 @@ class Delay(AbstractFeature):
             places[batch] = (steps.view(-1) * batch + sample) * self._n + neuron
         return last.take(places[batch]).view(shape)
 
-    def update(self, **kwargs) -> None:
-        # language=rst
-        """
-        One step of the learning rule, which keeps the delays within their bounds.
-        """
-        super().update(**kwargs)
-        if self._learns:
-            self._bounded = self.value, change_count(self.value)
-
     def _steps(self) -> tuple:
         # The delay in steps, one number or ``[1, 1, source.n]``, and how many steps are
         # kept. Worked out again when ``value`` or ``dt`` has changed. Delays per synapse

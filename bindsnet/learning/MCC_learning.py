@@ -1116,6 +1116,8 @@ class DelaySTDP(MCC_LearningRule):
         if change is not None:
             self.feature.value.add_(change)
         super().update(**kwargs)
+        value = self.feature.value  # within its bounds now: see ``Delay._steps``
+        self.feature._bounded = value, change_count(value)
 
     def _pairs(self, pre, post) -> torch.Tensor:
         shape = self.connection.topology

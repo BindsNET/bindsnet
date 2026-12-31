@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "MCC_learning.DelaySTDP; Delay takes learning_rule, nu and reduction, and has update",
+  "reason": "MCC_learning.DelaySTDP; Delay takes learning_rule, nu and reduction",
   "date": "2026-12-30",
-  "commit": "ca94c93",
+  "commit": "515897c",
   "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
@@ -199,8 +199,8 @@
   },
   {
    "date": "2026-12-30",
-   "commit": "ca94c93",
-   "reason": "MCC_learning.DelaySTDP; Delay takes learning_rule, nu and reduction, and has update"
+   "commit": "515897c",
+   "reason": "MCC_learning.DelaySTDP; Delay takes learning_rule, nu and reduction"
   }
  ],
  "surface": {
@@ -718,7 +718,6 @@
   "bindsnet.network.topology_features.Delay.prime_feature": "(self, connection, device, **kwargs)",
   "bindsnet.network.topology_features.Delay.remember": "(self, source)",
   "bindsnet.network.topology_features.Delay.reset_state_variables": "(self)",
-  "bindsnet.network.topology_features.Delay.update": "(self, **kwargs)",
   "bindsnet.network.topology_features.Intensity": "(name, value=None, value_dtype=torch.float32, range=None, sparse=False, batch_size=1)",
   "bindsnet.network.topology_features.Intensity.compute": "(self, s)",
   "bindsnet.network.topology_features.Intensity.initialize_value": "(self)",
