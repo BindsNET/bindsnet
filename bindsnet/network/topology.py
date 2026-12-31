@@ -1676,9 +1676,12 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             driven = [
                 f.parent for f in self.pipeline if getattr(f, "drives_update", False)
             ]
+            delay = self._delay
             for f in self.pipeline:
-                if not any(f is d for d in driven):
+                if f is not delay and not any(f is d for d in driven):
                     f.update(**kwargs)
+            if delay is not None and not any(delay is d for d in driven):
+                delay.update(**kwargs)  # last: the other rules read by these delays
             if self._fold_cache is not None and self._fold_cache.may_learn:
                 # ``Module.__setattr__`` takes ten times as long, at every step.
                 self.__dict__["_fold_cache"] = None

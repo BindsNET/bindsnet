@@ -53,6 +53,7 @@ CONNECTION_CLASSES = {
 }
 RULE_CLASSES = _public_classes(learning, learning.LearningRule)
 MCC_RULE_CLASSES = _public_classes(mcc_learning, mcc_learning.MCC_LearningRule)
+MCC_RULE_CLASSES.pop("DelaySTDP")  # not for weights: see test_delay_learning.py
 MODEL_CLASSES = _public_classes(models, Network)
 SHAPE_CLASSES = _public_classes(shapes, shapes.Topology)
 MCC_FUNCTIONS = {

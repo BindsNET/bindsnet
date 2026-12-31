@@ -254,7 +254,14 @@ synapse. Learning rules then act on the arrivals. The time is added to the one s
 
 For one delay per synapse give :code:`value` the shape of the weights,
 :code:`torch.randint(0, 20, (source_layer.n, target_layer.n))`. It takes more time and memory, and needs the
-:code:`Dense` shape.
+:code:`Dense` shape. Such delays can learn, beside the weights and with a rule of their own:
+
+.. code-block:: python
+
+    from bindsnet.learning.MCC_learning import DelaySTDP
+
+    delay = Delay(name='delay', value=10 * torch.rand(source_layer.n, target_layer.n), max_delay=10.0,
+                  learning_rule=DelaySTDP, nu=(1.2e-4, 1.2e-2))
 
 How the weights lie between the two layers is set by the connection's :code:`topology`, an object of
 :py:mod:`bindsnet.network.shapes`. The default, :code:`Dense`, has one weight for every pair of neurons. A connection

@@ -413,6 +413,30 @@ hand, for every rule, in ``test/network/test_delay.py``; with a delay per synaps
 over single synapses, and against a network with a source neuron for each synapse, in
 ``test/network/test_delay_synapse.py``.
 
+Delays that learn (``DelaySTDP``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The delays per synapse of a ``Delay`` learn with ``learning_rule=DelaySTDP``, after Dominijanni,
+Ororbia & Regan (2025), `arXiv:2506.14984 <https://arxiv.org/abs/2506.14984>`_, eq. 12:
+
+.. math::
+
+   \Delta d_{ij} = \eta_0\, s_i(t - d_{ij})\, x_j(t) - \eta_1\, x_i(t - d_{ij})\, s_j(t)
+
+A spike that arrived before the target fired comes earlier next time, and one that arrives after
+it comes later. ``nu`` is :math:`(\eta_0, \eta_1)` in ms, by default the paper's
+:math:`(1.2 \cdot 10^{-4}, 1.2 \cdot 10^{-2})`; the time constants are those of the traces of
+the layers. Delays stay between 0 and ``max_delay``.
+
+* The weights learn by a rule of their own, or not at all. With ``PostPre`` the two are the
+  paper's DS-STDP; another rule makes a combination that is not in the paper.
+* Both changes of a step use the delays of its start: the ``Delay`` is updated last.
+* The delay itself is not rounded, only the arrival, to the nearest step. A delay that grows
+  can deliver a spike twice (eqs. 19 and 20), at most twice if it changes by no more than half a
+  step at a time.
+
+Checked against the closed form of Table 1 of the paper and a loop over single synapses, in
+``test/network/test_delay_learning.py``.
+
 Known deviations from the papers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 * ``PostPre`` is not the Diehl & Cook (2015) rule (see the note above). The

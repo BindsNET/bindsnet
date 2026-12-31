@@ -542,8 +542,9 @@ class MCC_LearningRule(ABC):
         low, high = self.feature.bounds
         if low is not None or high is not None:
             w.clamp_(low, high)
-            # The bounds hold a mask too: see ``Weight.compute``.
-            self.feature._held = w, change_count(w)
+            if getattr(self.feature, "mask", None) is not None:
+                # The bounds hold the mask too: see ``Weight.compute``.
+                self.feature._held = w, change_count(w)
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -1053,6 +1054,72 @@ class DiehlAndCook(MCC_LearningRule):
         if self.mu != 1.0:
             room.neg_().clamp_(min=0.0).pow_(self.mu).neg_()
         w.sub_(room.mul_(corr.mul_(rate)))
+
+
+class DelaySTDP(MCC_LearningRule):
+    # language=rst
+    """
+    Learns the delays of a ``Delay`` with one value per synapse: the delay half of
+    delay-shifted STDP (`Dominijanni et al. 2025 <https://arxiv.org/abs/2506.14984>`_,
+    eq. 12):
+
+    .. math::
+
+        \\Delta d = \\eta_0\\, s_\\text{pre}(t - d)\\, x_\\text{post}(t)
+                  - \\eta_1\\, x_\\text{pre}(t - d)\\, s_\\text{post}(t)
+
+    It is the pair rule with its signs exchanged. A spike that arrived before the target
+    fired comes earlier next time, one that arrives after it later. The delays stay between
+    0 and ``max_delay``.
+
+    The weights learn by a rule of their own; with ``PostPre`` the two are the rule of the
+    paper. Both see the delays as they were at the start of the step.
+
+    A delay that grows can deliver a spike a second time, a step later (eqs. 19, 20). That
+    ends after two times if no change is above half a time step.
+    """
+
+    def __init__(
+        self, connection: AbstractMulticompartmentConnection, *args, nu=None, **kwargs
+    ) -> None:
+        # language=rst
+        """
+        Constructor for the ``DelaySTDP`` learning rule. See ``MCC_LearningRule`` for the
+        arguments of every rule.
+
+        :param connection: A ``MulticompartmentConnection`` between layers that record
+            spike traces.
+        :param nu: Two rates in ms: how much later a spike comes that arrives after the
+            target fired, and how much earlier one that arrives before. By default those
+            of the paper, 1.2e-4 and 1.2e-2.
+        """
+        if not getattr(kwargs.get("feature"), "_moves", False):
+            raise ValueError("DelaySTDP learns the value of a Delay feature, no other")
+        nu = (1.2e-4, 1.2e-2) if nu is None else nu
+        super().__init__(connection, *args, nu=nu, **kwargs)
+        if not (self.source.traces and self.target.traces):
+            raise ValueError("DelaySTDP needs layers that record spike traces")
+
+    def update(self, **kwargs) -> None:
+        # language=rst
+        """
+        ``d += nu[0] * s_pre x_post - nu[1] * x_pre s_post``, on the arrivals.
+        """
+        c, change = self.connection, None
+        later, earlier = self.nu
+        # Both are read before the delays change: with them changes what has arrived.
+        if self._on(0, later):
+            change = later * self._pairs(c.pre("s"), c.post("x"))
+        if self._on(1, earlier):
+            part = earlier * self._pairs(c.pre("x"), c.post("s"))
+            change = -part if change is None else change - part
+        if change is not None:
+            self.feature.value.add_(change)
+        super().update(**kwargs)
+
+    def _pairs(self, pre, post) -> torch.Tensor:
+        shape = self.connection.topology
+        return shape.corr_sum(pre.float(), post.float(), self.reduction)
 
 
 ### Reward rules ###

@@ -22,6 +22,7 @@ step against a from-scratch transcription of the paper.
 | `DiehlAndCook` | `DiehlAndCook` | Diehl & Cook (2015), *Front. Comput. Neurosci.* 9:99, Sect. 2.3: post-spike-only rule dw = eta (x_pre - x_tar)(w_max - w)^mu | same |
 | `MSTDP`, `MSTDPET` | `MSTDP`, `MSTDPET` | Florian (2007), *Neural Comput.* 19:1468, eqs. 3.9-3.12 and 2.7-2.8 | `test/network/test_mstdp_florian.py` |
 | `Rmax` | `Rmax` | Vasilaki et al. (2009), *PLoS Comput. Biol.* 5:e1000586, eqs. 7, 8, 13 | `test/network/test_learning_rule_specs.py` |
+| `DelaySTDP`, for a `Delay` | none | Dominijanni, Ororbia & Regan (2025), arXiv:2506.14984, eq. 12 | `test/network/test_delay_learning.py` |
 
 The rules of `MCC_learning` are compared step by step, on every connection shape, with a
 loop over all synapses in double precision (`test/network/shape_reference.py`):
@@ -64,6 +65,9 @@ rate per weight.
   source neuron as they were a delay ago; with a delay per synapse, each synapse those of its
   own delay. This holds for every rule. With `PostPre`, a spike
   that arrives just before the target fires strengthens the synapse, whenever it was fired.
+- **Delays that learn.** `DelaySTDP` changes the delays only; the weights have a rule of
+  their own. With `PostPre` the two are the rule of Dominijanni et al. (2025), DS-STDP; with
+  another rule they are a combination that is not in that paper. An arrival is rounded to the nearest time step, as with every `Delay`.
 - **Traces.** `traces_additive=False` (default) resets the trace to `trace_scale` on
   each spike (Morrison's saturating trace with A = 1); `traces_additive=True` adds
   `trace_scale` per spike (the accumulating trace, which is what Diehl & Cook use).

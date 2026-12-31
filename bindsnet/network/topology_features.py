@@ -294,6 +294,7 @@ class AbstractFeature(ABC):
         # A change count means nothing in a copy, and the copied connection ties its
         # features to itself.
         skip = ("_used", "_bounds", "_limits_seen", "_held", "_places", "_connection")
+        skip += ("_bounded",)
         return {k: v for k, v in self.__dict__.items() if k not in skip}
 
     def __setstate__(self, state: dict) -> None:
@@ -1321,6 +1322,8 @@ class Delay(AbstractFeature):
     ``MSTDP`` and ``MSTDPET`` keep a trace of the arrivals, P+. When a delay changes during a
     run, a synapse with a delay of its own goes on with the P+ of its new delay, as if it had
     always had it. With one delay per source neuron, P+ keeps what really arrived.
+
+    Delays per synapse can learn: give ``learning_rule=DelaySTDP``.
     """
 
     op = "spikes"
@@ -1335,6 +1338,7 @@ class Delay(AbstractFeature):
     _early = (
         False  # whether rules read the first pair: ``Updating`` learns in compute()
     )
+    _bounded = None  # the value after a learning step, see _steps
     #: Whether every synapse has a delay of its own. Set when it joins a connection.
     per_synapse = False
 
@@ -1343,6 +1347,9 @@ class Delay(AbstractFeature):
         name: str,
         value: Union[torch.Tensor, float],
         max_delay: Optional[float] = None,
+        learning_rule: Optional[type] = None,
+        nu: Optional[Union[list, tuple]] = None,
+        reduction: Optional[callable] = None,
     ) -> None:
         # language=rst
         """
@@ -1357,14 +1364,38 @@ class Delay(AbstractFeature):
             default the longest in ``value``. So much is kept. When it is changed, what is
             under way is lost; with one delay per synapse, ``MSTDP`` and ``MSTDPET`` then
             start anew. It is saved with the network and loaded with it.
+        :param learning_rule: ``bindsnet.learning.MCC_learning.DelaySTDP``, or None for
+            delays that stay. It needs one delay per synapse.
+        :param nu: The two learning rates of that rule, in ms.
+        :param reduction: Method for reducing the changes along the minibatch dimension.
         """
         self.name = name
         value = _read_tensor("value", value, dtype=torch.float32).detach().clone()
         longest = float(value.max()) if value.numel() else 0.0
-        self.max_delay = longest if max_delay is None else float(max_delay)
+        self.max_delay = longest if max_delay is None else max_delay
         self._check_values(value)
         self._rest()
-        super().__init__(name=name, value=value, range=[0.0, self.max_delay])
+        super().__init__(
+            name=name,
+            value=value,
+            range=[0.0, self.max_delay],
+            learning_rule=learning_rule,
+            nu=nu,
+            reduction=reduction,
+        )
+
+    @property
+    def max_delay(self) -> float:
+        # language=rst
+        """
+        The longest delay in ms that is kept, and the upper bound of delays that learn.
+        """
+        return self._max_delay
+
+    @max_delay.setter
+    def max_delay(self, max_delay: float) -> None:
+        self._max_delay, self._bounded, self._held = float(max_delay), None, None
+        self.range = [0.0, self._max_delay]
 
     @property
     def value(self) -> torch.Tensor:
@@ -1477,6 +1508,15 @@ class Delay(AbstractFeature):
             places[batch] = (steps.view(-1) * batch + sample) * self._n + neuron
         return last.take(places[batch]).view(shape)
 
+    def update(self, **kwargs) -> None:
+        # language=rst
+        """
+        One step of the learning rule, which keeps the delays within their bounds.
+        """
+        super().update(**kwargs)
+        if self._learns:
+            self._bounded = self.value, change_count(self.value)
+
     def _steps(self) -> tuple:
         # The delay in steps, one number or ``[1, 1, source.n]``, and how many steps are
         # kept. Worked out again when ``value`` or ``dt`` has changed. Delays per synapse
@@ -1488,9 +1528,13 @@ class Delay(AbstractFeature):
                 "Network, or set connection.dt"
             )
         if held is None or held[0] != dt or not unchanged(self.value, *held[1]):
-            value = self.value.detach().double().cpu()
-            self._check_values(value)
-            self._check_shape(self.connection.topology)
+            value = self.value.detach()
+            if self._bounded is not None and unchanged(self.value, *self._bounded):
+                value = value.double()  # from its rule, so it needs no check
+            else:
+                value = value.double().cpu()
+                self._check_values(value)
+                self._check_shape(self.connection.topology)
             # Rounded in the same way, or the longest delay could be longer than what is
             # kept: 0.15 ms are 1.4999999999999998 steps of 0.1, and 1.50000006 as float32.
             longest = torch.tensor(self.max_delay, dtype=torch.float32).double()
@@ -1500,6 +1544,7 @@ class Delay(AbstractFeature):
                 steps = steps.view(value.shape).to(self.value.device)
                 shape = self.connection.topology
                 before, steps = shape.length, shape.set_delays(steps, length)
+                shape.changing = self._learns and self.connection._learning
                 self.connection._new_source_size(before * self._n, length * self._n)
             elif (steps == steps[0]).all():
                 steps = int(steps[0])
@@ -1588,11 +1633,28 @@ class Delay(AbstractFeature):
         self.per_synapse = shape == topology.param_shape and shape != tuple(
             connection.source.shape
         )
+        self._check_rule()
         super().prime_feature(connection, device, **kwargs)
         # Also for one that was in a connection before, perhaps on another device.
         self.value.data = self.value.data.to(device)
         self._n, self._held = connection.source.n, None
         self._rest()
+
+    def _check_rule(self) -> None:
+        from ..learning.MCC_learning import DelaySTDP
+
+        rule = self.learning_rule
+        if rule is None or not isinstance(rule, type):  # none, or built already
+            return
+        if not issubclass(rule, DelaySTDP):
+            raise ValueError(
+                f"feature {self.name!r}: delays learn by DelaySTDP, not {rule.__name__}"
+            )
+        if not self.per_synapse:
+            raise ValueError(
+                f"feature {self.name!r}: only delays per synapse can learn, a value in "
+                "the shape of the weights"
+            )
 
     def check_pipeline(self, pipeline) -> None:
         # language=rst
@@ -1681,7 +1743,6 @@ class Delay(AbstractFeature):
         self._held = None
         if "max_delay" in tensors:
             self.max_delay = float(tensors["max_delay"])
-            self.range = [0.0, self.max_delay]
         self._check_values(self.value)
         length = None if self.connection.dt is None else self._steps()[1]
         for key in self._per_sample:

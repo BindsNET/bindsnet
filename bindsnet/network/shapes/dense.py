@@ -304,6 +304,9 @@ class _DenseArrivals(Dense):
     fills_out = False
     length = 1  # number of steps that ``pre`` holds
     _delays = None  # of each synapse, in steps
+    # Whether they learn now: then what is made of them serves one step only, and the
+    # choice of a way counts the time to make it.
+    changing = False
     # Not pickled or copied: made again from the delays. A move of the connection moves
     # those that are tensors.
     _made = ("_entry", "_used", "_rows", "_place", "_matrix", "_by_target", "_in_order")
@@ -346,9 +349,15 @@ class _DenseArrivals(Dense):
         if self._entry is None:
             steps, n = self._delays.long(), self.source.n
             source = torch.arange(n, device=steps.device).view(-1, 1)
-            self._used = torch.bincount(steps.flatten()).nonzero().flatten()
             self._entry = steps * n + source
         return self._entry
+
+    def _delays_in_use(self) -> torch.Tensor:
+        # Those that some synapse has.
+        if self._used is None:
+            steps = self._delays.long().flatten()
+            self._used = torch.bincount(steps).nonzero().flatten()
+        return self._used
 
     @torch.inference_mode(False)  # a gradient may need them after that mode
     def _for_product(self) -> tuple:
@@ -357,9 +366,10 @@ class _DenseArrivals(Dense):
         if self._rows is None:
             entry = self._entries()
             n, m = self.param_shape
-            device = self._used.device
-            every = self._used.view(-1, 1) * n + torch.arange(n, device=device)
-            order = torch.searchsorted(self._used, self._delays.long())
+            used = self._delays_in_use()
+            device = used.device
+            every = used.view(-1, 1) * n + torch.arange(n, device=device)
+            order = torch.searchsorted(used, self._delays.long())
             row = order * n + entry % n
             self._place = (row * m + torch.arange(m, device=device)).view(-1)
             self._rows = every.view(-1)
@@ -369,9 +379,8 @@ class _DenseArrivals(Dense):
         return min(cost, key=cost.get)
 
     def _in_use(self) -> int:
-        # The number of delays that some synapse has.
-        self._entries()
-        return len(self._used)
+        # The number of delays that some synapse has, at most.
+        return self.length if self.changing else len(self._delays_in_use())
 
     # Below, the cost of each way in us: on one thread of a CPU, and on a GPU, where counting
     # the spikes would cost a sync. Measured from 1 to 1000 targets of up to 1000 neurons, 1
@@ -383,6 +392,8 @@ class _DenseArrivals(Dense):
         # arrives once at each of its synapses while ``pre`` holds it.
         search, look = (0.0015, 0.028) if pre.dtype == torch.bool else (0.0025, 0.054)
         cost = search * pre.numel()
+        if self.changing:  # and to sort the synapses
+            cost += 0.04 * self.source.n * self.target.n
         if cost >= min(others):
             return cost  # the count alone may cost more than the cheapest of the others
         spikes = int(torch.count_nonzero(pre))
