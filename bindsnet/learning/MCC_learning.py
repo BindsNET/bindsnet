@@ -1241,10 +1241,13 @@ class MSTDP(MCC_LearningRule):
         "p_minus",
         "_prev_source_s",
         "_prev_target_s",
+        "_past_delays",
         "average_buffer",
         "average_buffer_index",
     )
     p_plus = p_minus = _prev_source_s = _prev_target_s = None
+    # In steps, one per synapse, if they learn: they change before the eligibility is made.
+    _past_delays = None
     average_buffer = None
     average_buffer_index = 0
     zero_lag = False
@@ -1288,6 +1291,11 @@ class MSTDP(MCC_LearningRule):
         # ``Topology.eligibility``.
         return self.p_plus, self._prev_target_s, self._prev_source_s, self.p_minus
 
+    def _past_shape(self):
+        # The shape with the delays of the last step, by which its arrivals are read.
+        shape, delays = self.connection.topology, self._past_delays
+        return shape if delays is None else shape.with_delays(delays)
+
     @property
     def eligibility(self) -> Optional[torch.Tensor]:
         # language=rst
@@ -1296,8 +1304,10 @@ class MSTDP(MCC_LearningRule):
         """
         if self._prev_target_s is None:
             return None
-        shape, stored = self.connection.topology, self.feature.stored
-        return shape.eligibility(*self._past(), per_sample=True, stored=stored)
+        stored = self.feature.stored
+        return self._past_shape().eligibility(
+            *self._past(), per_sample=True, stored=stored
+        )
 
     def update(self, **kwargs) -> None:
         # language=rst
@@ -1335,17 +1345,17 @@ class MSTDP(MCC_LearningRule):
                 form = c.topology.param_shape if f.stored is None else f.entries.shape
                 change = s_pre.new_zeros(form)
             else:
-                change = c.topology.rewarded_sum(
+                change = self._past_shape().rewarded_sum(
                     self._past(), reward, self.reduction, f.stored
                 )
             self._add_averaged(change, rate=rate)
         elif self._prev_target_s is not None and rate.dim():
-            change = c.topology.rewarded_sum(
+            change = self._past_shape().rewarded_sum(
                 self._past(), reward, self.reduction, f.stored
             )
             f.entries.add_(rate * change)
         elif self._prev_target_s is not None:
-            c.topology.add_rewarded_(
+            self._past_shape().add_rewarded_(
                 f.entries, self._past(), rate, reward, self.reduction, f.stored
             )
 
@@ -1357,6 +1367,10 @@ class MSTDP(MCC_LearningRule):
         _step_traces(self, s_pre, s_post, kwargs)
         # Copies: a layer may write into its spikes in place.
         self._prev_source_s, self._prev_target_s = s_pre.clone(), s_post.clone()
+        delay = self.connection._delay
+        learns = delay is not None and delay.per_synapse and delay._learns
+        # No copy: the shape gets another tensor when they change.
+        self._past_delays = self.connection.topology._delays if learns else None
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -1364,6 +1378,7 @@ class MSTDP(MCC_LearningRule):
         Clear every variable that carries across time steps, so a new episode
         starts from the same state as a freshly-built rule.
         """
+        self._past_delays = None  # first, for the shape holds the same tensor
         super().reset_state_variables()
         self._prev_source_s = self._prev_target_s = None
 

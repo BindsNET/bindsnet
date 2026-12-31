@@ -433,11 +433,14 @@ the layers. Delays stay between 0 and ``max_delay``.
 * The delay itself is not rounded, only the arrival, to the nearest step. A delay that grows
   can deliver a spike twice (eqs. 19 and 20), at most twice if it changes by less than half a
   step at a time.
-* Not with ``MSTDP`` for the weights, unless ``zero_lag=True``: it would read the spikes of the
-  step before with the delays of this one. ``MSTDPET`` works. Not with ``Updating`` either.
+* ``MSTDP`` lets the reward of a step meet the eligibility of the step before (eq. 3.9 of
+  Florian 2007), and reads that step with the delays it had, not with those it left behind.
+* Not with ``Updating``, which would move a change of delays or weights into the middle of a
+  step.
 
 Checked against the closed form of Table 1 of the paper and a loop over single synapses, in
-``test/network/test_delay_learning.py``.
+``test/network/test_delay_learning.py`` and, for ``MSTDP``,
+``test/network/test_delay_learning_mstdp.py``.
 
 Known deviations from the papers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

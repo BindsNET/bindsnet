@@ -745,6 +745,23 @@ def test_a_delay_changed_between_two_steps():
     torch.testing.assert_close(arrived[-19:], late[20:39])
 
 
+def test_a_longer_time_kept(way):
+    """The delays stay and ``max_delay`` grows: the new entries have their place.
+
+    Caught: what was made for the old number of steps used again.
+    """
+    spikes, results = random_spikes(60, 2, SOURCE), []
+    for longer in (False, True):
+        net = network((EACH, 12.0), rule=M.PostPre)
+        first = network((EACH,), rule=M.PostPre) if longer else net
+        run(first, spikes[:20])
+        first.reset_state_variables()
+        connection(first).pipeline[0].max_delay = 12.0
+        results.append((run(first, spikes[20:])[-40:], connection(first).w))
+    for a, b in zip(*results, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=0)
+
+
 def test_what_changes_while_the_features_stay():
     """The needs of a delay per synapse are checked again, and a new shape gets it.
 

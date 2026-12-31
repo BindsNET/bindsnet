@@ -327,20 +327,19 @@ def small(rule, *more, start=2.0, nu=(0.0, 1.0), **options):
     return weight.value.item(), delay.value.item()
 
 
-@pytest.mark.parametrize("rule, more", [(M.MSTDPET, {}), (M.MSTDP, {"zero_lag": True})])
+@pytest.mark.parametrize(
+    "rule, more", [(M.MSTDPET, {}), (M.MSTDP, {}), (M.MSTDP, {"zero_lag": True})]
+)
 def test_reward_rules(rule, more):
     """Florian's P+ z + P- s for a spike that arrives when the target fires: 1 - 1 = 0."""
     assert small(rule, **more) == pytest.approx((0.0, 1.0), abs=1e-6)
 
 
 def test_refused_beside_delays_that_learn():
-    """``MSTDP`` reads the step before with the delays of this one (weight 0.95 in place of
-    0), and ``Updating`` moves a change of delays or weights into the middle of a step.
+    """``Updating`` moves a change of delays or weights into the middle of a step.
 
-    Caught: each check left out.
+    Caught: the check left out.
     """
-    with pytest.raises(ValueError, match="MSTDPET or zero_lag=True"):
-        small(M.MSTDP)
     for more in ("delay", "weight"):
         with pytest.raises(ValueError, match="does not go with '" + more):
             small(M.PostPre, more)

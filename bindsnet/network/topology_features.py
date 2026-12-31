@@ -1324,7 +1324,7 @@ class Delay(AbstractFeature):
     always had it. With one delay per source neuron, P+ keeps what really arrived.
 
     Delays per synapse can learn: give ``learning_rule=DelaySTDP``. That goes with every
-    rule of the weights but ``MSTDP`` with ``zero_lag=False``, and not with ``Updating``.
+    rule of the weights, and not with ``Updating``.
     """
 
     op = "spikes"
@@ -1669,21 +1669,8 @@ class Delay(AbstractFeature):
                 why = f"does not go with {f.name!r}, which reads one row of spikes"
             elif self._learns and isinstance(f, Updating):
                 why = f"that learns does not go with {f.name!r}: it is updated last"
-            elif self._learns and self._reads_late(f):
-                why = (
-                    f"that learns does not go with the MSTDP of {f.name!r}, which reads "
-                    "the step before with the delays of this one: take MSTDPET or "
-                    "zero_lag=True"
-                )
         if why:
             raise ValueError(f"feature {self.name!r}: one delay per synapse {why}")
-
-    @staticmethod
-    def _reads_late(f) -> bool:
-        from ..learning.MCC_learning import MSTDP
-
-        rule = getattr(f, "learning_rule", None)
-        return isinstance(rule, MSTDP) and not rule.zero_lag
 
     def _check_values(self, value: torch.Tensor) -> None:
         if not (0 <= self.max_delay < float("inf")):
