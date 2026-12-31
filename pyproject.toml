@@ -60,8 +60,9 @@ priority = "explicit"
 [tool.poetry.group.dev.dependencies]
 pytest = "^9"
 pre-commit = "^4"
-notebook = "^7"
-jupyterlab = "^4"
+# Both bring soupsieve, whose version without known faults needs Python 3.11.5.
+notebook = { version = "^7", python = ">=3.11.5" }
+jupyterlab = { version = "^4", python = ">=3.11.5" }
 isort = "^9"
 black = "^26"
 autoflake = "^2"

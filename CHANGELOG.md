@@ -6,6 +6,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 
 ## [Unreleased]
 
+### Changed
+- For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close
+  their open security alerts. The notebook tools (`notebook`, `jupyterlab`) are installed
+  from Python 3.11.5 on, because the repaired soupsieve needs it. BindsNET itself still
+  runs on Python 3.11.0.
+
 ### Fixed
 - A network that ran, was reset or was loaded in `torch.inference_mode()` can run, learn
   and be reset after it. Before, any reset straight after the mode, and `MSTDP` and

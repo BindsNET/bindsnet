@@ -32,6 +32,8 @@ the committed `poetry.lock`:
 poetry install
 ```
 
+The notebook tools (`notebook`, `jupyterlab`) are part of it from Python 3.11.5 on.
+
 Alternatively, the provided `Dockerfile` builds the full pinned stack (see *Using Docker* below).
 
 ## Using Pip
