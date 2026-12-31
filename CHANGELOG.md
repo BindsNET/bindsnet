@@ -6,6 +6,14 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 
 ## [Unreleased]
 
+### Fixed
+- A network that ran, was reset or was loaded in `torch.inference_mode()` can run, learn
+  and be reset after it. Before, any reset straight after the mode, and `MSTDP` and
+  `MSTDPET` at the next run, stopped with an error. A run in that mode now takes as long
+  as one outside it. A network that is built in that mode can still be used only there. A
+  layer, monitor or reward function of your own that keeps a tensor made in that mode, and
+  writes into it during a run, now stops there: make the tensor before the mode.
+
 ## [0.4.0] - 2027-01-06
 
 ### Results changes (read this before upgrading)

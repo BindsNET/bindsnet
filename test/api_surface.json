@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "ConductanceNodes, eqs. (1) and (2) of Diehl & Cook 2015, and the option conductance of the three models that use them; Nodes.splits_input for the layers that need excitation and inhibition apart",
-  "date": "2026-12-25",
-  "commit": "1f0ad60",
+  "reason": "Network.load_state_dict does its work outside torch.inference_mode()",
+  "date": "2026-12-27",
+  "commit": "c94a268",
   "python": "3.11.9",
   "torch": "2.14.1+cu130"
  },
@@ -176,6 +176,11 @@
    "date": "2026-12-25",
    "commit": "1f0ad60",
    "reason": "ConductanceNodes, eqs. (1) and (2) of Diehl & Cook 2015, and the option conductance of the three models that use them; Nodes.splits_input for the layers that need excitation and inhibition apart"
+  },
+  {
+   "date": "2026-12-27",
+   "commit": "c94a268",
+   "reason": "Network.load_state_dict does its work outside torch.inference_mode()"
   }
  ],
  "surface": {
@@ -411,6 +416,7 @@
   "bindsnet.network.network.Network.add_layer": "(self, layer, name=None)",
   "bindsnet.network.network.Network.add_monitor": "(self, monitor, name=None)",
   "bindsnet.network.network.Network.clone": "(self)",
+  "bindsnet.network.network.Network.load_state_dict": "(self, *args, **kwargs)",
   "bindsnet.network.network.Network.reset_state_variables": "(self)",
   "bindsnet.network.network.Network.run": "(self, inputs, time, one_step=False, **kwargs)",
   "bindsnet.network.network.Network.save": "(self, file_name)",

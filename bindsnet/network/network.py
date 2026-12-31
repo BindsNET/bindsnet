@@ -1,3 +1,4 @@
+import functools
 import tempfile
 import warnings
 from numbers import Number
@@ -10,11 +11,29 @@ from bindsnet.encoding.streams import Stream
 from bindsnet.learning.reward import AbstractReward
 from bindsnet.network.monitors import AbstractMonitor
 from bindsnet.network.nodes import AbstractInput, CSRMNodes, Input, Nodes, _by_sign
+from bindsnet.network.shapes.base import change_count
 from bindsnet.network.topology import (
     AbstractConnection,
     AbstractMulticompartmentConnection,
 )
 from bindsnet.utils import time_steps
+
+
+def _outside_inference_mode(method):
+    """
+    ``method`` of a network, done outside ``torch.inference_mode()`` when it is called in it:
+    what a network keeps from one run to the next may not be made there, because nothing can
+    write into it afterwards. A network that was itself made in that mode stays in it.
+    """
+
+    @functools.wraps(method)
+    def outside(self, *args, **kwargs):
+        if torch.is_inference_mode_enabled() and not self._made_in_inference_mode():
+            with torch.inference_mode(False), torch.no_grad():
+                return method(self, *args, **kwargs)
+        return method(self, *args, **kwargs)
+
+    return outside
 
 
 def load(
@@ -502,6 +521,7 @@ class Network(torch.nn.Module):
                 )
             seen[id(stream)] = name
 
+    @_outside_inference_mode
     def run(
         self,
         inputs: Dict[str, Union[torch.Tensor, Stream]],
@@ -772,6 +792,15 @@ class Network(torch.nn.Module):
         for c in self.connections:
             self.connections[c].normalize()
 
+    def _made_in_inference_mode(self) -> bool:
+        # In whole or in part. Torch counts no changes of a tensor that was made there.
+        own = [*self.parameters(), *self.buffers()]
+        for c in self.connections.values():
+            own += [getattr(f, "value", None) for f in getattr(c, "pipeline", ())]
+            shape = getattr(c, "topology", None)
+            own += [getattr(shape, name) for name in getattr(shape, "state", ())]
+        return any(isinstance(x, torch.Tensor) and change_count(x) is None for x in own)
+
     def _check_signs(self) -> None:
         # A layer that wants excitation and inhibition apart gets one number per neuron from
         # each connection, so all its weights must have the same sign.
@@ -815,6 +844,15 @@ class Network(torch.nn.Module):
                         "connection was built with, whose spikes it reads"
                     )
 
+    @_outside_inference_mode
+    def load_state_dict(self, *args, **kwargs):
+        # language=rst
+        """
+        As ``torch.nn.Module.load_state_dict``.
+        """
+        return super().load_state_dict(*args, **kwargs)
+
+    @_outside_inference_mode
     def reset_state_variables(self) -> None:
         # language=rst
         """
