@@ -1367,10 +1367,13 @@ class MSTDP(MCC_LearningRule):
         _step_traces(self, s_pre, s_post, kwargs)
         # Copies: a layer may write into its spikes in place.
         self._prev_source_s, self._prev_target_s = s_pre.clone(), s_post.clone()
-        delay = self.connection._delay
-        learns = delay is not None and delay.per_synapse and delay._learns
-        # No copy: the shape gets another tensor when they change.
-        self._past_delays = self.connection.topology._delays if learns else None
+        delay, kept = self.connection._delay, None
+        if delay is not None and delay.per_synapse:
+            # ``delay._learns`` takes ten times as long, at every step.
+            if type(delay.learning_rule) is not NoOp:
+                # No copy: the shape gets another tensor when they change.
+                kept = self.connection.topology._delays
+        self._past_delays = kept
 
     def reset_state_variables(self) -> None:
         # language=rst
