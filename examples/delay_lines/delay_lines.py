@@ -12,10 +12,12 @@ learns: the weights are random. Handwritten digits: 25 groups that each see one 
 the image, and weights that learn with the rule of Diehl & Cook.
 
 Beside the example stand the same network with learning switched (on for speech, off for
-digits), the usual network where every neuron receives every input, and a classifier that sees
-only how many spikes each input had. Two readouts turn the spike counts of the neurons into an
-answer: the vote of the neurons, each for the class it fired most for, and a linear classifier.
-They can disagree about which network is better.
+digits), the usual network where every neuron receives every input, with learning and without,
+and a classifier that sees only how many spikes each input had. The usual network without
+learning keeps the settings that were chosen for learning, so it shows what learning does to
+that network and not the best that can be had without learning. Two readouts turn the spike
+counts of the neurons into an answer: the vote of the neurons, each for the class it fired most
+for, and a linear classifier.
 
 How a run goes: the weights learn from ``--n_train`` examples, shown once (if the network
 learns). Then they are fixed, and the thresholds start again from 0 and adapt to the first
@@ -51,8 +53,8 @@ BATCH = 100  # examples side by side while nothing changes
 # Times in ms, potentials and weights in mV. ``norm``: sum of the input weights of a neuron.
 # ``width``: size of the patch of a group, in channels or pixels; None: a neuron receives every
 # input. ``recurrent``: spread of random weights among the neurons. ``rate`` and ``x_tar``: the
-# learning rule. All values were chosen on training data, those of the usual network from as
-# many random tries as those of the examples.
+# learning rule. All values were chosen by random search on training data: for speech among 600
+# designs of the example and 200 of the usual network, for digits among 200 of each.
 DESIGNS = {
     "shd": {
         "example": dict(
@@ -318,6 +320,14 @@ def answers(network, design, data, chosen):
     return torch.cat(counts)
 
 
+def input_counts(data, chosen):
+    """How many spikes each input has in every chosen example, all there is without a network."""
+    counts = torch.empty(len(chosen), data.n_inputs)
+    for k, i in enumerate(chosen):
+        counts[k] = data[i].sum(0)
+    return counts
+
+
 def linear(counts, labels, test_counts):
     """A linear classifier on the square roots of spike counts."""
     scale = StandardScaler().fit(counts.sqrt().numpy())
@@ -381,10 +391,7 @@ def main():
         start = time.perf_counter()
         torch.manual_seed(args.seed)  # so that no row depends on the rows before it
         if row == "counts":
-            a, b = (
-                torch.stack([data[i].sum(0) for i in some]).float()
-                for data, some in ((train, chosen), (test, asked))
-            )
+            a, b = input_counts(train, chosen), input_counts(test, asked)
             result = {}
         else:
             name, learns = ROWS[args.data][row]

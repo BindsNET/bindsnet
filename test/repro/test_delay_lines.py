@@ -9,6 +9,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 from bindsnet.learning.MCC_learning import DiehlAndCook
 from bindsnet.models import DiehlAndCook2015
@@ -123,9 +126,9 @@ def test_delays_are_copies_that_come_later(learns):
     x = example.prepare(spikes, design)
     x = torch.cat([x, x.new_zeros(220, x.shape[1])])
     shifted = torch.zeros_like(x)
+    pooled = spikes.view(80, 70, 10).any(2)
     for k in range(8):
-        part = slice(70 * k, 70 * (k + 1))
-        shifted[30 * k :, part] = x[: len(x) - 30 * k, part]
+        shifted[30 * k : 30 * k + 80, 70 * k : 70 * (k + 1)] = pooled
     late.run({"X": x[:, None]}, time=len(x))
     by_hand.run({"X": shifted[:, None]}, time=len(x))
     a, b = (net.monitors["spikes"].get("s") for net in (late, by_hand))
@@ -216,7 +219,8 @@ def test_usual_network_is_the_model(data):
 def test_nothing_changes_while_it_is_measured():
     """
     The thresholds adapt first and then stay; an example gets the same counts alone and beside
-    others.
+    others. (With one spike per step the winner is drawn at random, so there only the numbers
+    of single neurons differ.)
 
     Caught: ``network.train(False)`` left out (the check in ``answers`` stops the run).
     """
@@ -243,11 +247,9 @@ def test_pooled_channels_and_silence():
     ]
 
 
-def test_readouts():
+def test_vote():
     """
-    Both readouts find a class that one group of neurons answers.
-
-    Caught: the training counts given to ``logreg_predict``.
+    Caught: the vote read from the training counts.
     """
     draw = torch.Generator().manual_seed(0)
     labels, truth = torch.arange(60) % 3, torch.randint(3, (30,), generator=draw)
@@ -255,8 +257,107 @@ def test_readouts():
         torch.poisson(1.0 + 20.0 * (torch.arange(9) % 3 == y[:, None]), generator=draw)
         for y in (labels, truth)
     )
-    assert torch.equal(example.linear(a, labels, b), truth)
     assert torch.equal(example.vote(a, labels, b, 3), truth)
+
+
+def test_linear_readout():
+    """
+    The linear readout is scikit-learn's classifier on scaled square roots of the counts, on
+    data where the details change answers.
+
+    Caught: the square root left out; the scale taken from the test counts; ``C=1``.
+    """
+    draw = torch.Generator().manual_seed(0)
+    labels = torch.randint(4, (80,), generator=draw)
+    rate = (1 + 0.4 * torch.rand(4, 30, generator=draw)) * torch.logspace(0, 2, 30)
+    a = torch.poisson(rate[labels] + 1, generator=draw)
+    other = rate[torch.randint(4, (400,), generator=draw)] * torch.logspace(1, -1, 30)
+    b = torch.poisson(other, generator=draw)
+    reference = make_pipeline(
+        StandardScaler(), LogisticRegression(C=0.1, max_iter=5000)
+    )
+    reference.fit(np.sqrt(a.numpy()), labels.numpy())
+    expected = torch.from_numpy(reference.predict(np.sqrt(b.numpy())))
+    assert torch.equal(example.linear(a, labels, b), expected)
+
+
+def test_recurrent_connections():
+    """
+    A tenth of the pairs of neurons, none with itself, with the spread of the design; they are
+    in the network. The usual network has none.
+
+    Caught: the connection left out; ``0.1 * n`` without the square root.
+    """
+    design = example.DESIGNS["shd"]["example"]
+    wiring = _wire(design, "shd")
+    w = wiring["recurrent"]
+    assert not w.diagonal().any()
+    assert w.count_nonzero() / w.numel() == pytest.approx(0.1, abs=0.005)
+    assert w[w != 0].std().item() == pytest.approx(2 / 40**0.5, rel=0.03)
+    network = example.build(design, wiring, learns=False)
+    assert torch.equal(network.connections["Ae", "Ae"].pipeline[0].value, w)
+    usual = _small("shd", "usual")
+    network = example.build(usual, _wire(usual, "shd"), learns=False)
+    assert ("Ae", "Ae") not in network.connections
+
+
+def test_settings_that_were_chosen():
+    """
+    The settings with which the numbers of the documentation were measured.
+
+    Caught: ``rate`` of the digits ten times higher.
+    """
+    keys = "n groups width pool recurrent inh one_spike tc_decay tc_trace theta_plus norm rate x_tar"
+    chosen = {
+        ("shd", "example"): (400, 5, 60, 10, 2, 30, False, 30, 20, 0.2, 47.7, 1e-4 / 3, 3),
+        ("shd", "usual"): (400, 1, None, 1, 0, 30, True, 100, 20, 0.05, 58.1, 0.00472, 0.181),
+        ("mnist", "example"): (400, 25, 2.5, 1, 0, 30, True, 100, 50, 0.2, 12.6, 0.00155, 0.589),
+        ("mnist", "usual"): (400, 1, None, 1, 0, 30, True, 10, 50, 0.05, 90, 0.0296, 0.789),
+    }  # fmt: skip
+    for (data, name), values in chosen.items():
+        design = dict(example.DESIGNS[data][name])
+        delays = design.pop("delays")
+        assert design == dict(zip(keys.split(), values)), (data, name)
+        eight = (data, name) == ("shd", "example")
+        assert delays == ([0, 30, 60, 90, 120, 150, 180, 210] if eight else [0])
+
+
+def _write_mnist(folder):
+    # Image k is lit in row k only, and its label is 9 - k; the same in both parts.
+    raw = folder / "TorchvisionDatasetWrapper" / "raw"
+    raw.mkdir(parents=True)
+    images = np.zeros((10, 28, 28), np.uint8)
+    images[np.arange(10), np.arange(10)] = 255
+    for part in ("train", "t10k"):
+        head = np.array([2051, 10, 28, 28], ">i4").tobytes()
+        (raw / f"{part}-images-idx3-ubyte").write_bytes(head + images.tobytes())
+        head = np.array([2049, 10], ">i4").tobytes()
+        labels = np.arange(9, -1, -1, dtype=np.uint8).tobytes()
+        (raw / f"{part}-labels-idx1-ubyte").write_bytes(head + labels)
+
+
+def test_digits(tmp_path):
+    """
+    Label and image belong together, a white pixel fires at 128 Hz, and the spikes repeat for
+    the same seed, part and image only.
+
+    Caught: brightness 12; labels shifted by one; ``+ train`` left out of ``first_seed``.
+    """
+    _write_mnist(tmp_path)
+    train, test = (example.Digits(tmp_path, part, 0) for part in (True, False))
+    assert train.data.train and not test.data.train
+    assert train.labels.tolist() == list(range(9, -1, -1))
+    total = 0
+    for k in range(10):
+        spikes = train[k]
+        assert spikes.shape == (250, 784) and spikes.dtype == torch.bool
+        lit = spikes.any(0).view(28, 28).any(1)
+        assert lit.nonzero().tolist() == [[k]]
+        total += spikes.sum().item()
+        assert torch.equal(spikes, train[k]) and not torch.equal(spikes, test[k])
+        assert not torch.equal(spikes, example.Digits(tmp_path, True, 1)[k])
+    # 32 spikes per pixel are expected; 280 pixels.
+    assert total / 280 == pytest.approx(32, rel=0.05)
 
 
 class _MadeUp:
@@ -273,32 +374,79 @@ class _MadeUp:
         return spikes & (half == self.labels[i])
 
 
-def test_main(tmp_path, monkeypatch):
+@pytest.mark.parametrize("data", ["shd", "mnist"])
+def test_main(data, tmp_path, monkeypatch):
     """
-    The whole script on made-up recordings: all rows, the same numbers from the same seed,
-    and an answer to an easy question. The rows do not depend on which others are asked for.
+    The whole script on made-up recordings. Every row has the design of its name, learns or
+    does not, adapts to the first training examples, and is fitted on the training part and
+    measured on the test part. The rows do not depend on which others are asked for.
 
-    Caught: ``torch.manual_seed`` left out of the loop over the rows (they then depend on
-    their order: one spike per step is drawn at random).
+    Caught: the weights that ``learn`` returns thrown away; a row with the wrong design, or
+    that does not learn; the training part read for the test; thresholds adapted to the last
+    examples; ``torch.manual_seed`` left out of the loop over the rows; the wiring drawn
+    without the seed.
     """
-    monkeypatch.setitem(example.DATA, "shd", (_MadeUp, ""))
+    monkeypatch.setitem(example.DATA, data, (_MadeUp, ""))
     for name in ("example", "usual"):
-        design = {**example.DESIGNS["shd"][name], "n": 40}
-        monkeypatch.setitem(example.DESIGNS["shd"], name, design)
+        design = {**example.DESIGNS[data][name], "n": 100, "rate": 0.01}
+        monkeypatch.setitem(example.DESIGNS[data], name, design)
+    if data == "mnist":  # the made-up inputs lie in a line, not in an image
+        design = {**example.DESIGNS[data]["example"], "width": 60.0}
+        monkeypatch.setitem(example.DESIGNS[data], "example", design)
+    calls = {"wire": [], "adapt": [], "answers": [], "input_counts": []}
+
+    def spy(name):
+        function = getattr(example, name)
+
+        def call(*args):
+            result = function(*args)
+            seed = args[2].initial_seed() if name == "wire" else None
+            calls[name].append((args, result, seed))
+            return result
+
+        monkeypatch.setattr(example, name, call)
+
+    for name in calls:
+        spy(name)
+    learning = "example_learning" if data == "shd" else "example_no_learning"
+    expected = {
+        "example": ("example", data == "mnist"),
+        learning: ("example", data == "shd"),
+        "usual": ("usual", True),
+        "usual_no_learning": ("usual", False),
+    }
     results = []
     for rows in ([], ["--rows", "usual", "example", "counts"]):
         out = tmp_path / "out.json"
-        few = ["--n_train", "20", "--n_adapt", "3", "--n_test", "8"]
-        monkeypatch.setattr("sys.argv", ["x", *few, *rows, "--out", str(out)])
+        few = ["--n_train", "20", "--n_adapt", "3", "--n_test", "8", "--seed", "5"]
+        command = ["x", "--data", data, *few, *rows, "--out", str(out)]
+        monkeypatch.setattr("sys.argv", command)
         example.main()
         results.append(json.loads(out.read_text())["results"])
         for row in results[-1].values():
             row.pop("minutes")
-    assert list(results[0]) == [*example.ROWS["shd"], "counts"]
+    assert list(results[0]) == [*expected, "counts"]
     assert results[1] == {
         row: results[0][row] for row in ("usual", "example", "counts")
     }
     assert results[0]["counts"]["linear"] == results[0]["example"]["linear"] == 1
+
+    (part_a, chosen), (part_b, asked) = (
+        args for args, _, _ in calls["input_counts"][:2]
+    )
+    assert part_a.train and not part_b.train
+    assert len(set(chosen)) == 20 and len(set(asked)) == 8
+    for k, (name, learns) in enumerate(expected.values()):
+        (design, *_), drawn, seed = calls["wire"][k]
+        assert design is example.DESIGNS[data][name] and seed == 5
+        (design, used, shown, some), _, _ = calls["adapt"][k]
+        assert design is example.DESIGNS[data][name]
+        assert shown.train and some == chosen[:3]
+        moved = (used["input"] - drawn["input"]).abs().max()
+        assert moved > 1e-3 if learns else torch.equal(used["input"], drawn["input"])
+        fitted, measured = (args for args, _, _ in calls["answers"][2 * k : 2 * k + 2])
+        assert fitted[2].train and fitted[3] == chosen
+        assert not measured[2].train and measured[3] == asked
 
 
 def _write_shd(folder):
