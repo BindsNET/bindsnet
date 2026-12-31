@@ -1704,6 +1704,7 @@ class MulticompartmentConnection(AbstractMulticompartmentConnection):
             # A limit or a weight may be changed through ``.data``, which is not counted.
             vars(f).pop("_bounds", None)
             vars(f).pop("_held", None)
+            vars(f).pop("_bounded", None)
             f.normalize()
 
     def reset_state_variables(self) -> None:

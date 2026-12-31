@@ -80,6 +80,7 @@ def _rule_classes(module, base):
 
 RULES = _rule_classes(learning, learning.LearningRule)
 MCC_RULES = _rule_classes(mcc_learning, mcc_learning.MCC_LearningRule)
+MCC_RULES.pop("DelaySTDP")  # not for weights
 
 
 def _pattern(batch, n, offset):

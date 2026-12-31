@@ -1323,7 +1323,8 @@ class Delay(AbstractFeature):
     run, a synapse with a delay of its own goes on with the P+ of its new delay, as if it had
     always had it. With one delay per source neuron, P+ keeps what really arrived.
 
-    Delays per synapse can learn: give ``learning_rule=DelaySTDP``.
+    Delays per synapse can learn: give ``learning_rule=DelaySTDP``. That goes with every
+    rule of the weights but ``MSTDP`` with ``zero_lag=False``, and not with ``Updating``.
     """
 
     op = "spikes"
@@ -1412,6 +1413,8 @@ class Delay(AbstractFeature):
         value = _read_tensor("value", value, dtype=torch.float32, device=device)
         if self.per_synapse and not value.dim():
             value = value.expand(self._value.shape).clone()
+        elif self.per_synapse and self._learns and value is not self._value:
+            value = value.clone()  # it is changed in place
         self._value = value
 
     def compute(self, s) -> torch.Tensor:
@@ -1673,8 +1676,23 @@ class Delay(AbstractFeature):
                 why = f"does not go with {f.name!r}, which takes the mean of the spikes"
             elif isinstance(f, _Adaptation):
                 why = f"does not go with {f.name!r}, which reads one row of spikes"
+            elif self._learns and isinstance(f, Updating):
+                why = f"that learns does not go with {f.name!r}: it is updated last"
+            elif self._learns and self._reads_late(f):
+                why = (
+                    f"that learns does not go with the MSTDP of {f.name!r}, which reads "
+                    "the step before with the delays of this one: take MSTDPET or "
+                    "zero_lag=True"
+                )
         if why:
             raise ValueError(f"feature {self.name!r}: one delay per synapse {why}")
+
+    @staticmethod
+    def _reads_late(f) -> bool:
+        from ..learning.MCC_learning import MSTDP
+
+        rule = getattr(f, "learning_rule", None)
+        return isinstance(rule, MSTDP) and not rule.zero_lag
 
     def _check_values(self, value: torch.Tensor) -> None:
         if not (0 <= self.max_delay < float("inf")):

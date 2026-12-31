@@ -36,12 +36,14 @@ def network(
     dt=1.0,
     weight_first=False,
     learns=True,
+    reduction=None,
 ):
     net = Network(dt=dt, batch_size=batch)
     traces = dict(traces=True, traces_additive=additive, tc_trace=TAU)
     net.add_layer(Input(shape=SOURCE, **traces), "in")
     net.add_layer(LIFNodes(shape=TARGET, thresh=-64.5, refrac=0, **traces), "out")
-    options = dict(learning_rule=M.DelaySTDP, nu=nu) if learns else {}
+    options = dict(learning_rule=M.DelaySTDP, nu=nu, reduction=reduction)
+    options = options if learns else {}
     delay = tf.Delay("d", start.clone(), max_delay=longest, **options)
     options = {} if rule is None else {"nu": (0.01, 0.02)}
     weight = tf.Weight("w", W.clone(), learning_rule=rule, range=[-2.0, 2.0], **options)
@@ -226,6 +228,7 @@ def test_a_new_longest_delay():
     delay.max_delay = 9.0
     run(net, random_spikes(60, 1, SOURCE))
     assert 6 < delay.value.max() <= 9
+    parts(net)[1].update(learning=True)  # as in the middle of a run
     delay.max_delay = 5.0
     with pytest.raises(ValueError, match="from 0 to max_delay = 5 ms"):
         run(net, random_spikes(5, 1, SOURCE))
@@ -302,6 +305,74 @@ def test_refused(value, rule, message):
     delay = tf.Delay("d", value, max_delay=6.0, learning_rule=rule)
     with pytest.raises(ValueError, match=message):
         T.MulticompartmentConnection(*layers, "cpu", [delay, tf.Weight("w", W.clone())])
+
+
+def small(rule, *more, start=2.0, nu=(0.0, 1.0), **options):
+    """One neuron that fires at 1 ms, and a delay of 2 ms to one that fires at 3 ms."""
+    net = Network()
+    net.add_layer(Input(1, traces=True), "in")
+    net.add_layer(Input(1, traces=True), "out")
+    value = torch.full((1, 1), start)
+    delay = tf.Delay("d", value, max_delay=5.0, learning_rule=M.DelaySTDP, nu=nu)
+    weight = tf.Weight(
+        "w", torch.zeros(1, 1), range=[-9.0, 9.0], learning_rule=rule, nu=(1.0, 1.0)
+    )
+    weight.kwargs.update(options)
+    parent = {"delay": delay, "weight": weight}
+    features = [delay, weight, *(tf.Updating(k, parent[k]) for k in more)]
+    conn = T.MulticompartmentConnection(*net.layers.values(), "cpu", features)
+    net.add_connection(conn, "in", "out")
+    a = (torch.arange(8) == 1).view(8, 1, 1)
+    net.run({"in": a, "out": a.roll(2, 0)}, time=8, reward=1.0)
+    return weight.value.item(), delay.value.item()
+
+
+@pytest.mark.parametrize("rule, more", [(M.MSTDPET, {}), (M.MSTDP, {"zero_lag": True})])
+def test_reward_rules(rule, more):
+    """Florian's P+ z + P- s for a spike that arrives when the target fires: 1 - 1 = 0."""
+    assert small(rule, **more) == pytest.approx((0.0, 1.0), abs=1e-6)
+
+
+def test_refused_beside_delays_that_learn():
+    """``MSTDP`` reads the step before with the delays of this one (weight 0.95 in place of
+    0), and ``Updating`` moves a change of delays or weights into the middle of a step.
+
+    Caught: each check left out.
+    """
+    with pytest.raises(ValueError, match="MSTDPET or zero_lag=True"):
+        small(M.MSTDP)
+    for more in ("delay", "weight"):
+        with pytest.raises(ValueError, match="does not go with '" + more):
+            small(M.PostPre, more)
+
+
+def test_a_value_set_by_hand():
+    """The tensor that was given stays as it is, and what is written between two runs is
+    checked, also through ``.data``.
+
+    Caught: the tensor itself taken; the check left out after learning.
+    """
+    net, given = network(), START.clone()
+    delay = parts(net)[0]
+    delay.value = given
+    run(net, random_spikes(60, 1, SOURCE))
+    assert torch.equal(given, START) and not torch.equal(delay.value.data, START)
+    for wrong in (50.0, -3.0):
+        delay.value.data[0, 0] = wrong
+        with pytest.raises(ValueError, match="from 0 to max_delay"):
+            run(net, random_spikes(5, 1, SOURCE))
+
+
+def test_reduction():
+    """The mean over the samples, by the loop with rates divided by their number.
+
+    Caught: ``reduction`` not passed on, or not used.
+    """
+    spikes = random_spikes(50, 3, SOURCE)
+    net = network((0.6, 0.6), 3, None, reduction=torch.mean)
+    out = run(net, spikes)
+    d, _ = one_by_one(spikes.flatten(2), out, START, W, (0.2, 0.2), None, False, 6.0)
+    torch.testing.assert_close(parts(net)[0].value.data, d, atol=1e-4, rtol=0)
 
 
 def test_only_for_a_delay():

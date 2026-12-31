@@ -1076,7 +1076,7 @@ class DelaySTDP(MCC_LearningRule):
     paper. Both see the delays as they were at the start of the step.
 
     A delay that grows can deliver a spike a second time, a step later (eqs. 19, 20). That
-    ends after two times if no change is above half a time step.
+    ends after two times if every change is below half a time step.
     """
 
     def __init__(
