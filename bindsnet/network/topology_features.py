@@ -1321,9 +1321,9 @@ class Delay(AbstractFeature):
 
     ``MSTDP`` and ``MSTDPET`` keep a trace of the arrivals, P+. When a delay changes during a
     run, a synapse with a delay of its own goes on with the P+ of its new delay, as if it had
-    always had it. With one delay per source neuron, P+ keeps what really arrived. ``MSTDP``
-    forms the eligibility of a step in the next one: by the delays of that step if they
-    learn, and by the new ones if delays per synapse that do not learn were set between.
+    always had it. With one delay per source neuron, P+ keeps what really arrived. The
+    reward that ``MSTDP`` gets a step later meets what arrived by the delays of the step
+    before.
 
     Delays per synapse can learn: give ``learning_rule=DelaySTDP``. That goes with every
     rule of the weights, and not with ``Updating``.

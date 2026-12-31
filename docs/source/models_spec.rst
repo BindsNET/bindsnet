@@ -435,6 +435,7 @@ the layers. Delays stay between 0 and ``max_delay``.
   step at a time.
 * ``MSTDP`` lets the reward of a step meet the eligibility of the step before (eq. 3.9 of
   Florian 2007), and reads that step with the delays it had, not with those it left behind.
+  That also holds for delays per synapse that are set by hand.
 * Not with ``Updating``, which would move a change of delays or weights into the middle of a
   step.
 

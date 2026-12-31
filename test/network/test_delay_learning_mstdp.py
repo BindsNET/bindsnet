@@ -464,22 +464,27 @@ def test_a_file_for_fixed_delays_and_back():
         for net in (learns, still):
             run(net, spikes[at : at + 1], reward[at : at + 1])
         assert torch.equal(learned(learns)[1], learned(still)[1])
-        rule = parts(still)[1].update_rule
-        assert rule._past_delays is None
         learns.load_state_dict(still.state_dict())
         run(learns, spikes[at + 1 :], reward[at + 1 :])
 
 
-def test_delays_set_between_two_steps():
-    """Caught: the delays set by hand used for the step before."""
-    spikes, reward = random_spikes(STEPS, 1, SOURCE), rewards().tolist()
-    changed, same = network(), network()
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("learns", [True, False])
+def test_delays_set_between_two_steps(learns, batch):
+    """Also delays that do not learn: the reward meets what arrived by the old ones.
+
+    Caught: the delays set by hand used for the step before.
+    """
+    spikes, reward = random_spikes(STEPS, batch, SOURCE), rewards().tolist()
+    changed, same = (network(batch, learns=learns) for _ in range(2))
     for net in (changed, same):
         run(net, spikes[:20], reward[:20])
+    before = learned(changed)[1].clone()
     parts(changed)[0].value = START.flip(0)
     for net in (changed, same):
         run(net, spikes[20:21], reward[20:21])
     assert torch.equal(learned(changed)[1], learned(same)[1])
+    assert not torch.equal(learned(changed)[1], before)
 
 
 def test_a_new_longest_delay():
@@ -570,10 +575,10 @@ def test_eligibility_can_be_read():
 
 
 def test_delays_that_rest():
-    """With rates of 0 it is a network with fixed delays, bit for bit; and with fixed delays
-    the rule keeps nothing more than before.
+    """With rates of 0 it is a network with fixed delays, bit for bit; and while delays stay
+    as they are, no second shape is made for the step before.
 
-    Caught: the delays kept for every connection.
+    Caught: a copy of the delays kept.
     """
     spikes, reward = random_spikes(STEPS, 2, SOURCE), rewards().tolist()
     with pytest.warns(UserWarning, match="nu is set to"):
@@ -583,8 +588,6 @@ def test_delays_that_rest():
         run(net, spikes, reward)
     for a, b in zip(learned(still), learned(fixed), strict=True):
         assert torch.equal(a, b)
-    assert parts(fixed)[1].update_rule._past_delays is None
-    assert not [k for k in fixed.state_dict() if "past_delays" in k]
     assert parts(fixed)[1].topology._earlier is None
 
 

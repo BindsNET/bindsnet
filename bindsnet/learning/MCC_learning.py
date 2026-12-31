@@ -1246,7 +1246,8 @@ class MSTDP(MCC_LearningRule):
         "average_buffer_index",
     )
     p_plus = p_minus = _prev_source_s = _prev_target_s = None
-    # In steps, one per synapse, if they learn: they change before the eligibility is made.
+    # In steps, if every synapse has its own: they may learn, or be set by hand, before the
+    # eligibility is made.
     _past_delays = None
     average_buffer = None
     average_buffer_index = 0
@@ -1367,13 +1368,10 @@ class MSTDP(MCC_LearningRule):
         _step_traces(self, s_pre, s_post, kwargs)
         # Copies: a layer may write into its spikes in place.
         self._prev_source_s, self._prev_target_s = s_pre.clone(), s_post.clone()
-        delay, kept = self.connection._delay, None
-        if delay is not None and delay.per_synapse:
-            # ``delay._learns`` takes ten times as long, at every step.
-            if type(delay.learning_rule) is not NoOp:
-                # No copy: the shape gets another tensor when they change.
-                kept = self.connection.topology._delays
-        self._past_delays = kept
+        delay = self.connection._delay
+        each = delay is not None and delay.per_synapse
+        # No copy: the shape gets another tensor when they change.
+        self._past_delays = self.connection.topology._delays if each else None
 
     def reset_state_variables(self) -> None:
         # language=rst
