@@ -223,6 +223,34 @@ the second rate of `PostPre` from 3,000 digits on, and with the label the rate a
 10,000 digits on and the equal rates from 300 on. There a wider search might find better ones.
 Measured with the code of 0.4.0 before its release, 2026-12, and PyTorch 2.14.1.
 
+**Four newer rules**, measured in the same way, with the same digits, first weights and input
+spikes for each seed (mean over 5 seeds; code of these rules before their release, 2026-12):
+
+| Rule | 100 | 300 | 1,000 | 3,000 | 10,000 | 20,000 |
+|---|---|---|---|---|---|---|
+| `TripletSTDP`, visual cortex | 0.484 | 0.597 | 0.712 | 0.803 | 0.858 | 0.840 |
+| `TripletSTDP`, hippocampus | 0.476 | 0.578 | 0.711 | 0.809 | 0.856 | 0.828 |
+| `DiehlAndCook`, fixed inhibition, its strength tuned too | 0.518 | 0.581 | 0.719 | 0.813 | 0.864 | 0.869 |
+| `DiehlAndCook`, inhibition learns (`InhibitorySTDP`) | 0.518 | 0.583 | 0.698 | 0.815 | 0.851 | 0.843 |
+| *with the label:* `BTSP`, one plateau after each digit | 0.606 | 0.682 | 0.769 | 0.795 | 0.807 | 0.785 |
+| *with the label:* `PostPre`, label clamped, wider search | 0.619 | 0.673 | 0.738 | 0.712 | 0.650 | 0.648 |
+
+- **`TripletSTDP` does not need fewer digits than `PostPre`.** At 20,000 both versions are
+  ahead, by 0.02 and 0.01, which does not hold after correction for the six sizes.
+  Tuning chose no weakening (first `nu` 0) at every size; the second `nu` was 3e-3 up to 1,000
+  digits and 1e-2 or 3e-2 above. Amplitudes: Pfister & Gerstner 2006, Tables 3 and 4, the
+  minimal nearest-spike fits, divided by their sum of strengthening.
+- **Inhibition that learns does not help here.** At 20,000 digits it is 0.027 behind fixed
+  inhibition of the best strength; the slowest rate that was tried was the best one.
+- **`BTSP` is better than `PostPre` with the label from 1,000 digits on**, by 0.03 to 0.16. At
+  100 and 300 digits no difference was found. It too loses accuracy from 10,000 to 20,000.
+  Both rates of `--nu` were 0.5 at 100 digits, 0.02 from 300 to 10,000, and 0.01 at 20,000.
+- **STDP that a non-spiking cell controls** (`PostPre(signal=...)`, Ivanov & Michmizos 2021) was
+  measured in another network, a liquid of 1,000 neurons with a trained output layer, so its
+  numbers do not belong beside these, and its script is not in this repository. Over a tuned
+  fixed rate it was better by 0.006, 0.013 and 0.016 at 3,000, 10,000 and 20,000 digits, and
+  not at fewer.
+
 ### The models against their papers
 Three tests of the changes that bring the models closer to their papers (100 neurons or
 filters, seeds 0, 1 and 2, CPU, MNIST, 10,000 test images; mean over the seeds).

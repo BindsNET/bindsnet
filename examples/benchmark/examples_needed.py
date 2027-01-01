@@ -28,6 +28,23 @@ With ``--clamp_label`` one neuron of the ten that belong to the digit's class is
 spike at every step of the training, as in ``examples/mnist/supervised_mnist.py``. Such a
 rule gets the label while it learns; the table keeps it apart from rules that do not.
 
+With ``--plateau_label`` each training digit is followed by one step in which one neuron of
+the ten of its class, the one that ``--clamp_label`` would choose, has a plateau potential;
+no spike is forced. It is for ``BTSP``, whose learning rate is the second number of
+``--nu`` (the first counts inputs after a plateau, and here none comes after it). The
+weights of a neuron then add up to ``norm`` from the start, and the rule keeps their sum::
+
+    python examples_needed.py run --rule BTSP --plateau_label --nu 0.05 0.05 ...
+
+``--inh`` sets the strength of the inhibition between the neurons, 120 if it is left out.
+With ``--learn_inhibition RATE HZ LARGEST`` the inhibitory weights start at that strength
+and learn with ``InhibitorySTDP``, which pulls every neuron to a firing rate of ``HZ``.
+They stay between 0 and ``LARGEST``, and no neuron inhibits itself. This needs ``--rule
+DiehlAndCook``: that rule does not read the traces of the excitatory neurons, which are
+built in another way here::
+
+    python examples_needed.py run --rule DiehlAndCook --learn_inhibition 0.1 5 480 ...
+
 The digits and the first weights of a run depend only on ``--seed`` and ``--n_train``, and
 its input spikes on ``--intensity`` too: rules with the same three numbers get the same
 ones. Seeds, and sizes with one seed, are drawn independently, but from the same 50,000
@@ -56,6 +73,9 @@ import bindsnet.learning.MCC_learning as learning_rules
 from bindsnet.evaluation import all_activity, assign_labels, proportion_weighting
 from bindsnet.models import DiehlAndCook2015
 from bindsnet.network.monitors import Monitor
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MulticompartmentConnection
+from bindsnet.network.topology_features import Weight
 
 LEVELS = (0.5, 0.6, 0.7)
 N_CLASSES = 10
@@ -90,13 +110,51 @@ def load(root):
     }
 
 
-def build(rule, nu, rule_args, batch_size, norm):
+def learn_inhibition(net, strength, rate, target_rate, largest):
+    """Lets the inhibitory weights of the network learn; they start at ``strength``."""
+    # The rule needs traces that add up, on both sides. The layer "Ai" has none, so it is
+    # built again, and with it its two connections.
+    ae, old = net.layers["Ae"], net.layers["Ai"]
+    ae.traces_additive = True
+    constants = ("rest", "reset", "thresh", "refrac", "tc_decay")
+    ai = LIFNodes(
+        n=old.n,
+        traces=True,
+        traces_additive=True,
+        tc_trace=ae.tc_trace.item(),
+        **{name: getattr(old, name).item() for name in constants},
+    )
+    to_ai = net.connections["Ae", "Ai"].w.clone()
+    del net.connections["Ae", "Ai"], net.connections["Ai", "Ae"], net.layers["Ai"]
+    net.add_layer(ai, name="Ai")
+    itself = torch.eye(ai.n, dtype=torch.bool)
+    excite = Weight("weight", to_ai, range=[0, to_ai.max().item()])
+    inhibit = Weight(
+        "weight",
+        torch.full((ai.n, ae.n), -float(strength)),
+        range=[-largest, 0],
+        mask=itself,
+        nu=rate,
+        learning_rule=learning_rules.InhibitorySTDP,
+        target_rate=target_rate,
+    )
+    for source, target, feature in (("Ae", "Ai", excite), ("Ai", "Ae", inhibit)):
+        ends = net.layers[source], net.layers[target]
+        connection = MulticompartmentConnection(*ends, "cpu", [feature])
+        net.add_connection(connection, source=source, target=target)
+
+
+def build(rule, nu, rule_args, batch_size, norm, inhibition=None, plateau_label=False):
     p = PROTOCOL
+    inhibition = inhibition or dict(strength=p["inh"])
+    if plateau_label:
+        plateau = Input(n=p["n_neurons"])
+        rule_args = {**rule_args, "signal": plateau}
     net = DiehlAndCook2015(
         n_inpt=784,
         n_neurons=p["n_neurons"],
         exc=p["exc"],
-        inh=p["inh"],
+        inh=inhibition["strength"],
         theta_plus=p["theta_plus"],
         norm=norm,
         nu=nu,
@@ -105,28 +163,39 @@ def build(rule, nu, rule_args, batch_size, norm):
         learning_rule=rule,
         learning_rule_kwargs=rule_args,
     )
+    if plateau_label:
+        net.add_layer(plateau, name="plateau")
+    if "rate" in inhibition:
+        learn_inhibition(net, **inhibition)
     spikes = Monitor(net.layers["Ae"], ["s"], time=p["steps"], batch_size=batch_size)
     net.add_monitor(spikes, "spikes")
     return net, spikes
 
 
-def show(net, spikes, digits, intensity, generator, **kwargs):
-    """Shows the digits side by side; the number of spikes ``[digit, neuron]``."""
+def show(net, spikes, digits, intensity, generator, plateau=None, **kwargs):
+    """Shows the digits side by side; the number of spikes ``[digit, neuron]``.
+
+    ``plateau``: the neurons that have a plateau after the digit, ``[digit, neuron]``.
+    """
     steps, k = PROTOCOL["steps"], len(digits)
     # A Poisson process in steps of 1 ms; a white pixel has the rate ``intensity`` in Hz.
     p = digits.float() / 255 * intensity / 1000
     x = torch.rand(steps, k, 1, 28, 28, generator=generator) < p[None, :, None]
     net.run({"X": x}, time=steps, **kwargs)
     counts = spikes.get("s").view(steps, k, -1).float().sum(0)
+    if plateau is not None:
+        # A step of its own without input: every input spike came before the plateau.
+        net.run({"X": torch.zeros_like(x[:1]), "plateau": plateau[None]}, time=1)
     net.reset_state_variables()
     return counts
 
 
-def frozen_copy(net, rule, nu, rule_args):
+def frozen_copy(net, rule, nu, rule_args, **options):
     """The trained network, for many digits side by side, with nothing that learns."""
     # The network brings the sum of the weights to ``norm`` after every showing, also when
     # nothing learns. Here they have it already: ``None`` keeps them from being rounded.
-    copy, spikes = build(rule, nu, rule_args, PROTOCOL["test_batch"], None)
+    batch = PROTOCOL["test_batch"]
+    copy, spikes = build(rule, nu, rule_args, batch, None, **options)
     for key, connection in net.connections.items():
         copy.connections[key].w.copy_(connection.w)
     copy.layers["Ae"].theta.copy_(net.layers["Ae"].theta)
@@ -137,18 +206,45 @@ def frozen_copy(net, rule, nu, rule_args):
 def answers(net, spikes, digits, intensity, generator):
     batch = PROTOCOL["test_batch"]
     assert len(digits) % batch == 0, f"{len(digits)} digits, {batch} side by side"
-    before = net.connections["X", "Ae"].w.clone(), net.layers["Ae"].theta.clone()
+    before = {key: c.w.clone() for key, c in net.connections.items()}
+    theta = net.layers["Ae"].theta.clone()
     counts = torch.cat(
         [show(net, spikes, d, intensity, generator) for d in digits.split(batch)]
     )
-    assert torch.equal(before[0], net.connections["X", "Ae"].w), "weights changed"
-    assert torch.equal(before[1], net.layers["Ae"].theta), "thresholds changed"
+    for key, w in before.items():
+        assert torch.equal(w, net.connections[key].w), f"weights {key} changed"
+    assert torch.equal(theta, net.layers["Ae"].theta), "thresholds changed"
     return counts
 
 
-def run(rule, nu, rule_args, clamp_label, intensity, n_train, seed, measure_on, data):
-    """One rule, one number of digits, one seed: see the top of this file."""
+def run(
+    rule,
+    nu,
+    rule_args,
+    clamp_label,
+    intensity,
+    n_train,
+    seed,
+    measure_on,
+    data,
+    inhibition=None,
+    plateau_label=False,
+):
+    """One rule, one number of digits, one seed: see the top of this file.
+
+    ``inhibition``: None for that of the protocol, or its ``strength``, and if it learns
+    also ``rate``, ``target_rate`` and ``largest``.
+    """
     p = PROTOCOL
+    if clamp_label and plateau_label:
+        raise ValueError(
+            "the label comes as clamped spikes or as plateaus, not as both"
+        )
+    if inhibition and "rate" in inhibition and rule is not learning_rules.DiehlAndCook:
+        raise ValueError(
+            "inhibition that learns needs --rule DiehlAndCook: other rules read the "
+            "traces of the excitatory neurons, which add up here and elsewhere do not"
+        )
     if not 0 < n_train <= len(data["pool"][0]) or n_train % p["test_batch"]:
         raise ValueError(
             f"n_train={n_train}: give a multiple of {p['test_batch']}, at most "
@@ -163,25 +259,33 @@ def run(rule, nu, rule_args, clamp_label, intensity, n_train, seed, measure_on, 
 
     # 1. Training. The first weights, then the draws of the layer "Ae" while it runs.
     torch.manual_seed(seeds["network"])
-    net, spikes = build(rule, nu, rule_args, 1, p["norm"])
+    options = dict(inhibition=inhibition, plateau_label=plateau_label)
+    norm = None if plateau_label else p["norm"]  # BTSP keeps the sum itself
+    net, spikes = build(rule, nu, rule_args, 1, norm, **options)
     first = net.connections["X", "Ae"].w.clone()
     first *= p["norm"] / first.sum(0)  # as the network does after the first digit
+    if plateau_label:
+        net.connections["X", "Ae"].w.copy_(first)
     train_spikes, pick = make("train"), np.random.default_rng(seeds["clamp"])
     per_class = p["n_neurons"] // N_CLASSES
     trained_with = 0.0
     start = time.perf_counter()
     for digit, label in zip(digits, labels):
         kwargs = {}
-        if clamp_label:
+        if clamp_label or plateau_label:
             neuron = per_class * int(label) + int(pick.integers(per_class))
+        if clamp_label:
             kwargs["clamp"] = {"Ae": torch.tensor([neuron])}
+        if plateau_label:
+            kwargs["plateau"] = torch.zeros(1, p["n_neurons"])
+            kwargs["plateau"][0, neuron] = 1
         counts = show(net, spikes, digit[None], intensity, train_spikes, **kwargs)
         trained_with += counts.sum().item()
     seconds_train = time.perf_counter() - start
 
     # 2. Labels for the neurons, from the same digits.
     start = time.perf_counter()
-    net, spikes = frozen_copy(net, rule, nu, rule_args)
+    net, spikes = frozen_copy(net, rule, nu, rule_args, **options)
     counts = answers(net, spikes, digits, intensity, make("label"))
     assigned, proportions, _ = assign_labels(counts[:, None], labels, N_CLASSES)
     seconds_label = time.perf_counter() - start
@@ -197,7 +301,17 @@ def run(rule, nu, rule_args, clamp_label, intensity, n_train, seed, measure_on, 
         "own_groups": all_activity(counts[:, None], groups, N_CLASSES),
     }
     w = net.connections["X", "Ae"].w
+    learned = {}
+    if inhibition and "rate" in inhibition:
+        others_only = ~torch.eye(p["n_neurons"], dtype=torch.bool)
+        size = -net.connections["Ai", "Ae"].w[others_only]
+        learned = dict(
+            inhibition_mean=size.mean().item(),
+            inhibition_at_0=(size == 0).float().mean().item(),
+            inhibition_at_largest=(size == inhibition["largest"]).float().mean().item(),
+        )
     return dict(
+        **learned,
         **{name: (g == truth).float().mean().item() for name, g in guesses.items()},
         n_measured=len(truth),
         silent=(counts.sum(1) == 0).float().mean().item(),
@@ -214,6 +328,13 @@ def run(rule, nu, rule_args, clamp_label, intensity, n_train, seed, measure_on, 
 
 
 SETTINGS = ("rule", "nu", "rule_args", "clamp_label", "intensity", "protocol")
+# In a result only if they were given.
+OPTIONS = ("inhibition", "plateau_label")
+
+
+def settings_of(result):
+    values = [result[s] for s in SETTINGS] + [result.get(s) for s in OPTIONS]
+    return json.dumps(values)
 
 
 def cells(results):
@@ -224,7 +345,7 @@ def cells(results):
         row.setdefault(r["n_train"], []).append(r)
     for key, row in out.items():
         for n, runs in row.items():
-            if len({json.dumps([r[s] for s in SETTINGS]) for r in runs}) > 1:
+            if len({settings_of(r) for r in runs}) > 1:
                 raise ValueError(f"{key}, {n} digits: runs with different settings")
             if len({r["seed"] for r in runs}) < len(runs):
                 raise ValueError(f"{key}, {n} digits: one seed more than once")
@@ -243,11 +364,16 @@ def digits_for(level, means):
 def table(results):
     """Text tables: rules without the label in training, and rules that get it."""
     lines = []
-    for clamped, title in (
+    for labelled, title in (
         (False, "Rules without labels during training"),
         (True, "Rules that get the label during training"),
     ):
-        rows = sorted(cells(r for r in results if r["clamp_label"] == clamped).items())
+        some = [
+            r
+            for r in results
+            if (r["clamp_label"] or r.get("plateau_label", False)) == labelled
+        ]
+        rows = sorted(cells(some).items())
         if not rows:
             continue
         sizes = sorted({n for _, row in rows for n in row})
@@ -287,6 +413,7 @@ def table(results):
                 lines.append(
                     f"  - {n:,}: {r['rule']}, nu {r['nu']}, {r['rule_args']}, "
                     f"{r['intensity']:g} Hz"
+                    + (f", inhibition {r['inhibition']}" if "inhibition" in r else "")
                 )
         lines.append("")
     return "\n".join(lines)
@@ -312,6 +439,11 @@ def main():
         "--rule_arg", type=rule_argument, action="append", metavar="NAME=VALUE"
     )
     p.add_argument("--clamp_label", action="store_true")
+    p.add_argument("--plateau_label", action="store_true", help="for the rule BTSP")
+    p.add_argument("--inh", type=float, help="strength of the inhibition")
+    p.add_argument(
+        "--learn_inhibition", type=float, nargs=3, metavar=("RATE", "HZ", "LARGEST")
+    )
     p.add_argument("--intensity", type=float, required=True, help="Hz of a white pixel")
     p.add_argument("--n_train", type=int, required=True)
     p.add_argument("--seed", type=int, required=True)
@@ -332,7 +464,17 @@ def main():
         return
     torch.set_num_threads(args.threads)
     rule_args = dict(args.rule_arg or [])
-    arm = args.arm or args.rule + ("_clamped" if args.clamp_label else "")
+    label = "_clamped" * args.clamp_label + "_plateau" * args.plateau_label
+    arm = args.arm or args.rule + label
+    options = {}
+    if args.inh is not None or args.learn_inhibition:
+        strength = PROTOCOL["inh"] if args.inh is None else args.inh
+        options["inhibition"] = dict(strength=strength)
+        if args.learn_inhibition:
+            names = ("rate", "target_rate", "largest")
+            options["inhibition"].update(zip(names, args.learn_inhibition))
+    if args.plateau_label:
+        options["plateau_label"] = True
     result = dict(
         arm=arm,
         rule=args.rule,
@@ -347,14 +489,16 @@ def main():
         threads=args.threads,
         torch=str(torch.__version__),
         bindsnet=bindsnet.__file__,
+        **options,
     )
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    values = "_".join(f"{v:g}" for v in (*args.nu, *rule_args.values()))
+    values = (*args.nu, *rule_args.values(), *options.get("inhibition", {}).values())
+    values = "_".join(f"{v:g}" for v in values)
     file = out / f"{arm}_{values}_{args.measure_on}_{args.n_train}_{args.seed}.json"
     if file.exists():
         old = json.loads(file.read_text())
-        same = all(old[k] == json.loads(json.dumps(result[k])) for k in SETTINGS)
+        same = settings_of(old) == settings_of(result)
         sys.exit(None if same else f"{file} has other settings: give another --arm")
     result.update(
         run(
@@ -367,6 +511,7 @@ def main():
             args.seed,
             args.measure_on,
             load(args.data),
+            **options,
         )
     )
     part = file.with_suffix(".part")
