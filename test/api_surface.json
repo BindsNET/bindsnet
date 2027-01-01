@@ -1,9 +1,9 @@
 {
  "meta": {
-  "reason": "Network.load_state_dict does its work outside torch.inference_mode()",
-  "date": "2026-12-27",
-  "commit": "c94a268",
-  "python": "3.11.9",
+  "reason": "new: the votes most_spiked and top_percent in bindsnet.evaluation, and run_until_spikes in bindsnet.pipeline",
+  "date": "2026-12-31",
+  "commit": "5384b96",
+  "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
  "history": [
@@ -181,6 +181,11 @@
    "date": "2026-12-27",
    "commit": "c94a268",
    "reason": "Network.load_state_dict does its work outside torch.inference_mode()"
+  },
+  {
+   "date": "2026-12-31",
+   "commit": "5384b96",
+   "reason": "new: the votes most_spiked and top_percent in bindsnet.evaluation, and run_until_spikes in bindsnet.pipeline"
   }
  ],
  "surface": {
@@ -348,8 +353,10 @@
   "bindsnet.evaluation.evaluation.assign_labels": "(spikes, labels, n_labels, rates=None, alpha=1.0)",
   "bindsnet.evaluation.evaluation.logreg_fit": "(spikes, labels, logreg)",
   "bindsnet.evaluation.evaluation.logreg_predict": "(spikes, logreg)",
+  "bindsnet.evaluation.evaluation.most_spiked": "(spikes, assignments, n_labels, n_groups=1)",
   "bindsnet.evaluation.evaluation.ngram": "(spikes, ngram_scores, n_labels, n)",
   "bindsnet.evaluation.evaluation.proportion_weighting": "(spikes, assignments, proportions, n_labels)",
+  "bindsnet.evaluation.evaluation.top_percent": "(spikes, assignments, n_labels, percent, count_neurons=False)",
   "bindsnet.evaluation.evaluation.update_ngram_scores": "(spikes, labels, n_labels, n, ngram_scores)",
   "bindsnet.learning.MCC_learning.DiehlAndCook": "(connection, *args, x_tar=0.0, mu=1.0, **kwargs)",
   "bindsnet.learning.MCC_learning.DiehlAndCook.update": "(self, **kwargs)",
@@ -742,6 +749,7 @@
   "bindsnet.pipeline.environment_pipeline.EnvironmentPipeline.reset_state_variables": "(self)",
   "bindsnet.pipeline.environment_pipeline.EnvironmentPipeline.step_": "(self, gym_batch, **kwargs)",
   "bindsnet.pipeline.environment_pipeline.EnvironmentPipeline.train": "(self, **kwargs)",
+  "bindsnet.pipeline.repeat.run_until_spikes": "(network, rates, time, monitor, *, min_spikes, stronger, max_repeats, input_layer='X', **kwargs)",
   "bindsnet.preprocessing.preprocessing.AbstractPreprocessor": "()",
   "bindsnet.preprocessing.preprocessing.AbstractPreprocessor.process": "(self, csvfile, use_cache=True, cachedfile='./processed/data.pt')",
   "bindsnet.utils.col2im_indices": "(cols, x_shape, kernel_height, kernel_width, padding=(0, 0), stride=(1, 1))",

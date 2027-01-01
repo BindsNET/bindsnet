@@ -5,6 +5,7 @@ from bindsnet.pipeline.dataloader_pipeline import (
     TorchVisionDatasetPipeline,
 )
 from bindsnet.pipeline.environment_pipeline import EnvironmentPipeline
+from bindsnet.pipeline.repeat import run_until_spikes
 
 __all__ = [
     "EnvironmentPipeline",
@@ -12,4 +13,5 @@ __all__ = [
     "DataLoaderPipeline",
     "TorchVisionDatasetPipeline",
     "action",
+    "run_until_spikes",
 ]

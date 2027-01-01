@@ -17,10 +17,10 @@ from bindsnet.analysis.plotting import (
     plot_weights,
 )
 from bindsnet.datasets import MNIST
-from bindsnet.encoding import PoissonEncoder, poisson
 from bindsnet.evaluation import all_activity, assign_labels, proportion_weighting
 from bindsnet.models import IncreasingInhibitionNetwork
 from bindsnet.network.monitors import Monitor
+from bindsnet.pipeline import run_until_spikes
 from bindsnet.utils import get_square_assignments, get_square_weights
 
 parser = argparse.ArgumentParser()
@@ -99,7 +99,7 @@ network.to(device)
 
 # Load MNIST data.
 dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
+    None,
     None,
     root=os.path.join("..", "..", "data", "MNIST"),
     download=True,
@@ -170,24 +170,20 @@ def set_inhibition(progress):
     network.Y_to_Y.w.copy_(-(c * distance.sqrt()).clamp(max=c_max))
 
 
-def show(inputs, image):
-    """
-    Shows a digit to the network. A digit with fewer than five spikes is shown again with a
-    highest rate that is 32 Hz higher, as in Diehl & Cook (2015): with conductances the
-    thresholds come so near to the reversal potential that a weak input gives no spike.
-    """
-    network.run(inputs=inputs, time=time)
-    for again in range(1, 20):
-        if spikes["Y"].get("s").sum() >= 5:
-            break
-        network.reset_state_variables()
-        stronger = 1 + 32 * again / intensity
-        rates = (stronger * image).clamp(max=1000 / dt)
-        again_inputs = poisson(
-            datum=rates, dt=dt, time=int(time / dt), spike_dtype=torch.bool
-        )
-        inputs["X"] = again_inputs.view(int(time / dt), 1, 1, 28, 28).to(device)
-        network.run(inputs=inputs, time=time)
+def show(image):
+    # A digit with fewer than five spikes is shown again with a highest rate that is 32 Hz
+    # higher, as in Diehl & Cook (2015): with conductances the thresholds come so near to
+    # the reversal potential that a weak input gives no spike.
+    answer, _ = run_until_spikes(
+        network,
+        image.view(1, 1, 28, 28),
+        time,
+        spikes["Y"],
+        min_spikes=5,
+        stronger=32 / intensity,
+        max_repeats=19,
+    )
+    return answer.squeeze()
 
 
 n_steps = n_epochs * min(n_train, len(dataset))
@@ -212,11 +208,6 @@ for epoch in range(n_epochs):
     for step, batch in enumerate(dataloader):
         if step == n_train:
             break
-
-        # Get next input sample.
-        inputs = {
-            "X": batch["encoded_image"].view(int(time / dt), 1, 1, 28, 28).to(device)
-        }
 
         if step % update_inhibation_weights == 0:
             seen = epoch * min(n_train, len(dataset)) + step
@@ -281,8 +272,7 @@ for epoch in range(n_epochs):
         labels.append(batch["label"])
 
         # Run the network on the input.
-        show(inputs, batch["image"])
-        temp_spikes = spikes["Y"].get("s").squeeze()
+        temp_spikes = show(batch["image"])
 
         # Get voltage recording.
         exc_voltages = som_voltage_monitor.get("v")
@@ -294,7 +284,7 @@ for epoch in range(n_epochs):
         # Optionally plot various simulation information.
         if plot and step % plot_interval == 0:
             image = batch["image"].view(28, 28)
-            inpt = inputs["X"].view(time, 784).sum(0).view(28, 28)
+            inpt = spikes["X"].get("s").view(time, 784).sum(0).view(28, 28)
             input_exc_weights = network.connections[("X", "Y")].w
             square_weights = get_square_weights(
                 input_exc_weights.view(784, n_neurons), n_sqrt, 28
@@ -329,7 +319,7 @@ set_inhibition(1.0)
 
 # Load MNIST data.
 test_dataset = MNIST(
-    PoissonEncoder(time=time, dt=dt, spike_dtype=torch.bool),
+    None,
     None,
     root=os.path.join("..", "..", "data", "MNIST"),
     download=True,
@@ -354,16 +344,8 @@ pbar = tqdm(total=n_test)
 for step, batch in enumerate(test_dataset):
     if step >= n_test:
         break
-    # Get next input sample.
-    inputs = {"X": batch["encoded_image"].view(int(time / dt), 1, 1, 28, 28)}
-    if gpu:
-        inputs = {k: v.cuda() for k, v in inputs.items()}
-
-    # Run the network on the input.
-    show(inputs, batch["image"])
-
-    # Add to spikes recording.
-    spike_record[0] = spikes["Y"].get("s").squeeze()
+    # Run the network on the input and record its spikes.
+    spike_record[0] = show(batch["image"])
 
     # Convert the array of labels into a tensor
     label_tensor = torch.tensor(batch["label"], device=device)

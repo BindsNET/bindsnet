@@ -36,6 +36,14 @@ bindsnet.pipeline.environment\_pipeline module
    :undoc-members:
    :show-inheritance:
 
+bindsnet.pipeline.repeat module
+-------------------------------
+
+.. automodule:: bindsnet.pipeline.repeat
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 
 Module contents
 ---------------

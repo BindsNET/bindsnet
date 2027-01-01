@@ -23,6 +23,15 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   saved by an older version get the exact pause when they are loaded. The old pause cannot
   be restored with an option.
 
+### Added
+- `bindsnet.evaluation.most_spiked` and `top_percent`: the votes "most-spiked" and "top
+  percent" of Saunders et al. 2018 (arXiv 1808.08173), as in the text of the paper;
+  `n_groups` and `count_neurons` give the votes of its authors' program, which differ.
+- `bindsnet.pipeline.run_until_spikes`: shows an example again with higher rates until a
+  layer gives enough spikes, as in Diehl & Cook 2015. `examples/mnist/SOM_LM-SNNs.py` uses
+  it; a seeded run of this example ends with another score than before, for the random
+  numbers come in another order after the first labelling.
+
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close
   their open security alerts. The notebook tools (`notebook`, `jupyterlab`) are installed

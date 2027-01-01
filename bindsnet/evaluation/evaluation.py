@@ -202,6 +202,132 @@ def proportion_weighting(
     return predictions
 
 
+def _label_with_most(votes: torch.Tensor) -> torch.Tensor:
+    # language=rst
+    """
+    The label with the most votes, the lowest one of several that are equal.
+
+    :param votes: Votes of shape ``(n_samples, n_labels)``, none negative.
+    :return: Labels of shape ``(n_samples,)``, ``-1`` where nobody voted.
+    """
+    predictions = votes.argmax(1)
+    predictions[votes.sum(1) == 0] = -1
+    return predictions
+
+
+def _spike_counts(
+    spikes: torch.Tensor, assignments: torch.Tensor, n_labels: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    # language=rst
+    """
+    Spikes of each neuron, and which neuron has which label.
+
+    :param spikes: Spikes of shape ``(n_samples, time, n_neurons)``.
+    :param assignments: Labels of the neurons, of shape ``(n_neurons,)``.
+    :param n_labels: The number of target labels in the data.
+    :return: Counts of shape ``(n_samples, n_neurons)``, and a matrix of shape
+        ``(n_neurons, n_labels)`` with 1 at the label of a neuron. The row of a neuron
+        without a label is 0.
+    """
+    counts = spikes.sum(1)
+    if counts.is_sparse:
+        counts = counts.to_dense()
+
+    labels = torch.arange(n_labels, device=counts.device)
+    has_label = assignments.to(counts.device).view(-1, 1) == labels
+    return counts.float(), has_label.float()
+
+
+def most_spiked(
+    spikes: torch.Tensor,
+    assignments: torch.Tensor,
+    n_labels: int,
+    n_groups: int = 1,
+) -> torch.Tensor:
+    # language=rst
+    """
+    Classify data with the label of the neuron that fired most: the vote "most-spiked" of
+    `(Saunders et al. 2018) <https://arxiv.org/abs/1808.08173>`_, Sect. III.F.
+
+    The program of the authors does something else than their text says: the neuron that
+    fired most is found in each filter of the convolution, and these winners vote with
+    their spikes. ``n_groups=<number of filters>`` does that. The spikes of a
+    convolutional layer of shape ``(n_filters, height, width)``, flattened to
+    ``(n_samples, time, -1)``, are in the right order.
+
+    :param spikes: Spikes of shape ``(n_samples, time, n_neurons)``.
+    :param assignments: A vector of shape ``(n_neurons,)`` of neuron label assignments.
+    :param n_labels: The number of target labels in the data.
+    :param n_groups: The layer is cut into this many groups of neighbouring neurons, and
+        each has a winner, the first one of several that are equal. 1: one winner in the
+        whole layer, as in the text of the paper.
+    :return: Predictions tensor of shape ``(n_samples,)``. ``-1`` where no winner fired
+        and has a label.
+    """
+    counts, has_label = _spike_counts(spikes, assignments, n_labels)
+    n_samples, n_neurons = counts.shape
+    if n_groups < 1 or n_neurons % n_groups:
+        raise ValueError(f"{n_neurons} neurons do not form {n_groups} equal groups")
+
+    grouped = counts.view(n_samples, n_groups, n_neurons // n_groups)
+    winners = grouped.argmax(2, keepdim=True)
+    votes = torch.zeros_like(grouped).scatter_(2, winners, grouped.gather(2, winners))
+    return _label_with_most(votes.view(n_samples, n_neurons) @ has_label)
+
+
+def top_percent(
+    spikes: torch.Tensor,
+    assignments: torch.Tensor,
+    n_labels: int,
+    percent: float,
+    count_neurons: bool = False,
+) -> torch.Tensor:
+    # language=rst
+    """
+    Classify data as ``all_activity`` does, but only the most active neurons vote: the
+    vote "top percent" of `(Saunders et al. 2018) <https://arxiv.org/abs/1808.08173>`_,
+    Sect. III.F.
+
+    A neuron votes if it has more spikes than the percentile ``100 - percent`` of the
+    layer. Neurons exactly at that value do not vote. So if more than ``percent`` of the
+    neurons share the highest count, nobody votes and the answer is ``-1``; this happens
+    when neurons fire only once or twice. If fewer than ``percent`` of the neurons fire at
+    all, each of them votes, and the result is that of ``all_activity``, except where two
+    labels are equal.
+
+    The program of the authors does something else than their text says: each of these
+    neurons has one vote, however often it fired, and the label with the most neurons
+    wins. ``count_neurons=True`` does that.
+
+    :param spikes: Spikes of shape ``(n_samples, time, n_neurons)``.
+    :param assignments: A vector of shape ``(n_neurons,)`` of neuron label assignments.
+    :param n_labels: The number of target labels in the data.
+    :param percent: How many percent of the neurons may vote, between 0 and 100. 10 in the
+        paper.
+    :param count_neurons: ``False``: the label with the highest average number of spikes
+        wins, as in the text of the paper. The average is over all neurons with that
+        label, voting or not, as in ``all_activity``; the paper does not say which it
+        means. ``True``: the label with the most voting neurons wins.
+    :return: Predictions tensor of shape ``(n_samples,)``. ``-1`` where no neuron with a
+        label votes.
+    """
+    if not 0 < percent < 100:
+        raise ValueError(f"percent must be between 0 and 100, not {percent}")
+    counts, has_label = _spike_counts(spikes, assignments, n_labels)
+
+    # A percentile lies between two neighbours in the order of the counts. Being above it
+    # is the same as being above the lower neighbour. (torch.quantile stops at 16 million
+    # numbers, fewer than 10,000 samples of 2,450 neurons.)
+    below = int((counts.size(1) - 1) * (100 - percent) / 100 + 1e-9)
+    cut = counts.kthvalue(below + 1, dim=1, keepdim=True).values
+    voters = counts > cut
+
+    if count_neurons:
+        return _label_with_most(voters.float() @ has_label)
+    votes = (counts * voters) @ has_label
+    return _label_with_most(votes / has_label.sum(0).clamp(min=1))
+
+
 def _ngrams(activity: torch.Tensor, n: int) -> Iterator[Tuple[int, ...]]:
     # language=rst
     """
