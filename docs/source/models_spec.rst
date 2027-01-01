@@ -299,6 +299,23 @@ says how a source and a target spike in the same step count (the supplement of V
 was not checked); here each finds the other in its trace, so the pair counts twice, as it does
 in ``PostPre``. Validated in ``test/network/test_rule_inhibitory.py``.
 
+``rate_control``, 0 by default, is an addition of BindsNET and not part of these papers: a slow
+control that brings the average rate itself to :math:`\rho_0`. It is inspired by the integral
+control of a neuron's threshold in Harnack, Pelko, Chaillet, Chitour & van Rossum (2015),
+*PLoS Comput. Biol.* 11:e1004357, and by the moving target of the inhibitory rule in Miehl &
+Gjorgjieva (2022), *PLoS Comput. Biol.* 18:e1010682, eq. (23). Each target neuron uses
+:math:`f\alpha` in place of :math:`\alpha`, with
+
+.. math::
+
+   \dot{\bar r} = (s_\text{post} - \bar r) / 2.5\,\text{s}, \qquad
+   \dot f = k\,(1 - \bar r / \rho_0), \qquad 0 \le f \le 5,
+
+where :math:`s_\text{post}` is the train of its spikes, :math:`k` the ``rate_control`` per
+second, and :math:`f = 1`, :math:`\bar r = \rho_0` at the start. The rate first falls too low,
+and at high target rates it can begin to swing: ``bindsnet/learning/README.md`` says what was
+tested.
+
 Reward-modulated STDP (``MSTDP``, ``MSTDPET``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Three-factor rules: a STDP-like eligibility signal is gated by a scalar **reward**.

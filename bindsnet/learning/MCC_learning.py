@@ -1064,7 +1064,34 @@ class InhibitorySTDP(MCC_LearningRule):
     ``dt``, where a trace already holds the spikes of its own step, that would settle at a
     lower rate: 4.88 Hz in place of 5 for steps of 1 ms. The rule therefore works out the
     :math:`\\alpha` that belongs to ``target_rate``, see :attr:`alpha`.
+
+    With ``rate_control`` above 0 the average rate itself comes to ``target_rate``. This is
+    an addition of BindsNET, not part of the papers above. It is inspired by `Harnack et al.
+    (2015) <https://doi.org/10.1371/journal.pcbi.1004357>`_, where a neuron corrects its own
+    average rate through its threshold, and by `Miehl & Gjorgjieva (2022)
+    <https://doi.org/10.1371/journal.pcbi.1010682>`_, where the target of an inhibitory rule
+    moves with the rate. Each target neuron multiplies :math:`\\alpha` by a factor
+    :math:`f` of its own, which starts at 1, moves slowly and stays between 0 and 5:
+
+    .. math::
+
+        \\dot f = k\\,(1 - \\bar r / \\rho_0)
+
+    with :math:`k` the ``rate_control``, :math:`\\rho_0` the ``target_rate`` and
+    :math:`\\bar r` the neuron's own rate, averaged over the last 2.5 s. The samples of a
+    batch share :math:`f`, as they share the weights, and so do the neurons of an output
+    channel of a convolution.
     """
+
+    # What the control carries. Tensors in the form of ``connection.post``, with one
+    # sample; None until its first step.
+    state = ("average_rate", "alpha_factor")
+    average_rate = None  # Hz
+    alpha_factor = None
+
+    rate_control = 0.0  # of a rule saved whole before it had a control
+    _average_over = 2500.0  # ms
+    _largest_factor = 5.0
 
     _alpha = None
 
@@ -1073,6 +1100,7 @@ class InhibitorySTDP(MCC_LearningRule):
         connection: AbstractMulticompartmentConnection,
         *args,
         target_rate: float,
+        rate_control: float = 0.0,
         **kwargs,
     ) -> None:
         # language=rst
@@ -1088,9 +1116,14 @@ class InhibitorySTDP(MCC_LearningRule):
         :param target_rate: The firing rate of the target neurons around the source
             spikes, in Hz, at which the weights stop changing. The average rate can
             differ, see above. Agnes et al. use 5 Hz.
+        :param rate_control: Speed, per second, at which a slow control brings the average
+            rate of each target neuron to ``target_rate``; 0, the default, is the rule of
+            the papers. 0.01 was tested most. ``bindsnet/learning/README.md`` says how long
+            it takes and where it fails.
         """
         super().__init__(connection, *args, **kwargs)
         self.target_rate = target_rate
+        self.rate_control = rate_control
         self._check()
 
     def _check(self) -> None:
@@ -1111,6 +1144,11 @@ class InhibitorySTDP(MCC_LearningRule):
         if not isinstance(rate, Number) or not 0 < rate < math.inf:
             raise ValueError(
                 f"target_rate takes a rate in Hz above 0, not {rate!r:.60}"
+            )
+        k = self.rate_control
+        if not isinstance(k, Number) or not 0 <= k < math.inf:
+            raise ValueError(
+                f"rate_control takes a speed per second, 0 or above, not {k!r:.60}"
             )
         if not (torch.as_tensor(self.max) <= 0).all():
             raise ValueError(
@@ -1158,14 +1196,16 @@ class InhibitorySTDP(MCC_LearningRule):
         ``target_rate * dt * (m_pre + m_post)``, with ``dt`` in seconds and ``m =
         trace_scale / (1 - exp(-dt / tc_trace))`` for the trace of each side. For equal
         traces of size 1 that is ``2 * target_rate * dt / (1 - exp(-dt / tc_trace))``,
-        which is 0.205 for 5 Hz, steps of 1 ms and 20 ms.
+        which is 0.205 for 5 Hz, steps of 1 ms and 20 ms. With ``rate_control`` each target
+        neuron multiplies it by its ``alpha_factor``.
         """
         # Every step asks, so the constants are read past ``Module.__getattr__``.
         source, target, kept = self.source, self.target, self._alpha
         a, b = source._buffers, target._buffers
         traces = a["trace_scale"], a["trace_decay"], b["trace_scale"], b["trace_decay"]
         constants = (self.max, *traces)
-        key = self.dt, self.target_rate, source.traces_additive, target.traces_additive
+        additive = source.traces_additive, target.traces_additive
+        key = self.dt, self.target_rate, self.rate_control, *additive
         if (
             kept is None
             or kept[0] != key
@@ -1186,9 +1226,44 @@ class InhibitorySTDP(MCC_LearningRule):
         c, rate = self.connection, self.nu[0]
         alpha = self.alpha
         if self._on(0, rate):
+            if self.rate_control:
+                alpha = alpha * self._control(c.post("s"))
             self.add(c.pre("s"), c.post("x") - alpha, rate, -1.0)
             self.add(c.pre("x"), c.post("s"), rate, -1.0)
         super().update(**kwargs)
+
+    def _control(self, s_post: torch.Tensor) -> torch.Tensor:
+        # One step of the slow control; the factor of each target neuron. Beyond the
+        # neurons, a convolution has dimensions of position: those share their weights.
+        # In double precision, because the change of a step is below the last digit of a
+        # single one.
+        shared = (0, *range(2, s_post.dim()))
+        s = s_post.mean(shared, keepdim=True, dtype=torch.float64)
+        if self.alpha_factor is None:
+            with torch.inference_mode(False):  # they may outlive that mode
+                self.alpha_factor = torch.ones(s.shape, dtype=s.dtype, device=s.device)
+                self.average_rate = self.alpha_factor * self.target_rate
+        dt, mean, factor = self.dt, self.average_rate, self.alpha_factor
+        kept = math.exp(-dt / self._average_over)
+        mean.mul_(kept).add_(s, alpha=(1 - kept) * 1000 / dt)
+        k = self.rate_control * dt / 1000
+        factor.add_(k).sub_(mean, alpha=k / self.target_rate)
+        factor.clamp_(0.0, self._largest_factor)
+        return factor.to(s_post.dtype)
+
+    def reset_state_variables(self) -> None:
+        # language=rst
+        """
+        Clears nothing: what the slow control has learned stays, like the weights.
+        """
+
+    def load_state_tensors(self, tensors: dict) -> None:
+        # language=rst
+        """
+        As for every rule. A control that was not saved starts afresh.
+        """
+        self.average_rate = self.alpha_factor = None
+        super().load_state_tensors(tensors)
 
 
 class DiehlAndCook(MCC_LearningRule):

@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "MCC_learning.InhibitorySTDP, the rule of Vogels et al. 2011 for inhibitory synapses",
+  "reason": "InhibitorySTDP(rate_control=...), an optional slow control of the average rate",
   "date": "2026-12-31",
-  "commit": "b2c917b",
+  "commit": "da755dc",
   "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
@@ -206,6 +206,11 @@
    "date": "2026-12-31",
    "commit": "b2c917b",
    "reason": "MCC_learning.InhibitorySTDP, the rule of Vogels et al. 2011 for inhibitory synapses"
+  },
+  {
+   "date": "2026-12-31",
+   "commit": "da755dc",
+   "reason": "InhibitorySTDP(rate_control=...), an optional slow control of the average rate"
   }
  ],
  "surface": {
@@ -383,7 +388,9 @@
   "bindsnet.learning.MCC_learning.DiehlAndCook.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.Hebbian": "(connection, *args, **kwargs)",
   "bindsnet.learning.MCC_learning.Hebbian.update": "(self, **kwargs)",
-  "bindsnet.learning.MCC_learning.InhibitorySTDP": "(connection, *args, target_rate, **kwargs)",
+  "bindsnet.learning.MCC_learning.InhibitorySTDP": "(connection, *args, target_rate, rate_control=0.0, **kwargs)",
+  "bindsnet.learning.MCC_learning.InhibitorySTDP.load_state_tensors": "(self, tensors)",
+  "bindsnet.learning.MCC_learning.InhibitorySTDP.reset_state_variables": "(self)",
   "bindsnet.learning.MCC_learning.InhibitorySTDP.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule": "(connection, feature_value=None, range=None, nu=None, reduction=None, decay=0.0, enforce_polarity=False, feature=None, signal=None, signal_var='s', **kwargs)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.add": "(self, pre, post, rate, sign, slot='')",

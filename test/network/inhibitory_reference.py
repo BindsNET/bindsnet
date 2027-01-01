@@ -224,3 +224,36 @@ def reference(
                 sizes[t, i, j] = w[i, j]
 
     return sizes
+
+
+def controlled_target(
+    s_post: np.ndarray, rate_hz: float, speed: float, dt_ms: float
+) -> np.ndarray:
+    """
+    The slow control of the average rate, an addition of BindsNET: the target rate that
+    each neuron uses at every step. Not from the papers above. In continuous time::
+
+        d mean / dt   = (S_post(t) - mean) / 2.5 s
+        d target / dt = speed * (rate - mean),    0 <= target <= 5 * rate
+
+    Both start at ``rate``. In a step the mean decays and takes in the spikes of the
+    step, then the target moves, and the weights of the step use this new target.
+
+    :param s_post: Spikes of the neurons, ``[time, copies, n]``. Copies are what shares
+        the target of a neuron: the samples of a batch, or the positions of a channel.
+    :param speed: Per second.
+    :return: The target rates in Hz, ``[time, n]``.
+    """
+    steps, copies, n = s_post.shape
+    decay = math.exp(-dt_ms / 2500.0)
+    out = np.zeros((steps, n))
+    for j in range(n):
+        mean = target = rate_hz
+        for t in range(steps):
+            spikes = sum(float(s_post[t, c, j]) for c in range(copies)) / copies
+            # ``spikes`` in one step are a rate of 1000 / dt times as many per second.
+            mean = mean * decay + (1 - decay) * spikes * 1000.0 / dt_ms
+            target += speed * dt_ms / 1000.0 * (rate_hz - mean)
+            target = min(max(target, 0.0), 5 * rate_hz)
+            out[t, j] = target
+    return out

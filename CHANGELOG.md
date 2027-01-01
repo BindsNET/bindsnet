@@ -66,6 +66,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   above `target_rate`, in Hz, and weakens where it spikes below. The average rate settles
   near `target_rate`, not at it: 14% below in our test of the paper's network. An example
   is in `bindsnet/learning/README.md`.
+- `InhibitorySTDP(rate_control=...)`: a slow control that brings the average rate of each
+  target neuron to `target_rate`; 0.01 per second was tested most. Off by default. It is an
+  addition of BindsNET, inspired by Harnack et al. (2015) and Miehl & Gjorgjieva (2022). The
+  rate first falls too low and needs minutes to settle, and at 10 Hz and above the rates
+  can begin to swing: see `bindsnet/learning/README.md`.
 
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close

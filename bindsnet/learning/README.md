@@ -165,15 +165,53 @@ connection = MCC_Connection(inhibitory, target, w=torch.zeros(400, 10), wmin=-10
 **The average rate is near `target_rate`, not at it.** The rule holds the rate around the
 inhibitory spikes. In a test with the paper's network (one neuron, target 6.25 Hz) the
 average settled 14% below the target when inhibition followed the signals of excitation, as
-in the authors' own program, and 52% above it when it followed other signals. If you need an
-exact average, measure the settled rate, multiply `target_rate` by wanted / measured, and
-measure again when the input changes.
+in the authors' own program, and 52% above it when it followed other signals. If you need the
+average itself at `target_rate`, give `rate_control=0.01`.
+
+**`rate_control`: the average at `target_rate`.** A slow control, off by default. Each target
+neuron follows its own average rate and moves its target until the average is right; the
+number is the speed, per second. It is an addition of BindsNET, not part of the papers of the
+rule, and inspired by two others: in
+[Harnack et al. (2015)](https://doi.org/10.1371/journal.pcbi.1004357) a neuron corrects its own
+average rate in the same way (integral control), through its threshold; in
+[Miehl & Gjorgjieva (2022)](https://doi.org/10.1371/journal.pcbi.1010682) the target of an
+inhibitory rule moves with the neuron's rate, without a wanted rate to return to. We found no
+published rule that joins the two (search of 31 December 2026).
+[Mindlin et al. (2026)](https://doi.org/10.64898/2026.01.12.699008), a preprint, repair the
+missed target in another way, with a decay of the weights. The control was tested in
+simulated networks of 16 to 128 neurons that inhibit each other, for 2 hours of simulated time,
+mostly with a learning rate 8 times that of the paper. In the 77 cases in which the rule alone
+had come to rest, the average over 20 minutes was within 1.5% of the target with a control of
+0.01; without it 61 of them were more than 3% off, by up to 23%. Before you use it:
+
+- **The rate first falls too low.** While the inhibition is still growing the rate is too high,
+  and the control answers by lowering the target. In the main network the rate then dropped to
+  about half for some seconds and was right after 6 minutes. With the paper's learning rate and
+  little inhibition from outside the network it fell to 60% and needed 26 to 28 minutes; the
+  rule alone settled in 12 to 14. It may help to let the rule settle first and then
+  set `connection.update_rule.rate_control = 0.01`; that was tried in one small network only.
+- After a change of the input the average was back within 5% in at most 4 minutes.
+- **At 10 and 15 Hz the rates can begin to swing**, after 25 to 95 minutes: those of single
+  neurons up to 3.6 times as much as without the control, and in some networks the mean of all
+  neurons by up to 9% for some minutes. Some of these networks did the same without the
+  control, but later. Record the rates of single neurons in long runs.
+- It needs inhibition from outside the network. Where all of it came from the controlled
+  neurons themselves the rate was wrong by 6 to 87%, and with very little from outside the
+  inhibition at first matched the excitation less well than without the control.
+- **Silence counts.** While the target neurons get no input their average falls, and the
+  control raises the target, up to 5 times. When the input comes back the rate is too high for a
+  while. Turn learning off in long pauses (`network.learning = False`): the control then rests.
+- Speeds from 0.0025 to 0.04 worked in the three networks where they were compared, all at
+  6.25 Hz; at 0.08 it was not clear that the neurons do not swing.
+- Several such connections onto one layer need the same `target_rate`.
+- What it learned (`alpha_factor`, `average_rate`) stays when the network is reset between
+  samples, and is saved with the network. The samples of a batch share it, and so do the
+  neurons of an output channel of a convolution.
 
 **When to use it:** when inhibition shares the signals of excitation and should match it
 input by input, or when the rate should stay steady while the input changes. Inhibition has
-to arrive within about 20 ms of excitation. **When not:** to set an exact rate, or to gain
-accuracy: in the network of Diehl & Cook on MNIST it was 2.7 points worse than tuned fixed
-inhibition after 20,000 digits.
+to arrive within about 20 ms of excitation. **When not:** to gain accuracy: in the network of
+Diehl & Cook on MNIST it was 2.7 points worse than tuned fixed inhibition after 20,000 digits.
 
 - Inhibitory weights are negative in BindsNET, and the papers' `w` is their size. So the
   range has to end at 0 or below. A range that allows positive weights is refused.
