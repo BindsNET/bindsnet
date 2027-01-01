@@ -170,6 +170,59 @@ averaged 0.17 against 0.15 with the current order, and `eth_mnist` averaged 0.74
 against 0.77, lower on every seed. This release keeps the current order; the
 `conv_mnist` threshold growth remains open.
 
+### How many examples a learning rule needs
+`examples/benchmark/examples_needed.py` trains `DiehlAndCook2015` with 100 neurons on a small
+number of MNIST digits, from new weights each time. Every digit is shown once for 250 ms. Then
+learning is off, the same digits give each neuron its label, and the 10,000 test digits are
+measured: all-activity accuracy, mean ± standard deviation over 5 seeds. "Tuned" means that the
+settings were chosen for each number of digits, out of 15 for every rule, by the accuracy on
+10,000 other training digits, whose labels the number of digits does not count.
+
+Rules that never see a label while they learn (128 Hz for a white pixel):
+
+| Rule | 100 | 300 | 1,000 | 3,000 | 10,000 | 20,000 |
+|---|---|---|---|---|---|---|
+| `PostPre`, tuned | 0.50 ± 0.05 | 0.59 ± 0.03 | 0.72 ± 0.03 | 0.81 ± 0.01 | 0.85 ± 0.01 | 0.82 ± 0.01 |
+| `DiehlAndCook`, tuned | 0.52 ± 0.03 | 0.58 ± 0.04 | 0.70 ± 0.03 | 0.81 ± 0.00 | 0.85 ± 0.01 | 0.83 ± 0.00 |
+| `PostPre`, settings of `eth_mnist.py` | 0.34 ± 0.04 | 0.41 ± 0.06 | 0.48 ± 0.07 | 0.82 ± 0.02 | 0.85 ± 0.01 | 0.82 ± 0.01 |
+| weights that do not learn | 0.21 ± 0.02 | 0.26 ± 0.04 | 0.33 ± 0.01 | 0.36 ± 0.01 | 0.36 ± 0.03 | 0.34 ± 0.02 |
+
+With the label: one neuron of the digit's class is made to spike at every step, as in
+`supervised_mnist.py` (32 Hz). The input differs too, so do not compare the two tables:
+
+| Rule | 100 | 300 | 1,000 | 3,000 | 10,000 | 20,000 |
+|---|---|---|---|---|---|---|
+| `PostPre`, tuned | 0.62 ± 0.03 | 0.67 ± 0.03 | 0.74 ± 0.00 | 0.71 ± 0.01 | 0.65 ± 0.02 | 0.63 ± 0.02 |
+| `PostPre`, settings of `supervised_mnist.py` | 0.52 ± 0.06 | 0.67 ± 0.03 | 0.73 ± 0.01 | 0.61 ± 0.02 | 0.63 ± 0.03 | 0.60 ± 0.04 |
+| weights that do not learn | 0.17 ± 0.01 | 0.19 ± 0.02 | 0.21 ± 0.01 | 0.19 ± 0.02 | 0.15 ± 0.02 | 0.17 ± 0.02 |
+
+- **The settings matter more than the rule when digits are few.** The learning rates of
+  `eth_mnist.py` suit 3,000 digits or more. With 100 to 1,000 digits the tuned ones give 0.16
+  to 0.24 more.
+- **`PostPre` and `DiehlAndCook` cannot be told apart** at any number of digits: they differ by
+  at most 0.02, and the 95% interval of the difference (paired by seed) always holds 0.
+- Without labels, tuned, 60% takes 1,000 digits, and 70% takes 1,000 (`PostPre`) or 3,000
+  (`DiehlAndCook`, 0.698 at 1,000).
+- With the label, tuned, 60% takes 100 digits and 70% takes 1,000.
+- **More digits are not always better.** Without labels the accuracy falls by 0.02 to 0.03
+  from 10,000 to 20,000 digits. With the label it falls by 0.11 to 0.13 from 1,000 to 20,000.
+  Tuning for each number of digits did not prevent it. Why it falls was not measured.
+- Training takes 0.08 to 0.09 s per digit on one core of an Intel Xeon Gold 6438M.
+
+The tuned settings, for 100, 300, 1,000, 3,000, 10,000 and 20,000 digits:
+
+| Rule | 100 | 300 | 1,000 | 3,000 | 10,000 | 20,000 |
+|---|---|---|---|---|---|---|
+| `PostPre`, `nu` | 3e-4, 3e-3 | 0, 3e-3 | 3e-4, 3e-3 | 1e-3, 1e-2 | 1e-3, 1e-2 | 1e-3, 1e-2 |
+| `DiehlAndCook`, second `nu` and `x_tar` | 1e-3, 0 | 1e-3, 0.1 | 1e-3, 0.1 | 3e-3, 0 | 3e-3, 0.1 | 1e-3, 0 |
+| `PostPre` with the label, `nu` | 1e-3, 1e-2 | 1e-3, 1e-3 | 1e-3, 1e-3 | 3e-4, 3e-4 | 1e-4, 1e-4 | 1e-4, 1e-4 |
+
+The second rate was one of 1e-4, 3e-4, 1e-3, 3e-3 and 1e-2, the first one 0, 0.1 or 1 times the
+second, and `x_tar` 0, 0.1 or 0.4. Some of the settings above lie at an end of what was tried:
+the second rate of `PostPre` from 3,000 digits on, and with the label the rate at 100 and from
+10,000 digits on and the equal rates from 300 on. There a wider search might find better ones.
+Measured with the code of 0.4.0 before its release, 2026-12, and PyTorch 2.14.1.
+
 ### The models against their papers
 Three tests of the changes that bring the models closer to their papers (100 neurons or
 filters, seeds 0, 1 and 2, CPU, MNIST, 10,000 test images; mean over the seeds).
