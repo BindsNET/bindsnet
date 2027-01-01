@@ -78,7 +78,7 @@ class SubtractiveResetIFNodes(nodes.Nodes):
         :param x: Inputs to the layer.
         """
         # Integrate input voltages.
-        self.v += (self.refrac_count == 0).float() * x
+        self.v += (self.refrac_count <= self._refrac_rest).float() * x
 
         # Decrement refractory counters.
         self.refrac_count = (self.refrac_count > 0).float() * (

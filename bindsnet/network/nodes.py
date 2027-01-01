@@ -16,6 +16,14 @@ def _warn_of_unused(layer, options: dict) -> None:
         )
 
 
+# A refractory counter with less than this share of a step left is at its end. The step is
+# subtracted again and again, and for a step like 0.1, which is not exact in binary, rounding
+# can leave a little above zero: the pause was then one step too long. In single precision
+# the rest is below 0.014 of a step for pauses up to 1,500 steps, measured at 11 steps from
+# 0.2 to 0.001 ms. Some longer pauses can still be a step off (3 ms at 0.001 ms: 3,001).
+_REFRAC_TOL = 0.02
+
+
 def _fill(x: torch.Tensor, where: torch.Tensor, value: torch.Tensor) -> None:
     # ``x.masked_fill_(where, value)`` with ``value`` a tensor of one number. For this a GPU
     # makes the program wait, which ``torch.where`` does not, and on a CPU ``torch.where``
@@ -55,6 +63,10 @@ class Nodes(torch.nn.Module):
     # Whether ``Network`` keeps the excitatory and the inhibitory input of the layer apart
     # and gives ``forward`` both, ``[2, batch, *shape]``, in place of their sum.
     splits_input: bool = False
+
+    # A refractory counter at or below this is at its end (``_REFRAC_TOL``, in ms); set by
+    # ``compute_decays``.
+    _refrac_rest: float = 0.0
 
     # The layer's name in its network, set by ``Network.add_layer``.
     name: Optional[str] = None
@@ -188,6 +200,9 @@ class Nodes(torch.nn.Module):
         # ``torch.load(map_location=...)`` puts it on another device.
         if isinstance(self.dt, torch.Tensor):
             self.dt = self.dt.cpu()
+        if "_refrac_rest" not in state and self.dt is not None:
+            # Saved before 0.4.1, with the pause that could be one step too long.
+            self._refrac_rest = _REFRAC_TOL * float(self.dt)
 
     def compute_decays(self, dt) -> None:
         # language=rst
@@ -195,6 +210,7 @@ class Nodes(torch.nn.Module):
         Abstract base class method for setting decays.
         """
         self.dt = torch.tensor(dt)
+        self._refrac_rest = _REFRAC_TOL * float(dt)
         if self.traces:
             self.trace_decay = torch.exp(
                 -self.dt / self.tc_trace
@@ -460,7 +476,7 @@ class IFNodes(Nodes):
         :param x: Inputs to the layer.
         """
         # Integrate input voltages.
-        self.v.add_((self.refrac_count <= 0).float() * x)
+        self.v.add_((self.refrac_count <= self._refrac_rest).float() * x)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
@@ -595,7 +611,7 @@ class LIFNodes(Nodes):
         self.v.sub_(self.rest).mul_(self.decay).add_(self.rest)
 
         # Integrate inputs.
-        x.masked_fill_(self.refrac_count > 0, 0.0)
+        x.masked_fill_(self.refrac_count > self._refrac_rest, 0.0)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
@@ -718,7 +734,7 @@ class BoostedLIFNodes(Nodes):
 
         # Integrate inputs.
         if x is not None:
-            x.masked_fill_(self.refrac_count > 0, 0.0)
+            x.masked_fill_(self.refrac_count > self._refrac_rest, 0.0)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
@@ -866,7 +882,7 @@ class CurrentLIFNodes(Nodes):
 
         # Integrate inputs.
         self.i.add_(x)
-        self.v.add_((self.refrac_count <= 0).float() * self.i)
+        self.v.add_((self.refrac_count <= self._refrac_rest).float() * self.i)
 
         # Check for spiking neurons.
         self.s = self.v >= self.thresh
@@ -1018,7 +1034,7 @@ class AdaptiveLIFNodes(Nodes):
             self.theta.mul_(self.theta_decay)
 
         # Integrate inputs.
-        self.v.add_((self.refrac_count <= 0).float() * x)
+        self.v.add_((self.refrac_count <= self._refrac_rest).float() * x)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
@@ -1223,7 +1239,7 @@ class DiehlAndCookNodes(Nodes):
         # In place: same three operations in the same order as
         # ``decay * (v - rest) + rest`` (bit-identical), without the temporaries.
         self.v.sub_(self.rest).mul_(self.decay).add_(self.rest)
-        self.v.add_((self.refrac_count <= 0).float() * x)
+        self.v.add_((self.refrac_count <= self._refrac_rest).float() * x)
 
     def _draw_one_spike(self) -> None:
         # Keeps one spike of each sample, or of each group of each sample, drawn at random.
@@ -1393,7 +1409,7 @@ class ConductanceNodes(DiehlAndCookNodes):
 
     def _integrate(self, x: torch.Tensor) -> None:
         # A refractory neuron only leaks. ``x`` is in the conductances already.
-        free = (self.refrac_count <= 0).float()
+        free = (self.refrac_count <= self._refrac_rest).float()
         g_exc = self.g_exc * self.g_exc_mean * free
         g_inh = self.g_inh * self.g_inh_mean * free
         total = 1 + g_exc + g_inh
@@ -1953,7 +1969,7 @@ class SRM0Nodes(Nodes):
         self.v.sub_(self.rest).mul_(self.decay).add_(self.rest)
 
         # Integrate inputs.
-        self.v.add_((self.refrac_count <= 0).float() * self.eps_0 * x)
+        self.v.add_((self.refrac_count <= self._refrac_rest).float() * self.eps_0 * x)
 
         # Compute (instantaneous) probabilities of spiking, clamp between 0 and 1 using exponentials.
         # Also known as 'escape noise', this simulates nearby neurons.

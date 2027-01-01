@@ -13,6 +13,15 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   had vanished. Affects only code that sets `overlay_input` above 1. The reward of
   `examples/breakout/play_breakout_from_ANN.py` rises from 4.6 to 7.5 bricks a game
   (3 seeds, 10 games each).
+- The pause after a spike (`refrac`) has its exact length at small time steps. Subtracting a
+  step like 0.1 ms again and again left a tiny rest, and the neuron often ignored its input
+  one step too long: 5.1 ms in place of 5 ms at `dt=0.1`. Affects all layers with `refrac`,
+  at steps such as 0.2, 0.1 or 0.05 ms. Nothing changes at 0.25, 0.5 and 1 ms if `refrac` is
+  a whole number of steps. `SubtractiveResetIFNodes` also paused one step too long when
+  `refrac` is not a whole number of steps. A pause less than 2% of a step above a whole
+  number is rounded down. Pauses of more than 1,500 steps can still be a step off. Networks
+  saved by an older version get the exact pause when they are loaded. The old pause cannot
+  be restored with an option.
 
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close
