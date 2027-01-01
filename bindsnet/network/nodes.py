@@ -28,7 +28,11 @@ def _fill(x: torch.Tensor, where: torch.Tensor, value: torch.Tensor) -> None:
     # ``x.masked_fill_(where, value)`` with ``value`` a tensor of one number. For this a GPU
     # makes the program wait, which ``torch.where`` does not, and on a CPU ``torch.where``
     # is faster for many neurons and slower for few. It would also take what
-    # ``masked_fill_`` refuses: one value for each neuron, or one too large for the type.
+    # ``masked_fill_`` refuses: one too large for the type. ``value`` may also hold one
+    # number for each neuron.
+    if isinstance(value, torch.Tensor) and value.dim() > 0:
+        x.copy_(torch.where(where, value, x))
+        return
     if (
         (x.is_cuda or x.numel() >= 9216)
         and isinstance(value, torch.Tensor)
@@ -46,6 +50,15 @@ def _fill(x: torch.Tensor, where: torch.Tensor, value: torch.Tensor) -> None:
         except RuntimeError:
             pass  # ``out`` is refused, for example under ``torch.func.vmap``
     x.masked_fill_(where, value)
+
+
+def _voltages(
+    start: Union[float, torch.Tensor], v: torch.Tensor, shape: Iterable[int]
+) -> torch.Tensor:
+    # New voltages of ``shape`` at ``start``. A layer that has voltages ``v`` already keeps
+    # their precision; the first ones have the default precision.
+    dtype = v.dtype if v.numel() else None
+    return start * torch.ones(*shape, device=v.device, dtype=dtype)
 
 
 def _by_sign(x: torch.Tensor) -> torch.Tensor:
@@ -229,7 +242,7 @@ class Nodes(torch.nn.Module):
         )
 
         if self.traces:
-            self.x = torch.zeros(batch_size, *self.shape, device=self.x.device)
+            self.x = _voltages(0.0, self.x, (batch_size, *self.shape))
 
         if self.sum_input:
             self.summed = torch.zeros(
@@ -392,6 +405,7 @@ class McCullochPitts(Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
+        self.v = torch.zeros_like(self.v)  # not in place: it is the caller's input
 
     def set_batch_size(self, batch_size) -> None:
         # language=rst
@@ -401,7 +415,7 @@ class McCullochPitts(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = torch.zeros(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(0.0, self.v, (batch_size, *self.shape))
 
 
 class IFNodes(Nodes):
@@ -476,13 +490,14 @@ class IFNodes(Nodes):
         :param x: Inputs to the layer.
         """
         # Integrate input voltages.
-        self.v.add_((self.refrac_count <= self._refrac_rest).float() * x)
+        free = self.refrac_count <= self._refrac_rest
+        self.v.add_(free.float() * x)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
 
-        # Check for spiking neurons.
-        self.s = self.v >= self.thresh
+        # Check for spiking neurons. None spikes in its pause.
+        self.s = (self.v >= self.thresh).logical_and_(free)
 
         # Refractoriness and voltage reset.
         _fill(self.refrac_count, self.s, self.refrac)
@@ -500,7 +515,7 @@ class IFNodes(Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
-        self.v.fill_(self.reset)  # Neuron voltages.
+        self.v.copy_(self.reset)  # Neuron voltages.
         self.refrac_count.zero_()  # Refractory period counters.
 
     def set_batch_size(self, batch_size) -> None:
@@ -511,7 +526,7 @@ class IFNodes(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = self.reset * torch.ones(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(self.reset, self.v, (batch_size, *self.shape))
         self.refrac_count = torch.zeros_like(self.v, device=self.refrac_count.device)
 
 
@@ -611,15 +626,17 @@ class LIFNodes(Nodes):
         self.v.sub_(self.rest).mul_(self.decay).add_(self.rest)
 
         # Integrate inputs.
-        x.masked_fill_(self.refrac_count > self._refrac_rest, 0.0)
+        paused = self.refrac_count > self._refrac_rest
+        x.masked_fill_(paused, 0.0)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
 
         self.v.add_(x)  # interlaced
 
-        # Check for spiking neurons.
-        self.s = self.v >= self.thresh
+        # Check for spiking neurons. None spikes in its pause: ``spike > paused`` is "and
+        # not", several times faster on a CPU than ``masked_fill_``.
+        self.s = (self.v >= self.thresh).gt_(paused)
 
         # Refractoriness and voltage reset.
         _fill(self.refrac_count, self.s, self.refrac)
@@ -637,7 +654,7 @@ class LIFNodes(Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
-        self.v.fill_(self.rest)  # Neuron voltages.
+        self.v.copy_(self.rest)  # Neuron voltages.
         self.refrac_count.zero_()  # Refractory period counters.
 
     def compute_decays(self, dt) -> None:
@@ -658,7 +675,7 @@ class LIFNodes(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(self.rest, self.v, (batch_size, *self.shape))
         self.refrac_count = torch.zeros_like(self.v, device=self.refrac_count.device)
 
 
@@ -733,8 +750,9 @@ class BoostedLIFNodes(Nodes):
         self.v.mul_(self.decay)
 
         # Integrate inputs.
+        paused = self.refrac_count > self._refrac_rest
         if x is not None:
-            x.masked_fill_(self.refrac_count > self._refrac_rest, 0.0)
+            x.masked_fill_(paused, 0.0)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
@@ -742,8 +760,9 @@ class BoostedLIFNodes(Nodes):
         if x is not None:
             self.v.add_(x)
 
-        # Check for spiking neurons.
-        self.s = self.v >= self.thresh
+        # Check for spiking neurons. None spikes in its pause: ``spike > paused`` is "and
+        # not", several times faster on a CPU than ``masked_fill_``.
+        self.s = (self.v >= self.thresh).gt_(paused)
 
         # Refractoriness and voltage reset.
         _fill(self.refrac_count, self.s, self.refrac)
@@ -778,7 +797,7 @@ class BoostedLIFNodes(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = torch.zeros(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(0.0, self.v, (batch_size, *self.shape))
         self.refrac_count = torch.zeros_like(self.v, device=self.refrac_count.device)
 
 
@@ -882,10 +901,11 @@ class CurrentLIFNodes(Nodes):
 
         # Integrate inputs.
         self.i.add_(x)
-        self.v.add_((self.refrac_count <= self._refrac_rest).float() * self.i)
+        free = self.refrac_count <= self._refrac_rest
+        self.v.add_(free.float() * self.i)
 
-        # Check for spiking neurons.
-        self.s = self.v >= self.thresh
+        # Check for spiking neurons. None spikes in its pause.
+        self.s = (self.v >= self.thresh).logical_and_(free)
 
         # Refractoriness and voltage reset.
         _fill(self.refrac_count, self.s, self.refrac)
@@ -903,7 +923,7 @@ class CurrentLIFNodes(Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
-        self.v.fill_(self.rest)  # Neuron voltages.
+        self.v.copy_(self.rest)  # Neuron voltages.
         self.i.zero_()  # Synaptic input currents.
         self.refrac_count.zero_()  # Refractory period counters.
 
@@ -928,7 +948,7 @@ class CurrentLIFNodes(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(self.rest, self.v, (batch_size, *self.shape))
         self.i = torch.zeros_like(self.v, device=self.i.device)
         self.refrac_count = torch.zeros_like(self.v, device=self.refrac_count.device)
 
@@ -1034,13 +1054,14 @@ class AdaptiveLIFNodes(Nodes):
             self.theta.mul_(self.theta_decay)
 
         # Integrate inputs.
-        self.v.add_((self.refrac_count <= self._refrac_rest).float() * x)
+        free = self.refrac_count <= self._refrac_rest
+        self.v.add_(free.float() * x)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
 
-        # Check for spiking neurons.
-        self.s = self.v >= self.thresh + self.theta
+        # Check for spiking neurons. None spikes in its pause.
+        self.s = (self.v >= self.thresh + self.theta).logical_and_(free)
 
         # Refractoriness, voltage reset, and adaptive thresholds.
         _fill(self.refrac_count, self.s, self.refrac)
@@ -1060,7 +1081,7 @@ class AdaptiveLIFNodes(Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
-        self.v.fill_(self.rest)  # Neuron voltages.
+        self.v.copy_(self.rest)  # Neuron voltages.
         self.refrac_count.zero_()  # Refractory period counters.
 
     def compute_decays(self, dt) -> None:
@@ -1084,7 +1105,7 @@ class AdaptiveLIFNodes(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(self.rest, self.v, (batch_size, *self.shape))
         self.refrac_count = torch.zeros_like(self.v, device=self.refrac_count.device)
 
 
@@ -1207,15 +1228,16 @@ class DiehlAndCookNodes(Nodes):
         :param x: Inputs to the layer.
         """
         # Decay voltages and integrate inputs.
-        self._integrate(x)
+        free = self.refrac_count <= self._refrac_rest
+        self._integrate(x, free)
         if self.learning:
             self.theta.mul_(self.theta_decay)
 
         # Decrement refractory counters.
         self.refrac_count.sub_(self.dt)
 
-        # Check for spiking neurons.
-        self.s = self.v >= self.thresh + self.theta
+        # Check for spiking neurons. None spikes in its pause.
+        self.s = (self.v >= self.thresh + self.theta).logical_and_(free)
 
         if self.one_spike and not self.charge_losers:
             self._draw_one_spike()
@@ -1235,11 +1257,11 @@ class DiehlAndCookNodes(Nodes):
 
         super().forward(x)
 
-    def _integrate(self, x: torch.Tensor) -> None:
+    def _integrate(self, x: torch.Tensor, free: torch.Tensor) -> None:
         # In place: same three operations in the same order as
         # ``decay * (v - rest) + rest`` (bit-identical), without the temporaries.
         self.v.sub_(self.rest).mul_(self.decay).add_(self.rest)
-        self.v.add_((self.refrac_count <= self._refrac_rest).float() * x)
+        self.v.add_(free.float() * x)
 
     def _draw_one_spike(self) -> None:
         # Keeps one spike of each sample, or of each group of each sample, drawn at random.
@@ -1264,7 +1286,7 @@ class DiehlAndCookNodes(Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
-        self.v.fill_(self.rest)  # Neuron voltages.
+        self.v.copy_(self.rest)  # Neuron voltages.
         self.refrac_count.zero_()  # Refractory period counters.
 
     def compute_decays(self, dt) -> None:
@@ -1288,7 +1310,7 @@ class DiehlAndCookNodes(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(self.rest, self.v, (batch_size, *self.shape))
         self.refrac_count = torch.zeros_like(self.v, device=self.refrac_count.device)
 
 
@@ -1407,9 +1429,9 @@ class ConductanceNodes(DiehlAndCookNodes):
         self.g_exc.mul_(self.g_exc_decay)
         self.g_inh.mul_(self.g_inh_decay)
 
-    def _integrate(self, x: torch.Tensor) -> None:
+    def _integrate(self, x: torch.Tensor, free: torch.Tensor) -> None:
         # A refractory neuron only leaks. ``x`` is in the conductances already.
-        free = (self.refrac_count <= self._refrac_rest).float()
+        free = free.float()
         g_exc = self.g_exc * self.g_exc_mean * free
         g_inh = self.g_inh * self.g_inh_mean * free
         total = 1 + g_exc + g_inh
@@ -1613,7 +1635,7 @@ class IzhikevichNodes(Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
-        self.v.fill_(self.rest)  # Neuron voltages.
+        self.v.copy_(self.rest)  # Neuron voltages.
         self.u = self.b * self.v  # Neuron recovery.
 
     def set_batch_size(self, batch_size) -> None:
@@ -1624,7 +1646,7 @@ class IzhikevichNodes(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(self.rest, self.v, (batch_size, *self.shape))
         self.u = self.b * self.v
 
 
@@ -1782,7 +1804,7 @@ class CSRMNodes(Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
-        self.v.fill_(self.rest)  # Neuron voltages.
+        self.v.copy_(self.rest)  # Neuron voltages.
         self.last_spikes.zero_()  # Spikes in the refractory window.
 
     def compute_decays(self, dt) -> None:
@@ -1806,7 +1828,7 @@ class CSRMNodes(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(self.rest, self.v, (batch_size, *self.shape))
         device = self.v.device
         self.last_spikes = torch.zeros(
             batch_size, self.ref_window_size, *self.shape, device=device
@@ -1998,7 +2020,7 @@ class SRM0Nodes(Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
-        self.v.fill_(self.rest)  # Neuron voltages.
+        self.v.copy_(self.rest)  # Neuron voltages.
         self.refrac_count.zero_()  # Refractory period counters.
 
     def compute_decays(self, dt) -> None:
@@ -2019,5 +2041,5 @@ class SRM0Nodes(Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = self.rest * torch.ones(batch_size, *self.shape, device=self.v.device)
+        self.v = _voltages(self.rest, self.v, (batch_size, *self.shape))
         self.refrac_count = torch.zeros_like(self.v, device=self.refrac_count.device)

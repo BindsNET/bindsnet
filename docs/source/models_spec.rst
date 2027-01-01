@@ -35,7 +35,8 @@ Neuron models
 
 All neuron layers live in ``bindsnet.network.nodes``. Spikes are emitted when the
 (possibly adapted) threshold is crossed; most models then apply a reset and a refractory
-period ``refrac`` during which inputs are ignored. It lasts the smallest whole number of
+period ``refrac`` during which inputs are ignored and the neuron does not spike
+(``SRM0Nodes`` can: its spikes are random). It lasts the smallest whole number of
 steps that covers ``refrac``; a rest of less than 2% of a step, which rounding leaves at
 steps such as 0.1 ms, does not count (``CurrentLIFNodes``: one step less). In single
 precision this holds for pauses up to 1,500 steps. Optional spike **traces** decay with

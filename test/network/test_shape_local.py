@@ -843,14 +843,21 @@ def test_input_without_a_batch_dimension(dims, rule):
 
 @EACH_DIM
 def test_channels_are_not_samples(name):
-    """``Network.run`` reads ``[time, 2, *size]`` for a layer ``(2, *size)`` as two samples.
+    """``Network.run`` reads ``[time, 2, *size]`` for a layer ``(2, *size)`` as one sample,
+    not as two. The connection itself, called without the batch dimension, refuses.
 
-    Caught: no error; an error that does not say what is wrong.
+    Caught: the input read as a batch of two; no error from the connection.
     """
     c = case(name)
-    net = _network(c, steps=3, w=_uniform(*c.param))
+    w, x = _uniform(*c.param), _uniform(20, 1, *c.source) < 0.4
+    spikes = []
+    for given in (x.squeeze(1), x):
+        net = _network(c, steps=20, w=w)
+        net.run({"in": given}, time=20)
+        spikes.append(net.monitors["out"].get("s"))
+    assert net.batch_size == 1 and spikes[1].any() and torch.equal(*spikes)
     with pytest.raises(ValueError, match="no batch dimension"):
-        net.run({"in": _uniform(3, *c.source) < 0.4}, time=3)
+        net.connections["in", "out"].compute(x[0, 0])
 
 
 @EACH_DIM

@@ -22,6 +22,23 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   number is rounded down. Pauses of more than 1,500 steps can still be a step off. Networks
   saved by an older version get the exact pause when they are loaded. The old pause cannot
   be restored with an option.
+- A neuron no longer spikes during its pause (`refrac`). It ignored its input but was
+  still compared with its threshold, so a voltage at or above threshold (a `rest` or
+  `reset` above it, an injected voltage, a threshold that falls) gave a spike at every
+  step of the pause. All layers with `refrac` except `SRM0Nodes`. Networks whose voltage
+  stays below threshold in the pause are unchanged.
+- `Network.run` takes the batch size from all its inputs, not from the first. An input
+  for one sample goes to every sample of the batch; before, the order of the inputs
+  decided, and could silently set a running batch back to one sample. Two different
+  batch sizes raise an error. A run that changes the batch size of an active network
+  warns that all layers start again from rest. An input `[time, *shape]` for a layer
+  with a shape of two or more dimensions is one sample.
+- `run` leaves the dict of inputs it is given as it is; before, it wrote the reshaped
+  tensors into it.
+- A layer that wants excitation and inhibition apart (`ConductanceNodes`) refuses a
+  connection whose features together give both signs, such as a positive `Weight` with a
+  negative `Bias`; before, each feature was looked at alone. A `Degradation` with a
+  function of its own is not checked.
 
 ### Added
 - `bindsnet.evaluation.most_spiked` and `top_percent`: the votes "most-spiked" and "top
@@ -54,6 +71,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   delivers the spikes the stopped run had also if the input tensor was filled again, and
   keeps no clamp. Before, with learning on, 0.4.0 went on with old combined weights where
   0.3.5 did not. The weights are not normalized after a stop.
+- `refrac`, `reset` and `rest` with one value for each neuron work in every layer, in a
+  run and in `reset_state_variables`.
+- A `time` or `dt` in single precision no longer loses a step in long runs (up to about
+  500,000 steps).
+- A new batch size keeps the precision (such as `.half()`) of the layer.
+- `McCullochPitts` forgets its last input at a reset.
 
 ## [0.4.0] - 2027-01-06
 

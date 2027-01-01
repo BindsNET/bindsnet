@@ -1680,12 +1680,12 @@ def test_a_gradient_takes_the_way_of_before(kind, conv_1d, device):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_fill_allows_and_refuses_what_masked_fill_does(device):
-    """Forward gradients, ``vmap``, whole numbers and a plain number work, and one value
-    for each neuron or a value too large for the type raises, for every size on every
+    """Forward gradients, ``vmap``, whole numbers, a plain number and one value for each
+    neuron work, and a value too large for the type raises, for every size on every
     device.
 
-    Caught: ``torch.where`` without the question for one number, for a tensor or for the
-    types, or without the way back to ``masked_fill_``.
+    Caught: ``torch.where`` without the question for a tensor or for the types, or without
+    the way back to ``masked_fill_``.
     """
     for n in (10, 10000):
         x = torch.rand(2, n, device=device)
@@ -1712,9 +1712,11 @@ def test_fill_allows_and_refuses_what_masked_fill_does(device):
             dtype = torch.int64 if isinstance(big, int) else torch.float64
             with pytest.raises(RuntimeError, match="without overflow"):
                 nodes._fill(y, where, torch.tensor(big, dtype=dtype, device=device))
-        for each in (torch.ones(n, device=device), torch.ones(1, device=device)):
-            with pytest.raises(RuntimeError, match="0-dimensional value"):
-                nodes._fill(x, where, each)
+        each = torch.arange(n, device=device).float()
+        for value in (each, each[-1:]):
+            got = x.clone()
+            nodes._fill(got, where, value)
+            assert torch.equal(got, torch.where(where, value, x))
 
 
 @pytest.mark.parametrize("device", DEVICES)

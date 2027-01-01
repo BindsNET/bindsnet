@@ -12,14 +12,25 @@ def time_steps(time: Union[float, Tensor], dt: Union[float, Tensor]) -> int:
     # language=rst
     """
     Number of steps of length ``dt`` that fit into ``time``. ``int(time / dt)`` can be one
-    too few: ``0.3 / 0.1`` is 2.9999999999999996.
+    too few: ``0.3 / 0.1`` is 2.9999999999999996. For a tensor in single precision, whose
+    own rounding grows with the number of steps, this holds up to about 500,000 steps;
+    above that give ``time`` and ``dt`` as Python numbers.
 
     :param time: Simulation time.
     :param dt: Simulation time step.
     :return: Number of whole steps.
     """
     # Far above the rounding of the division (1e-7 for 1e9 steps), far below a step.
-    return int(time / dt + 1e-6)
+    allowance = 1e-6
+    steps = time / dt
+    for x in (time, dt):
+        # A number in single precision is itself rounded, by up to half its ``eps``.
+        dtype = getattr(x, "dtype", None)
+        if isinstance(dtype, torch.dtype) and dtype.is_floating_point:
+            allowance += float(steps) * torch.finfo(dtype).eps
+        elif isinstance(x, np.floating):
+            allowance += float(steps) * float(np.finfo(dtype).eps)
+    return int(float(steps) + min(allowance, 0.05))
 
 
 def im2col_indices(

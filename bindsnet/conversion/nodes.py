@@ -78,18 +78,19 @@ class SubtractiveResetIFNodes(nodes.Nodes):
         :param x: Inputs to the layer.
         """
         # Integrate input voltages.
-        self.v += (self.refrac_count <= self._refrac_rest).float() * x
+        free = self.refrac_count <= self._refrac_rest
+        self.v += free.float() * x
 
         # Decrement refractory counters.
         self.refrac_count = (self.refrac_count > 0).float() * (
             self.refrac_count - self.dt
         )
 
-        # Check for spiking neurons.
-        self.s = self.v >= self.thresh
+        # Check for spiking neurons. None spikes in its pause.
+        self.s = (self.v >= self.thresh).logical_and_(free)
 
         # Refractoriness and voltage reset.
-        self.refrac_count.masked_fill_(self.s, self.refrac)
+        nodes._fill(self.refrac_count, self.s, self.refrac)
         self.v[self.s] = self.v[self.s] - self.thresh
 
         # Voltage clipping to lower bound.
@@ -104,7 +105,7 @@ class SubtractiveResetIFNodes(nodes.Nodes):
         Resets relevant state variables.
         """
         super().reset_state_variables()
-        self.v.fill_(self.reset)  # Neuron voltages.
+        self.v.copy_(self.reset)  # Neuron voltages.
         self.refrac_count.zero_()  # Refractory period counters.
 
     def set_batch_size(self, batch_size) -> None:
@@ -115,7 +116,7 @@ class SubtractiveResetIFNodes(nodes.Nodes):
         :param batch_size: Mini-batch size.
         """
         super().set_batch_size(batch_size=batch_size)
-        self.v = self.reset * torch.ones(batch_size, *self.shape, device=self.v.device)
+        self.v = nodes._voltages(self.reset, self.v, (batch_size, *self.shape))
         self.refrac_count = torch.zeros_like(self.v, device=self.refrac_count.device)
 
 

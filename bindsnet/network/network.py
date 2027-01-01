@@ -117,6 +117,20 @@ def _signals(connection) -> list:
     return [r._signal for r in rules if getattr(r, "_signal", None) is not None]
 
 
+def _signs(w) -> Optional[set]:
+    # Which of 1 and -1 are among the signs of the numbers in ``w``; None if it has none.
+    if not isinstance(w, torch.Tensor) or w.dtype is torch.bool:
+        return None
+    w = w.coalesce().values() if w.is_sparse else w
+    if not w.numel():
+        return None
+    return {x for x, some in ((1, w.max() > 0), (-1, w.min() < 0)) if some}
+
+
+# What a neuron carries from step to step besides its spike, as far as a layer has it.
+_STATE = ("v", "i", "g_exc", "g_inh", "refrac_count")
+
+
 class Network(torch.nn.Module):
     # language=rst
     """
@@ -647,7 +661,10 @@ class Network(torch.nn.Module):
 
         # Dynamic setting of batch size.
         if inputs != {}:
+            inputs = dict(inputs)  # the caller's own stays as it is
             streams = {}
+            flat = set()  # the inputs without a batch dimension
+            images = set()  # those of them that are [time, *shape], shape of 2 or more
             for key in inputs:
                 if isinstance(inputs[key], Stream):
                     streams[key] = inputs[key]
@@ -657,6 +674,8 @@ class Network(torch.nn.Module):
                         f"inputs: {key!r} needs a tensor or a stream, not {type(inputs[key]).__name__}"
                     )
                 # goal shape is [time, batch, n_0, ...]
+                if inputs[key].dim() < 3:
+                    flat.add(key)
                 if len(inputs[key].size()) == 1:
                     # current shape is [n_0, ...]
                     # unsqueeze twice to make [1, 1, n_0, ...]
@@ -666,26 +685,43 @@ class Network(torch.nn.Module):
                     # unsqueeze dim 1 so that we have
                     # [time, 1, n_0, ...]
                     inputs[key] = inputs[key].unsqueeze(1)
+                elif key in self.layers:
+                    layer = self.layers[key]
+                    shape = tuple(layer.shape)
+                    if isinstance(layer, CSRMNodes):  # it reads a window of steps
+                        shape = (len(layer.resKernel), *shape)
+                    if tuple(inputs[key].shape[1:]) == shape:
+                        flat.add(key)
+                        images.add(key)
 
-            for key in inputs:
-                if key in streams:
-                    batch_size = streams[key].batch_size
-                else:
-                    # batch dimension is 1, grab this and use for batch size
-                    batch_size = inputs[key].size(1)
-                if streams:
-                    self._check_streams(streams, batch_size)
-
-                if batch_size != self.batch_size:
-                    self.batch_size = batch_size
-
-                    for l in self.layers:
-                        self.layers[l].set_batch_size(self.batch_size)
-
-                    for m in self.monitors:
-                        self.monitors[m].reset_state_variables()
-
-                break
+            sizes = {
+                key: (
+                    x.batch_size
+                    if key in streams
+                    else 1 if key in images else x.size(1)
+                )
+                for key, x in inputs.items()
+                if key in self.layers or len(inputs) == 1
+            }
+            batch_size = max(sizes.values(), default=self.batch_size)
+            if streams:
+                # A tensor for a batch says how many samples there are.
+                given = max(
+                    (n for k, n in sizes.items() if k not in streams), default=1
+                )
+                self._check_streams(streams, given if given > 1 else batch_size)
+            if any(size not in (1, batch_size) for size in sizes.values()):
+                raise ValueError(f"inputs: different batch sizes, {sizes}")
+            for key in images:
+                # With one channel and one sample, [time, 1, ...] is both.
+                if batch_size != 1 or inputs[key].size(1) != 1:
+                    inputs[key] = inputs[key].unsqueeze(1)
+            for key, size in sizes.items():
+                if size != batch_size:  # one sample for the whole batch
+                    x = inputs[key]
+                    inputs[key] = x.expand(x.size(0), batch_size, *x.shape[2:])
+            if batch_size != self.batch_size:
+                self._change_batch_size(batch_size, flat)
 
         # Effective number of timesteps.
         if not isinstance(time, (int, float, Number, torch.Tensor)):
@@ -862,22 +898,78 @@ class Network(torch.nn.Module):
             own += [getattr(shape, name) for name in getattr(shape, "state", ())]
         return any(isinstance(x, torch.Tensor) and change_count(x) is None for x in own)
 
+    def _change_batch_size(self, batch_size: int, flat: set) -> None:
+        # Every layer starts again from rest, and the recordings are emptied.
+        old = {
+            name: (layer.s, {x: getattr(layer, x) for x in _STATE if hasattr(layer, x)})
+            for name, layer in self.layers.items()
+            if not isinstance(layer, AbstractInput)
+        }
+        before, self.batch_size = self.batch_size, batch_size
+        for layer in self.layers.values():
+            layer.set_batch_size(batch_size)
+        for monitor in self.monitors.values():
+            monitor.reset_state_variables()
+        if not batch_size:
+            return  # no sample to compare with
+        for name, (s, state) in old.items():
+            layer = self.layers[name]
+            active = s.any() or any(
+                # The counter runs on below zero after the pause.
+                (
+                    (x > layer._refrac_rest).any()
+                    if key == "refrac_count"
+                    else (x != getattr(layer, key)[:1]).any()
+                )
+                for key, x in state.items()
+            )
+            if active:
+                hint = (
+                    " An input for a running batch has the shape [time, batch, *shape]; "
+                    f"{', '.join(map(repr, sorted(flat)))} came without batch."
+                    if flat
+                    else ""
+                )
+                warnings.warn(
+                    f"the batch size changes from {before} to {batch_size} while layer "
+                    f"{name!r} is active: every layer starts again from rest.{hint} "
+                    "Call reset_state_variables() first if that is what you want"
+                )
+                return
+
     def _check_signs(self) -> None:
         # A layer that wants excitation and inhibition apart gets one number per neuron from
         # each connection, so all its weights must have the same sign.
         for names, c in self.connections.items():
             if not c.target.splits_input:
                 continue
+            # The signs that a spike (1) and the offsets have on their way through the
+            # features, and those of offsets that are given once for each target.
+            signs, aside = {1}, set()
             for part in getattr(c, "pipeline", [c]):
                 w = getattr(part, "value", getattr(part, "w", None))
-                if not isinstance(w, torch.Tensor) or w.dtype is torch.bool:
-                    continue
-                w = w.coalesce().values() if w.is_sparse else w
-                if w.numel() and w.min() < 0 < w.max():
+                if getattr(part, "degrade_function", None) is not None:
+                    continue  # the caller's function: its sign is not known
+                own, op = _signs(w), getattr(part, "op", "mul")
+                if own is None or not (own or getattr(part, "is_static", True)):
+                    continue  # no numbers, or zeros that the feature will change
+                if op in ("add", "sub"):
+                    own = {-x for x in own} if op == "sub" else own
+                    if getattr(part, "per_target", False):
+                        aside |= own
+                    else:
+                        signs = signs | own
+                elif len(own) == 2:
+                    signs = own
+                else:
+                    signs = {x * y for x in signs for y in own}
+                if part is c:  # an old connection, with its offset ``b``
+                    aside |= _signs(getattr(c, "b", None)) or set()
+                if len(signs | aside) == 2:
                     raise ValueError(
-                        f"connection {names} has weights of both signs, and a "
+                        f"connection {names} has weights or offsets of both signs, and a "
                         f"{type(c.target).__name__} layer needs excitation and inhibition "
-                        "from two connections, each with weights of one sign"
+                        "from two connections, each of one sign"
                     )
 
     def _warn_of_unknown_names(self, inputs: dict, options: dict) -> None:
