@@ -296,6 +296,37 @@ every connection shape that learns (for the older classes,
 ``DiehlAndCook2015(learning_rule=MCC_learning.DiehlAndCook, ...)``
 switches the model to it. Validated in ``test/network/test_learning_rule_specs.py``.
 
+Triplet STDP (``TripletSTDP``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Pfister & Gerstner (2006), *J. Neurosci.* 26:9673, eqs. (1)-(4), on a
+``MulticompartmentConnection``:
+
+.. math::
+
+   \Delta w = -\eta_\text{pre}\,s_\text{pre}\,o_1\,[A_2^- + A_3^-\,r_2]
+              + \eta_\text{post}\,s_\text{post}\,r_1\,[A_2^+ + A_3^+\,o_2],
+
+with :math:`r_1, o_1` the traces of the source and the target layer (time constants
+:math:`\tau_+, \tau_-`) and :math:`r_2, o_2` slower traces of the same spikes
+(:math:`\tau_x, \tau_y`), read before the spike of the step is added. Traces that add up
+give the paper's "all-to-all" version, the others its "nearest-spike" version. Compared in
+``test/network/test_rule_triplet.py`` with sums over spike times. With the parameters of the
+paper's Tables 3 and 4 it gives the errors of all eight fits as Figure 6 draws them, to visual
+cortex (0.333, 0.347, 0.225, 0.345, within 0.003) and to hippocampus (2.94, 3.42, 2.86, 2.86,
+within 0.02); the rounding of those parameters allows the rest. The measured values have to be
+those that Figures 3 and 4 draw: Tables 1 and 2 print them with two digits, and with them the
+errors are off by 0.004 to 0.01 and by 0.12 to 0.16.
+``bindsnet/learning/README.md`` says when to use this rule and when ``PostPre``.
+
+**Which rules use the time of a spike?** On spoken digits (Spiking Heidelberg Digits,
+3,000 recordings, ``DiehlAndCook2015`` with 100 neurons, 20 seeds) three rules learned more
+from the real spike times than from recordings that kept only the number of spikes per
+channel: ``TripletSTDP`` with the hippocampal parameters (29% against 21% of the test
+recordings), ``PostPre`` (25% against 20%) and ``DiehlAndCook`` (32% against 28%). For
+``TripletSTDP`` with the parameters of the visual cortex this was not shown. All of this is
+far below what a linear classifier reaches on the spike counts alone (57%, trained on all
+recordings): these networks show what a rule reads, not how to recognise speech.
+
 Inhibitory STDP (``InhibitorySTDP``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 For the negative weights of inhibitory synapses, on a ``MulticompartmentConnection``: Vogels,

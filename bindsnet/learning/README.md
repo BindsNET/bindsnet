@@ -21,6 +21,7 @@ step against a from-scratch transcription of the paper.
 | `Hebbian` | `Hebbian` | BindsNET's own definition: both trace terms potentiate | same |
 | `DiehlAndCook` | `DiehlAndCook` | Diehl & Cook (2015), *Front. Comput. Neurosci.* 9:99, Sect. 2.3: post-spike-only rule dw = eta (x_pre - x_tar)(w_max - w)^mu | same |
 | `MSTDP`, `MSTDPET` | `MSTDP`, `MSTDPET` | Florian (2007), *Neural Comput.* 19:1468, eqs. 3.9-3.12 and 2.7-2.8 | `test/network/test_mstdp_florian.py` |
+| `TripletSTDP` | none | Pfister & Gerstner (2006), *J. Neurosci.* 26:9673, eqs. 1-4 | `test/network/test_rule_triplet.py` |
 | `InhibitorySTDP` | none | Vogels et al. (2011), *Science* 334:1569, eq. 1; spike by spike as in Agnes, Luppi & Vogels (2020), *J. Neurosci.* 40:9634, eqs. 15-17 | `test/network/test_rule_inhibitory.py` |
 | `Rmax` | `Rmax` | Vasilaki et al. (2009), *PLoS Comput. Biol.* 5:e1000586, eqs. 7, 8, 13 | `test/network/test_learning_rule_specs.py` |
 | `BTSP` | none | Madar et al. (2025), *Nat. Neurosci.* 28:848, eqs. 11 and 16-18: one plateau strengthens the inputs of the seconds around it | `test/network/test_rule_btsp.py` |
@@ -43,6 +44,14 @@ rate per weight.
   BindsNET replication used. The paper's main rule is `DiehlAndCook` (below). `PostPre`
   comes close to another rule the paper tests (eqs. 5 and 6), without its weight
   dependence and target trace.
+- **Which rules use the time of a spike?** On spoken digits (Spiking Heidelberg Digits,
+  3,000 recordings, `DiehlAndCook2015` with 100 neurons, 20 seeds) three rules learned more
+  from the real spike times than from recordings that kept only the number of spikes per
+  channel: `TripletSTDP` with the hippocampal parameters (29% against 21% of the test
+  recordings), `PostPre` (25% against 20%) and `DiehlAndCook` (32% against 28%). For
+  `TripletSTDP` with the parameters of the visual cortex this was not shown. All of this is
+  far below what a linear classifier reaches on the spike counts alone (57%, trained on all
+  recordings): these networks show what a rule reads, not how to recognise speech.
 - **`Rmax` `tc_c`.** `tc_c = 0` is the strict policy-gradient rule; `tc_c = inf` is
   naive Hebbian (Vasilaki et al. eq. 8).
 - **`Rmax` needs `tc_trace` of the source equal to `tc_decay` of the target.** The paper
@@ -235,6 +244,66 @@ Diehl & Cook on MNIST it was 2.7 points worse than tuned fixed inhibition after 
   test network with a target of 5 Hz this was 7% with 100 inhibitory neurons, 2% with 400
   and 1% with 1,600. A neuron that fires below the target without any inhibition stays
   there: this rule cannot excite.
+
+## STDP that follows the firing rate: `TripletSTDP`
+
+In slices of visual cortex, 60 pairs of spikes with the target 10 ms before the source
+weaken a synapse when there are 10 pairs per second, and strengthen it when there are 50.
+This rule follows the rate because it also looks at the spike before on the same side
+(Pfister & Gerstner 2006). With the parameters of the paper it comes close to all ten
+experiments of its Table 1: the mean squared distance is 0.23 to 0.34, in units of the
+standard error. The best rule of pairs with the same time constants has 7.4; it can match
+two of the experiments, but not all. Here are two:
+
+```python
+import torch
+
+from bindsnet.learning.MCC_learning import TripletSTDP
+from bindsnet.network import Network
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MCC_Connection
+
+change = []
+for every in (100, 20):  # ms from one pair to the next: 10 and 50 pairs per second
+    network = Network()
+    traces = dict(traces=True, traces_additive=True)
+    source = Input(n=1, tc_trace=16.8, **traces)
+    target = LIFNodes(n=1, tc_trace=33.7, thresh=float("inf"), **traces)
+    network.add_layer(source, "X")
+    network.add_layer(target, "Y")
+    connection = MCC_Connection(source, target, w=torch.zeros(1, 1), wmin=-1.0, wmax=1.0,
+                                update_rule=TripletSTDP, nu=1.0, a2_plus=0.0,
+                                a3_plus=6.5e-3, a2_minus=7.1e-3, a3_minus=0.0, tc_y=114.0)
+    network.add_connection(connection, "X", "Y")
+    x, y = torch.zeros(2, 60 * every, 1, 1)
+    y[0::every] = x[10::every] = 1  # the target is made to spike 10 ms before the source
+    network.run({"X": x}, time=len(x), clamp={"Y": y[:, 0].bool()})
+    change.append(connection.w.item())
+print(change)  # about -0.33 and 0.75; measured: -0.41 +- 0.11 and 0.75 +- 0.19
+```
+
+- **When to use it:** when learning has to follow the firing rate, as above. To learn input
+  patterns, try `PostPre` first; on handwritten digits `TripletSTDP` was not reliably
+  better. If you use `PostPre` without `norm`, weaken more than you strengthen: with equal
+  rates all weights can grow to `wmax`. In a small test network of `LIFNodes`, a ratio of 3
+  to 4 worked, such as `nu=(3e-4, 1e-4)`. Tune it for your own network.
+- **The amplitudes have no defaults**, because the paper found other values for visual
+  cortex (Table 3; the "minimal" fit is used above) than for cultures of hippocampus (Table
+  4). They are sizes of 0 or more: the rule itself subtracts `a2_minus` and `a3_minus`.
+- They are changes of the measured weight in parts of its starting value. For weights on
+  another scale use `nu`, which multiplies them. Give it always: without `nu` a `Weight`
+  refuses the rule, and `MCC_Connection` gives a warning and learns nothing.
+- `tc_trace` of the two layers is the paper's tau+ (source) and tau- (target): 16.8 and
+  33.7 ms. `tc_x` and `tc_y` belong to the slower traces, which the rule keeps itself.
+- With `traces_additive=True` on both layers all spikes interact, without it on both only
+  the nearest. The paper has separate amplitudes for the two.
+- Two spikes in the same step form a pair on both sides, as in `PostPre`. The paper does
+  not say what they do.
+- A spike adds 1 to the slow traces. `trace_scale` of a layer changes only its own trace,
+  so leave it at 1.
+- While learning is off (`network.learning = False`) the slow traces stand still: they see
+  no spikes, and they do not decay. After such a pause call
+  `network.reset_state_variables()` before the rule learns again.
 
 ## Learning rates: one per weight, and changing them during training
 

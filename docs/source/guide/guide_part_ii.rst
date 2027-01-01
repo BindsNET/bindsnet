@@ -69,9 +69,10 @@ The rules are :code:`PostPre`, :code:`WeightDependentPostPre`, :code:`Hebbian`, 
 (reward-modulated STDP), :code:`MSTDPET` (reward-modulated STDP with eligibility traces), :code:`Rmax` (a reward rule for
 stochastic neurons), :code:`InhibitorySTDP` (for negative weights: inhibition that matches excitation and holds the
 firing rate near a chosen value; with :code:`rate_control=0.01` the average rate comes to it), :code:`BTSP`
-(behavioral time scale plasticity: one plateau strengthens the inputs of the seconds around it), and :code:`NoOp` (no
-learning). The papers and equations are in :doc:`../models_spec`. Each of the
-two rates in :code:`nu` may be a tensor with one rate per weight, and :code:`network.scale_learning_rates(0.99)` lowers the
+(behavioral time scale plasticity: one plateau strengthens the inputs of the seconds around it),
+:code:`TripletSTDP` (STDP that follows the firing rate), and :code:`NoOp` (no learning). The papers and
+equations are in :doc:`../models_spec`. Each of the two rates in
+:code:`nu` may be a tensor with one rate per weight, and :code:`network.scale_learning_rates(0.99)` lowers the
 rates of all these rules during training. To write your own rule, subclass :code:`MCC_LearningRule` in that module; the
 end of :code:`bindsnet/learning/README.md` shows how.
 

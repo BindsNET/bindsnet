@@ -20,6 +20,7 @@ from ..network.shapes.base import (
     spread,
     unchanged,
 )
+from ..network.shapes.dense import Dense
 from ..network.topology import (
     AbstractMulticompartmentConnection,
     MulticompartmentConnection,
@@ -1080,6 +1081,162 @@ class Hebbian(MCC_LearningRule):
         finally:
             if positive is not None:
                 self.feature.entries.mul_(positive * 2.0 - 1.0)
+        super().update(**kwargs)
+
+
+class TripletSTDP(MCC_LearningRule):
+    # language=rst
+    """
+    Triplet STDP of `Pfister & Gerstner (2006)
+    <https://doi.org/10.1523/JNEUROSCI.1425-06.2006>`_, eqs. 1 to 4: STDP in which the
+    change also depends on the spike before on the same side, so that it follows the firing
+    rate as in slices of visual cortex:
+
+    .. math::
+
+        \\Delta w = -\\eta_\\text{pre}\\, o_1\\, [A_2^- + A_3^-\\, r_2]
+        \\quad\\text{at a source spike}, \\qquad
+        \\Delta w = \\eta_\\text{post}\\, r_1\\, [A_2^+ + A_3^+\\, o_2]
+        \\quad\\text{at a target spike.}
+
+    :math:`r_1` and :math:`o_1` are the traces of the two layers, whose ``tc_trace`` is
+    :math:`\\tau_+` and :math:`\\tau_-` of the paper. :math:`r_2` and :math:`o_2` are slower
+    traces of the same spikes, kept by the rule and read just before a spike is added. A
+    spike adds 1 to them, whatever ``trace_scale`` of the layers is. While learning is off
+    they stand still: reset the network after a pause.
+
+    With layers built with ``traces_additive=True`` all spikes interact ("all-to-all" in
+    the paper), without it only the last one of each side counts ("nearest-spike").
+    With ``a3_minus = a3_plus = 0`` this is ``PostPre`` with ``nu=(a2_minus, a2_plus)``.
+    """
+
+    _default_nu = None
+
+    state = ("slow_pre", "slow_post")
+    slow_pre = slow_post = None  # r2 and o2; None until the first step
+
+    def __init__(
+        self,
+        connection: AbstractMulticompartmentConnection,
+        *args,
+        a2_minus: float,
+        a2_plus: float,
+        a3_minus: float,
+        a3_plus: float,
+        tc_x: Optional[float] = None,
+        tc_y: Optional[float] = None,
+        **kwargs,
+    ) -> None:
+        # language=rst
+        """
+        Constructor for ``TripletSTDP`` learning rule. See ``MCC_LearningRule`` for the
+        arguments of every rule. ``nu`` multiplies the amplitudes: 1 for those of the
+        paper. They have no defaults, because the paper has other ones for each of its two
+        preparations.
+
+        :param connection: A ``MulticompartmentConnection`` between layers that record
+            spike traces, both additive or both not.
+        :param a2_minus: What a source spike takes from the weight, per target trace.
+        :param a2_plus: What a target spike adds to the weight, per source trace.
+        :param a3_minus: What earlier source spikes add to ``a2_minus``, per ``r_2``.
+        :param a3_plus: What earlier target spikes add to ``a2_plus``, per ``o_2``.
+        :param tc_x: Time constant of ``r_2`` in ms. Needed unless ``a3_minus`` is 0.
+        :param tc_y: Time constant of ``o_2`` in ms. Needed unless ``a3_plus`` is 0.
+        """
+        super().__init__(connection, *args, **kwargs)
+        sizes = dict(
+            a2_minus=a2_minus, a2_plus=a2_plus, a3_minus=a3_minus, a3_plus=a3_plus
+        )
+        for name, size in sizes.items():
+            if not isinstance(size, Number) or not 0 <= size < math.inf:
+                raise ValueError(
+                    f"TripletSTDP: {name} takes a finite number of 0 or more, not "
+                    f"{size!r:.60}: the rule itself subtracts the two at source spikes"
+                )
+            setattr(self, name, float(size))
+        for name, tc, needs in (("tc_x", tc_x, "a3_minus"), ("tc_y", tc_y, "a3_plus")):
+            if tc is None and sizes[needs]:
+                raise ValueError(f"TripletSTDP: {needs} is not 0, so give {name} in ms")
+            if tc is not None:
+                tc = _read_constant(name, tc)
+                if tc.numel() != 1:
+                    raise ValueError(f"{name} takes one time constant for all neurons")
+                tc = tc.item()
+            setattr(self, name, tc)
+        if not (self.source.traces and self.target.traces):
+            raise ValueError(
+                "TripletSTDP needs spike traces: build both layers with traces=True"
+            )
+        self._check_traces()
+
+    def _check_traces(self) -> bool:
+        # Whether the traces add up, which has to be the same on both sides.
+        adds = self.source.traces_additive
+        if adds != self.target.traces_additive:
+            raise ValueError(
+                "TripletSTDP: traces_additive says whether all spikes interact or only the "
+                "nearest, and the source and the target layer say different things"
+            )
+        return adds
+
+    def _with_slow(self, name: str, s, a2: float, a3: float, tc, adds: bool):
+        # The spikes ``s`` times ``a2 + a3 * slow``; then the slow trace takes them up.
+        if not a3:
+            return s * a2
+        slow = getattr(self, name)
+        if slow is None or slow.shape != s.shape:  # or another batch size
+            with torch.inference_mode(False):  # it may outlive that mode
+                slow = torch.zeros_like(s)
+            setattr(self, name, slow)
+        kept = math.exp(-self.dt / tc)
+        change = torch.addcmul(s * a2, s, slow, value=a3 * kept)
+        if change.requires_grad:  # autograd needs the trace that was read as it is
+            slow = slow * kept
+            slow = slow + s if adds else slow.masked_fill(s != 0, 1.0)
+            setattr(self, name, slow)
+        elif adds:
+            torch.add(s, slow, alpha=kept, out=slow)
+        else:
+            slow.mul_(kept).masked_fill_(s != 0, 1.0)
+        return change
+
+    def update(self, **kwargs) -> None:
+        # language=rst
+        """
+        ``w += -nu[0] * s_pre (a2_minus + a3_minus r2) x_post + nu[1] * x_pre s_post
+        (a2_plus + a3_plus o2)``.
+        """
+        c, f, nu, adds = self.connection, self.feature, self.nu, self._check_traces()
+        s_pre, x_pre, s_post, x_post = c.pre("s"), c.pre("x"), c.post("s"), c.post("x")
+        numbers = nu.dim() == 1
+        rates = nu.tolist() if numbers else nu.unbind()
+        on = [r != 0 if numbers else self._on(i, r) for i, r in enumerate(rates)]
+        # Whether both terms can be one product: as two halves of one batch, whose sum adds
+        # them up. It goes over the weights once, and that is most of the time of a step.
+        # Not where a shape writes out the change of every sample: twice the memory. Nor for
+        # unequal numbers of samples, whose sum over both terms may agree: two products
+        # refuse them.
+        one = (
+            all(on)
+            and numbers
+            and isinstance(c.topology, Dense)
+            and f.stored is None
+            and self.reduction in DEFAULT_REDUCTIONS
+            and len(s_pre) == len(x_post)
+        )
+        down, up = rates if one else (-1.0, 1.0)
+        a2, a3 = -down * self.a2_minus, -down * self.a3_minus
+        s_pre = self._with_slow("slow_pre", s_pre, a2, a3, self.tc_x, adds)
+        a2, a3 = up * self.a2_plus, up * self.a3_plus
+        s_post = self._with_slow("slow_post", s_post, a2, a3, self.tc_y, adds)
+        if one:
+            pre, post = torch.cat((s_pre, x_pre)), torch.cat((x_post, s_post))
+            c.topology.add_corr_(f.entries, pre, post, 1.0, 1.0, torch.sum)
+        else:
+            if on[0]:
+                self.add(s_pre, x_post, rates[0], -1.0)
+            if on[1]:
+                self.add(x_pre, s_post, rates[1], 1.0)
         super().update(**kwargs)
 
 

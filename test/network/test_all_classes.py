@@ -179,7 +179,11 @@ MAXPOOL = {"MaxPool1dConnection", "MaxPool2dConnection", "MaxPoo3dConnection"}
 # Rules that need traces that add up.
 ADDITIVE = {"Rmax", "InhibitorySTDP"}
 # Options that a multicompartment rule cannot do without, and its range of weights.
-MCC_RULE_NEEDS = {"InhibitorySTDP": ({"target_rate": 5.0}, (-1.0, 0.0))}
+TRIPLET = {"a2_minus": 1.0, "a2_plus": 1.0, "a3_minus": 1.0, "a3_plus": 1.0}
+MCC_RULE_NEEDS = {
+    "InhibitorySTDP": ({"target_rate": 5.0}, (-1.0, 0.0)),
+    "TripletSTDP": ({**TRIPLET, "tc_x": 100.0, "tc_y": 100.0}, (0.0, 1.0)),
+}
 # Rules that read a layer at every step. Here it is the target layer.
 MCC_RULES_WITH_SIGNAL = {"BTSP"}
 

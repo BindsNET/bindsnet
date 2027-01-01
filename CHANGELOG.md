@@ -84,6 +84,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   strongly a source spike weakens a synapse. With a cell that never spikes and watches the
   network, this is the rule of Ivanov & Michmizos (2021). An example is in
   `bindsnet/learning/README.md`.
+- `MCC_learning.TripletSTDP`: STDP that also depends on the firing rate, because a spike
+  counts the last spike of its own side too (Pfister & Gerstner 2006, eqs. 1 to 4), on a
+  `MulticompartmentConnection`. An example is in `bindsnet/learning/README.md`.
 
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close

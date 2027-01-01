@@ -89,7 +89,11 @@ def _pattern(batch, n, offset):
 
 
 # Options that a multicompartment rule cannot do without, and its range of weights.
-MCC_RULE_NEEDS = {"InhibitorySTDP": ({"target_rate": 5.0}, (-1.0, 0.0))}
+TRIPLET = {"a2_minus": 1.0, "a2_plus": 1.0, "a3_minus": 1.0, "a3_plus": 1.0}
+MCC_RULE_NEEDS = {
+    "InhibitorySTDP": ({"target_rate": 5.0}, (-1.0, 0.0)),
+    "TripletSTDP": ({**TRIPLET, "tc_x": 100.0, "tc_y": 100.0}, (0.0, 1.0)),
+}
 
 
 def _rule_workload(rule, batch, mcc):

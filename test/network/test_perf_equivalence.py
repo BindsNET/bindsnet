@@ -31,6 +31,7 @@ Covered:
   ``torch.where`` on a GPU and for many neurons.
 * On a GPU the input of a layer is the output of its first connection plus zero; before,
   that output was added to a tensor of zeros.
+* ``TripletSTDP`` adds what source and target spikes change in one product instead of two.
 """
 
 import itertools
@@ -1877,3 +1878,76 @@ def test_btsp_step_is_the_plain_formula(batch, rates, device):
         w = w * (start.sum(0) / w.sum(0))
         torch.testing.assert_close(feature.value.data, w, rtol=3e-6, atol=1e-7)
     assert (w - start).abs().max() > 0.1
+
+
+@pytest.mark.parametrize("adds", [True, False], ids=["all", "nearest"])
+@pytest.mark.parametrize("nu", [(0.05, 0.02), (-0.02, 0.05), (0.0, 0.05), (0.05, 0.0)])
+@pytest.mark.parametrize("shape", ["dense", "double", "sparse", "conv", "local"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_mcc_triplet_step_is_the_plain_formula(device, shape, nu, adds):
+    """``MCC_learning.TripletSTDP`` puts its two terms next to each other as two halves of
+    one batch, and the learning rates into the amplitudes. Here against the formula it had
+    before, one term after the other, for one sample and for several, in turns. The sum is
+    rounded in another order, so 1e-6 is allowed.
+
+    Caught: the halves of one side swapped; one rate for both terms; the slow trace read
+    without its decay, or after the spike; the sign of a negative rate; the change of all
+    pairs added to a sparse weight.
+    """
+    g = torch.Generator().manual_seed(8)
+    topology, sides = {
+        "conv": (lambda: Conv(2), ([2, 6], [3, 5])),
+        "local": (
+            lambda: Local(kernel_size=2, stride=2, n_filters=2),
+            ([2, 6], [2, 3]),
+        ),
+    }.get(shape, (Dense, ([12], [9])))
+    layers = [Input(shape=n, traces=True, traces_additive=adds) for n in sides]
+    a2, a3, tcs = (0.4, 0.7), (0.9, 0.3), (60.0, 25.0)
+    names = ("a2_minus", "a2_plus", "a3_minus", "a3_plus", "tc_x", "tc_y")
+    # So small that not every weight ends at a limit; more synapses share one in the second.
+    nu = [n / (20 if shape in ("conv", "local") else 5) for n in nu]
+    options = dict(zip(names, (*a2, *a3, *tcs)), nu=nu)
+    dtype = torch.float64 if shape == "double" else torch.float32
+    topology = topology()
+    topology.bind(*layers)
+    w = 0.3 + 0.4 * torch.rand(topology.param_shape, generator=g, dtype=dtype)
+    rule = dict(learning_rule=MCC_learning.TripletSTDP, value_dtype=dtype, **options)
+    stored = (torch.rand(w.shape, generator=g) < 0.5) | (shape != "sparse")
+    w = w * stored
+    low = 0.0 if shape == "sparse" else 0.2  # a pair without a synapse has weight 0
+    given = w.to_sparse() if shape == "sparse" else w.clone()
+    rule["sparse"] = shape == "sparse"
+    weight = Weight("w", given, range=[low, 0.8], **rule)
+    conn = MulticompartmentConnection(*layers, "cpu", [weight], topology=topology)
+    conn.dt = 1.0
+    conn.to(device)
+    w = start = w.to(device)
+    stored = stored.to(device)
+    for batch in (1, 3, 1):
+        slow = [torch.zeros(batch, layer.n, device=device) for layer in layers]
+        for _ in range(12):
+            for layer in layers:
+                s = torch.rand(batch, *layer.shape, generator=g) < 0.3
+                x = torch.rand(batch, *layer.shape, generator=g)
+                layer.s, layer.x = s.to(device), x.to(device)
+            conn.update(learning=True)
+
+            s = [layer.s.flatten(1).float() for layer in layers]
+            x = [layer.x.flatten(1) for layer in layers]
+            change = []
+            for i in (0, 1):
+                slow[i] = slow[i] * math.exp(-1.0 / tcs[i])
+                change.append(s[i] * (a2[i] + a3[i] * slow[i]))
+                slow[i] = slow[i] + s[i] if adds else slow[i].masked_fill(s[i] != 0, 1)
+            forms = [layer.shape for layer in layers]
+            pre = [topology.layout(v.view(batch, *forms[0])) for v in (change[0], x[0])]
+            post = [
+                topology.layout(v.view(batch, *forms[1])) for v in (x[1], change[1])
+            ]
+            down, up = (topology.corr(a, b).sum(0) for a, b in zip(pre, post))
+            w = (w - nu[0] * down + nu[1] * up).clamp(low, 0.8) * stored
+            got = weight.value.to_dense() if shape == "sparse" else weight.value
+            got = got.view_as(w)
+            torch.testing.assert_close(got, w, rtol=0, atol=1e-6)
+    assert ((w > low) & (w < 0.8) & ((w - start).abs() > 0.02)).any()

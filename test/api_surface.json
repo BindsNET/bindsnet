@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "reward.StimulusRPE, an expected reward for every stimulus as in Fremaux et al. 2010; Network takes a reward object",
+  "reason": "MCC_learning.TripletSTDP, the triplet rule of Pfister and Gerstner 2006",
   "date": "2026-12-31",
-  "commit": "39594b7",
+  "commit": "ebe55fa",
   "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
@@ -221,6 +221,11 @@
    "date": "2026-12-31",
    "commit": "39594b7",
    "reason": "reward.StimulusRPE, an expected reward for every stimulus as in Fremaux et al. 2010; Network takes a reward object"
+  },
+  {
+   "date": "2026-12-31",
+   "commit": "ebe55fa",
+   "reason": "MCC_learning.TripletSTDP, the triplet rule of Pfister and Gerstner 2006"
   }
  ],
  "surface": {
@@ -427,6 +432,8 @@
   "bindsnet.learning.MCC_learning.PostPre.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.Rmax": "(connection, *args, tc_c=5.0, tc_e_trace=25.0, **kwargs)",
   "bindsnet.learning.MCC_learning.Rmax.update": "(self, **kwargs)",
+  "bindsnet.learning.MCC_learning.TripletSTDP": "(connection, *args, a2_minus, a2_plus, a3_minus, a3_plus, tc_x=None, tc_y=None, **kwargs)",
+  "bindsnet.learning.MCC_learning.TripletSTDP.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.WeightDependentPostPre": "(connection, *args, **kwargs)",
   "bindsnet.learning.MCC_learning.WeightDependentPostPre.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.multicompartment_rule": "(rule)",
