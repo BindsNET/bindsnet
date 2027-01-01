@@ -6,6 +6,14 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 
 ## [Unreleased]
 
+### Results changes (read this before upgrading)
+- `EnvironmentPipeline` with `overlay_input > 1` keeps what appears in the picture: the new
+  observation minus the one before, negative values set to 0, as in Patel et al. 2019
+  (arXiv 1903.11012, Sect. 3.1.1). Before, it subtracted the other way round and kept what
+  had vanished. Affects only code that sets `overlay_input` above 1. The reward of
+  `examples/breakout/play_breakout_from_ANN.py` rises from 4.6 to 7.5 bricks a game
+  (3 seeds, 10 games each).
+
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close
   their open security alerts. The notebook tools (`notebook`, `jupyterlab`) are installed

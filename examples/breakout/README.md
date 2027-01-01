@@ -15,7 +15,7 @@ see [../../DATA.md](../../DATA.md)).
 | File | `trained_shallow_ANN.pt` (~25 MB, tracked in git) |
 | What it is | A pretrained **shallow ANN** (Q-network) for Atari Breakout |
 | Architecture | `nn.Linear(6400, 1000)` → `ReLU` → `nn.Linear(1000, 4)` (class `Net` in `play_breakout_from_ANN.py`) |
-| Input | 6400 features = a flattened 80×80 preprocessed Breakout frame |
+| Input | 6400 features = a flattened 80×80 picture: the last four changes between preprocessed frames (what appeared), weighted 1, 0.75, 0.5, 0.25 from the newest to the oldest, as in Patel et al. 2019 (arXiv 1903.11012, eq. 6); `overlay_input=4` builds it (a game starts with the whole first frame in all four places). The training input is not documented; it was inferred in 2026-12: on this picture the network's values break the Q-learning equation least (error 0.04 of their variance; 0.56 with what vanished) |
 | Output | 4 units = the Breakout discrete action space |
 | Format | A `state_dict` (`fc1.weight`, `fc1.bias`, `fc2.weight`, `fc2.bias`), loaded with `weights_only=True`, PyTorch's safe default since 2.6 (it runs no pickled code). Re-saved in 2026-10 from the original pickled `Net` object, with identical tensors. |
 | Consumed by | `play_breakout_from_ANN.py` (`Net().load_state_dict(torch.load(..., weights_only=True))`) |

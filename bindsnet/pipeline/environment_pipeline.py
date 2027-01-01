@@ -45,7 +45,11 @@ class EnvironmentPipeline(BasePipeline):
         :param int render_interval: Interval to render the environment.
         :param int reward_delay: How many iterations to delay delivery of reward.
         :param int time: Time for which to run the network. Defaults to the network's
-        :param int overlay_input: Overlay the last X previous input
+        :param int overlay_input: Overlay the last X changes of the observation. A change
+            is the new observation minus the one before, negative values set to 0: what
+            appeared. The newest has weight 1, the oldest 1 / X (Patel et al. 2019, arXiv
+            1903.11012, Sect. 3.1.1 and eq. 6). An episode starts with its first
+            observation, whole, in all X places. Default 1: the observation itself.
         :param float percent_of_random_action: chance to choose random action
         :param int random_action_after: take random action if same output action counter reach
 
@@ -215,7 +219,7 @@ class EnvironmentPipeline(BasePipeline):
         obs, reward, done, info = gym_batch
 
         if self.overlay_t > 1:
-            # Float, so ``last - obs`` neither wraps around (uint8: 0 - 1 = 255) nor
+            # Float, so ``obs - last`` neither wraps around (uint8: 0 - 1 = 255) nor
             # fails (bool cannot be subtracted).
             obs = obs.float()
             if self.overlay_start:
@@ -229,7 +233,7 @@ class EnvironmentPipeline(BasePipeline):
             else:
                 obs = obs.to(self.device)
                 self.overlay_next_stat = torch.clamp(
-                    self.overlay_last_obs - obs, min=0
+                    obs - self.overlay_last_obs, min=0
                 ).to(self.device)
                 self.overlay_last_obs = obs.clone()
                 self.overlay_buffer = torch.cat(

@@ -37,7 +37,7 @@ GPU runs follow different learning trajectories (see [Determinism](#determinism)
 | Convolutional SNN on MNIST | (in-script conv network) | `examples/mnist/conv_mnist.py` | `CUDA_VISIBLE_DEVICES= python conv_mnist.py --time 50 --batch_size 1 --seed 0 --n_train 20000 --n_test 10000` | `--seed 0` | CPU. Test accuracy: all-activity **0.18**, proportion-weighting **0.18**. It learns early and then declines; see [conv_mnist over training](#conv_mnist-over-training). 13 min. | MNIST |
 | Reservoir / liquid-state MNIST | (in-script reservoir) | `examples/mnist/reservoir.py` | `python reservoir.py --n_neurons 500 --n_epochs 100 --time 250 --seed 0` | `--seed 0` | CPU. Readout accuracy on 500 held-out test images: **56.00 %** (trained on 500 images, the script's default `--examples`). 3.8 min. | MNIST |
 | Scaling benchmark (Hazan et al. 2018, DOI `10.3389/fninf.2018.00089`) | `Input` + `LIFNodes` via `MCC_Connection` | `examples/benchmark/bindsnet_scaling.py`, `examples/benchmark/benchmark.py` | `python examples/benchmark/bindsnet_scaling.py --csv bindsnet_scaling.csv` | `--seed 0` | Simulation time for 1,000 ms; see [Scaling benchmark](#scaling-benchmark). | synthetic Poisson drive (DATA.md) |
-| Atari Breakout (ANN→SNN demo) | trained ANN + SNN pipeline | `examples/breakout/play_breakout_from_ANN.py` | `cd examples/breakout && python play_breakout_from_ANN.py` | `@@seed 42` (default) | GPU (A100). Reward per episode over the default 10 episodes: 5, 4, 3, 4, 5, 4, 4, 5, 3, 3 (mean **4.0**). Writes `play-breakout_results.csv` in the working directory. | Atari Breakout (DATA.md) |
+| Atari Breakout (ANN→SNN demo) | trained ANN + SNN pipeline | `examples/breakout/play_breakout_from_ANN.py` | `cd examples/breakout && python play_breakout_from_ANN.py` | `@@seed 42` (default) | GPU (RTX 2070). Reward per episode over the default 10 episodes: 7, 8, 9, 4, 6, 8, 10, 9, 5, 6 (mean **7.2**; seeds 42 to 44: 7.5). One brick is 1. Before the overlay kept what appears (Patel et al. 2019, Sect. 3.1.1) it was 4.0, and 4.6 for the three seeds. Writes `play-breakout_results.csv` in the working directory. | Atari Breakout (DATA.md) |
 
 Times are wall-clock times for training plus testing, the mean over the seeds. Each CPU run
 had one core.
@@ -100,6 +100,9 @@ seed ran with both kinds of spikes on the same machine.
 (95% interval of the mean 0.013 to 0.021). For the others three seeds do not show a
 difference: it is smaller than the spread between seeds, or, for Breakout, not clear from
 30 episodes (-0.6, 95% interval -1.25 to +0.05).
+
+The Breakout row was measured before the overlay input was corrected. With the correction and
+the Poisson process the same seeds give 7.5 (7.2 to 8.1).
 
 ### Scaling benchmark
 The README and the 2018 paper describe: n Poisson inputs with rates from U(0, 100) Hz,

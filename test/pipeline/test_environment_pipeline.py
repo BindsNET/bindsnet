@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -47,3 +49,28 @@ def test_overlay_of_spike_frames_stays_zero_one(dtype):
         buffers[d] = p.overlay_buffer
     assert set(buffers[dtype].unique().tolist()) <= {0.0, 1.0}
     assert torch.equal(buffers[dtype], buffers[torch.float32])
+
+
+def test_overlay_keeps_what_appears():
+    """The overlay holds the change of each frame, new minus old, without its negative part,
+    and weighs the last three by age: Patel et al. 2019 (arXiv 1903.11012), Sect. 3.1.1 and
+    eq. 6. Fails with old minus new, which shows where the ball was, not where it is, and
+    with the weights of ``__init__`` turned around."""
+    p = EnvironmentPipeline(
+        _pipeline().network,
+        SimpleNamespace(reset=lambda: None),
+        allow_gpu=False,
+        overlay_input=OVERLAY,
+        time=2,
+    )
+    seen = []
+    p.network.run = lambda inputs, **kwargs: seen.append(inputs["X"][0].clone())
+    # A ball in column 0, 1, 2, 3 of row 2 over a wall that stands still in row 0.
+    for column in range(OVERLAY + 1):
+        frame = torch.zeros(1, 1, H, W)
+        frame[..., 0, :] = 1
+        frame[..., 2, column] = 1
+        p.step_((frame, 0.0, False, {}))
+    expected = torch.zeros(H, W)
+    expected[2, 1], expected[2, 2], expected[2, 3] = 1 / 3, 2 / 3, 1.0
+    assert torch.allclose(seen[-1].view(H, W), expected)
