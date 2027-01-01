@@ -186,6 +186,53 @@ for sample in samples:
   that loads it goes on with them. A file without rates brings back those from before the
   first `scale_learning_rates`. Rates that were only assigned are not in the file.
 
+## A layer in place of the reward: `signal`
+
+`MSTDP`, `MSTDPET` and `Rmax` on a `MulticompartmentConnection` can read a layer at every
+step instead of the `reward` of `network.run`, which is one value for the whole run. Here
+a reward arrives at step 300 of a run of 500 steps, 200 steps after the last spike of the
+input. The eligibility trace of `MSTDPET` bridges the gap:
+
+```python
+import torch
+
+from bindsnet.learning.MCC_learning import MSTDPET
+from bindsnet.network import Network
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MCC_Connection
+
+network = Network()
+source = network.add_layer(Input(n=100, traces=True), "X")
+target = network.add_layer(LIFNodes(n=10, traces=True), "Y")
+reward = network.add_layer(Input(n=1), "reward")
+connection = MCC_Connection(source, target, w=torch.rand(100, 10), nu=1e-2,
+                            update_rule=MSTDPET, tc_e_trace=200.0, signal=reward)
+network.add_connection(connection)
+
+spikes, rewards = torch.zeros(500, 1, 100), torch.zeros(500, 1, 1)
+spikes[:100] = (torch.rand(100, 1, 100) < 0.1).float()
+rewards[300] = 1.0
+network.run({"X": spikes, "reward": rewards}, time=500)
+```
+
+- The layer has one neuron, or one per target neuron, in their order. Any layer will do,
+  also one that is driven inside the network. Add it to the network; it needs no
+  connection to the others.
+- `signal_var` names the variable that is read: `"s"` (the default) for spikes, or for the
+  numbers that an `Input` layer is given; `"x"` for the trace; `"v"` for the voltage. With
+  `Input(n=1, traces=True, traces_additive=True, tc_trace=200.0)` and `signal_var="x"` a
+  short pulse becomes a signal that fades slowly.
+- All layers make a step before any rule does, so a rule reads the signal of the same
+  step. It meets the same eligibility as a `reward` would.
+- A rule with a signal does not read `reward`. Other rules in the network still do.
+- On a convolution `MSTDPET` and `Rmax` take one neuron only: there target neurons share a
+  weight and its trace. `MSTDP` takes both forms.
+- A layer that was never added to a network is an error. For one that this network does
+  not run, because it was deleted, replaced or added to another network, `network.run`
+  gives a warning: the rule goes on with what that layer held last.
+- `connection.update_rule.signal = layer` changes the layer later, and `None` brings back
+  the reward.
+
 ## A rule of your own on a `MulticompartmentConnection`
 
 Write the rule once and it works on every connection shape that learns. Subclass `MCC_LearningRule`
@@ -230,3 +277,6 @@ connection = MulticompartmentConnection(source, target, "cpu", [weight])
   `state_dict()`. Give a number its start as a class attribute (`strength = 0.0`).
 - `network.run(..., reward=0.5)` reaches `update` as a keyword argument, as does any
   other keyword.
+- With `signal=layer`, `self.read_signal()` gives what that layer holds at this step, one
+  number per sample or one per sample and target neuron, in a form that multiplies
+  `c.post(name)`.

@@ -286,6 +286,12 @@ eligibility of the previous step (``zero_lag=False``, the default). Defaults
 ``tc_plus = tc_minus = 20``, ``tc_e_trace = 25``, ``a_plus = 1``, ``a_minus = -1`` are
 the paper's. Validated in ``test/network/test_mstdp_florian.py``.
 
+On a ``MulticompartmentConnection`` these two rules and ``Rmax`` can read a layer at every
+step in place of ``reward``: ``signal=layer``, of one neuron or of one per target neuron,
+and ``signal_var``, ``"s"``, ``"x"`` or ``"v"``. The value of the layer at a step then is
+:math:`r(t+\delta t)`. An example is in ``bindsnet/learning/README.md``; tested in
+``test/network/test_signal.py``.
+
 Rmax (``Rmax``)
 ~~~~~~~~~~~~~~~
 Reward-maximizing rule for stochastic ``SRM0Nodes``: Vasilaki, Fremaux, Urbanczik,

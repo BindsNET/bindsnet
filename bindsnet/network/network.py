@@ -109,6 +109,14 @@ _NAMED_IN_RUN = {
 }
 
 
+def _signals(connection) -> list:
+    # The layers that its learning rules read besides the source and the target.
+    rules = (
+        getattr(f, "learning_rule", None) for f in getattr(connection, "pipeline", ())
+    )
+    return [r._signal for r in rules if getattr(r, "_signal", None) is not None]
+
+
 class Network(torch.nn.Module):
     # language=rst
     """
@@ -215,13 +223,20 @@ class Network(torch.nn.Module):
             built = [
                 pair
                 for pair, connection in self.connections.items()
-                if connection.source is first or connection.target is first
+                if any(
+                    layer is first
+                    for layer in (
+                        connection.source,
+                        connection.target,
+                        *_signals(connection),
+                    )
+                )
             ]
             warnings.warn(
                 f"The network already has a layer {name!r}. The new one replaces it."
                 + (
                     f" The connections {built} were built on the first one and keep it: "
-                    "its last spikes go on being sent at every step. Build them again "
+                    "its last spikes go on being used at every step. Build them again "
                     "on the new layer."
                     if built
                     else ""
@@ -881,6 +896,12 @@ class Network(torch.nn.Module):
                 )
         layer = self.layers.get
         for names, c in self.connections.items():
+            for signal in _signals(c):
+                if not any(signal is mine for mine in self.layers.values()):
+                    warnings.warn(
+                        f"connection {names} reads a signal layer that is not in this "
+                        "network: the rule goes on with what that layer held last"
+                    )
             if layer(names[0]) is c.source and layer(names[1]) is c.target:
                 continue
             for name, built_with in zip(names, (c.source, c.target)):

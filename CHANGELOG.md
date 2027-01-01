@@ -31,6 +31,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   layer gives enough spikes, as in Diehl & Cook 2015. `examples/mnist/SOM_LM-SNNs.py` uses
   it; a seeded run of this example ends with another score than before, for the random
   numbers come in another order after the first labelling.
+- A learning rule can read a layer at every step in place of the reward of a run:
+  `signal=<layer>` and `signal_var=` for `MSTDP`, `MSTDPET` and `Rmax` on a
+  `MulticompartmentConnection`, with one neuron or one per target neuron. A rule of your
+  own reads it with `self.read_signal()`. An example is in `bindsnet/learning/README.md`.
 
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close

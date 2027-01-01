@@ -1,4 +1,4 @@
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -46,6 +46,10 @@ class Dense(Topology):
         self.param_shape = (source.n, target.n)
         self.bias_shape = (target.n,)
         self._large = _too_large(source.n * target.n)
+
+    @property
+    def target_form(self) -> Tuple[int, int]:
+        return 1, self.target.n
 
     def layout(self, x: torch.Tensor) -> torch.Tensor:
         return x.flatten(1).float()

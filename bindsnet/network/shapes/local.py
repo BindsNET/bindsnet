@@ -127,6 +127,10 @@ class Local(Topology):
         out = out.sum(-1).sum(1).flatten(1)
         return self.in_target_form(out if bias is None else out + bias)
 
+    @property
+    def target_form(self) -> Tuple[int, int, int]:
+        return 1, self.target.n, 1
+
     def layout(self, x: torch.Tensor) -> torch.Tensor:
         return x.flatten(1).float()
 

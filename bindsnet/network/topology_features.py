@@ -303,6 +303,10 @@ class AbstractFeature(ABC):
             # torch cannot copy a sparse ``Parameter``, only the tensor in it.
             twin = Parameter(value.detach().clone(), requires_grad=value.requires_grad)
             memo[id(value)] = twin
+        signal = self.__dict__.get("kwargs", {}).get("signal")
+        if signal is not None and isinstance(self.learning_rule, type):
+            # Not in a connection yet. The layer is in a network, and stays the same.
+            memo.setdefault(id(signal), signal)
         memo[id(self)] = new = type(self).__new__(type(self))
         new.__setstate__(copy.deepcopy(self.__getstate__(), memo))
         return new
@@ -1709,8 +1713,8 @@ class AbstractSubFeature(ABC):
         if self.drives_update and getattr(rule, "_takes_reward", False):
             raise ValueError(
                 f"sub-feature {self.name!r} ({type(self).__name__}) cannot run "
-                f"{rule.__name__}: this rule learns from a reward, which reaches only the "
-                "connection's own update"
+                f"{rule.__name__}: this rule learns from a reward or a signal, which reach "
+                "only the connection's own update"
             )
 
     def update(self, **kwargs) -> None:

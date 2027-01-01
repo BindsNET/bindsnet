@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from .._deprecation import REMOVED, announce
-from ..network.nodes import SRM0Nodes
+from ..network.nodes import Nodes, SRM0Nodes
 from ..network.shapes.base import (
     DEFAULT_REDUCTIONS,
     _read_tensor,
@@ -159,6 +159,14 @@ class MCC_LearningRule(ABC):
     average_update = 0
     continues_update = False
 
+    # The layer that the rule reads at every step, and which of its variables.
+    _signal: Optional[Nodes] = None
+    signal_var = "s"
+    # Whether the rule learns from a reward, or from a signal in its place.
+    _takes_reward = False
+    # Whether the reward multiplies a trace with one number per weight.
+    _keeps_eligibility = False
+
     def __init__(
         self,
         connection: AbstractMulticompartmentConnection,
@@ -169,7 +177,7 @@ class MCC_LearningRule(ABC):
         decay: float = 0.0,
         enforce_polarity: Union[bool, torch.Tensor] = False,
         feature: Optional[AbstractFeature] = None,
-        signal=None,
+        signal: Optional[Nodes] = None,
         signal_var: str = "s",
         **kwargs,
     ) -> None:
@@ -196,12 +204,15 @@ class MCC_LearningRule(ABC):
             is per input channel.
         :param feature: The feature whose value the rule changes. It owns the value, its
             range and its sign.
-        :param signal: Reserved for a layer that modulates the rule.
-        :param signal_var: Reserved: the variable of ``signal`` to read.
+        :param signal: A layer that takes the place of the reward, with one neuron, or
+            with one per target neuron. The rule reads it at every step, after all layers
+            have made that step. Add it to the network as well. For ``MSTDP``,
+            ``MSTDPET``, ``Rmax`` and rules of your own, see :meth:`read_signal`.
+        :param signal_var: The variable of ``signal`` to read: ``"s"``, its spikes, or the
+            numbers that an ``Input`` layer is given; ``"x"``, its trace; or ``"v"``, its
+            voltage.
         """
         self._refuse_old_name()
-        if signal is not None:
-            raise NotImplementedError("a layer as a learning signal is not built yet")
         if not isinstance(connection, MulticompartmentConnection):
             raise NotImplementedError(
                 "This learning rule is not supported for this Connection type."
@@ -238,6 +249,54 @@ class MCC_LearningRule(ABC):
 
         # Weight decay.
         self.decay = _kept_fraction(decay, self.feature)
+
+        if signal is not None:
+            self.signal_var = signal_var
+            self.signal = signal
+        elif signal_var != "s":
+            raise ValueError(f"signal_var={signal_var!r} without a signal to read")
+
+    @property
+    def signal(self) -> Optional[Nodes]:
+        # language=rst
+        """
+        The layer that the rule reads in place of the reward, or None. Another layer can be
+        assigned at any time.
+        """
+        return self._signal
+
+    @signal.setter
+    def signal(self, signal: Optional[Nodes]) -> None:
+        if signal is None:
+            self._signal = None
+            return
+        rule, n, var = type(self).__name__, self.target.n, self.signal_var
+        if type(self).update.__module__ == __name__ and not self._takes_reward:
+            raise TypeError(f"{rule} does not read a signal")
+        if not isinstance(signal, Nodes):
+            raise TypeError(f"signal takes a layer, not {signal!r:.60}")
+        if signal.n not in (1, n):
+            raise ValueError(
+                f"signal takes a layer of 1 neuron or {n}, one per target neuron, not "
+                f"{signal.n}"
+            )
+        now = getattr(signal, var, None)
+        if not isinstance(now, torch.Tensor) or now.dim() == 0:
+            hint = ": build it with traces=True" if var == "x" else ""
+            raise ValueError(
+                f"the signal layer, {type(signal).__name__}, has no variable {var!r}{hint}"
+            )
+        shape = self.connection.topology
+        if signal.n > 1 and self._keeps_eligibility and shape.target_form is None:
+            raise ValueError(
+                f"{rule} keeps one trace per weight, and on a {type(shape).__name__} "
+                "connection target neurons may share a weight: give a signal layer of 1 "
+                "neuron, or use MSTDP"
+            )
+        dims = shape.layout(torch.zeros(1, *self.target.shape)).dim()
+        one = signal.n == 1
+        self._signal_form = -1, *([1] * (dims - 1) if one else self.target.shape)
+        self._signal = signal
 
     # Bounds of a rule that was built without a feature and without a range.
     _default_range = (-1, +1)
@@ -393,6 +452,34 @@ class MCC_LearningRule(ABC):
                 "Network, or set connection.dt"
             )
         return float(self.connection.dt)
+
+    def read_signal(self) -> torch.Tensor:
+        # language=rst
+        """
+        What the layer ``signal`` holds at this step, as ``float32``: one number per
+        sample, or one per sample and target neuron, in the form that multiplies what
+        ``self.connection.post`` gives. On a dense connection that is ``[batch, 1]`` or
+        ``[batch, target.n]``. (An ``Updating`` feature runs a rule before the layers make
+        their step: there it is what the layer held at the step before, as are the spikes.)
+        """
+        layer = self._signal
+        if layer is None:
+            raise RuntimeError(
+                f"{type(self).__name__} reads a signal: give it a layer with signal=..."
+            )
+        if layer.dt is None:
+            raise RuntimeError(
+                f"{type(self).__name__} reads a layer that no network runs: add the "
+                "signal layer to the network"
+            )
+        now, samples = getattr(layer, self.signal_var), len(self.target.s)
+        if len(now) not in (1, samples) or now.numel() != len(now) * layer.n:
+            raise ValueError(
+                f"{self.signal_var!r} of the signal layer has shape {tuple(now.shape)}, "
+                f"for {len(now)} samples of {layer.n} neurons; the batch has {samples}"
+            )
+        now = now.reshape(self._signal_form)
+        return now.float() if layer.n == 1 else self.connection.topology.layout(now)
 
     def add(self, pre, post, rate, sign: float, slot: str = "") -> None:
         # language=rst
@@ -1084,6 +1171,18 @@ def _read_reward(rule, kwargs: dict, samples: int):
     return _fit_reward(reward, rule.connection.topology, rule.feature.stored, samples)
 
 
+def _signal_as_reward(rule):
+    # The signal of this step, in the form that multiplies an eligibility.
+    signal, stored = rule.read_signal(), rule.feature.stored
+    shape = rule.connection.topology
+    if rule._signal.n == 1:
+        n_dims = 1 if stored is not None else len(shape.param_shape)
+        return signal.view(-1, *[1] * n_dims)
+    if stored is not None:
+        return signal[:, stored[1]]
+    return signal.view(-1, *shape.target_form)
+
+
 def _fit_reward(reward, shape, stored, samples):
     # A reward per sample arrives as ``[batch, 1, 1]`` and gets one 1 for each dimension
     # that a correlation has after the batch. Any other tensor broadcasts to
@@ -1214,10 +1313,23 @@ class MSTDP(MCC_LearningRule):
         self.average_update = _read_average(average_update)
         self.continues_update = continues_update
 
-    def _past(self) -> tuple:
+    def _past(self, signal=None) -> tuple:
         # What the eligibility of the last step is made from, in the order of
-        # ``Topology.eligibility``.
-        return self.p_plus, self._prev_target_s, self._prev_source_s, self.p_minus
+        # ``Topology.eligibility``. A signal multiplies the target side: that gives the
+        # same change as a reward, on every shape, and needs no eligibility per sample.
+        s_post, p_minus = self._prev_target_s, self.p_minus
+        if signal is not None:
+            s_post, p_minus = s_post * signal, p_minus * signal
+        return self.p_plus, s_post, self._prev_source_s, p_minus
+
+    @staticmethod
+    def _is_large(signal: Optional[torch.Tensor], rate: torch.Tensor) -> bool:
+        # Whether the two parts of the eligibility, which hold the signal and may cancel,
+        # have to be added up before they meet the weights: ``Dense.add_rewarded_`` says
+        # the same of a reward. Asking makes a GPU wait, so there they always are.
+        if signal is None:
+            return False
+        return not signal.is_cpu or bool(signal.abs().max() * rate.abs() > 1)
 
     @property
     def eligibility(self) -> Optional[torch.Tensor]:
@@ -1247,7 +1359,11 @@ class MSTDP(MCC_LearningRule):
         """
         c, f = self.connection, self.feature
         s_pre, s_post = c.pre("s"), c.post("s")
-        reward = _read_reward(self, kwargs, s_pre.size(0))
+        signal = None
+        if self._signal is None:
+            reward = _read_reward(self, kwargs, s_pre.size(0))
+        else:
+            reward, signal = 1.0, self.read_signal()
         _update_decays(self)
         past = self._prev_source_s
         if past is not None and past.size(0) != s_pre.size(0):  # another batch size
@@ -1267,17 +1383,19 @@ class MSTDP(MCC_LearningRule):
                 change = s_pre.new_zeros(form)
             else:
                 change = c.topology.rewarded_sum(
-                    self._past(), reward, self.reduction, f.stored
+                    self._past(signal), reward, self.reduction, f.stored
                 )
             self._add_averaged(change, rate=rate)
-        elif self._prev_target_s is not None and rate.dim():
+        elif self._prev_target_s is not None and (
+            rate.dim() or self._is_large(signal, rate)
+        ):
             change = c.topology.rewarded_sum(
-                self._past(), reward, self.reduction, f.stored
+                self._past(signal), reward, self.reduction, f.stored
             )
             f.entries.add_(rate * change)
         elif self._prev_target_s is not None:
             c.topology.add_rewarded_(
-                f.entries, self._past(), rate, reward, self.reduction, f.stored
+                f.entries, self._past(signal), rate, reward, self.reduction, f.stored
             )
 
         if not self.zero_lag:
@@ -1328,6 +1446,7 @@ class MSTDPET(MCC_LearningRule):
     average_buffer_index = 0
     zero_lag = False
     _takes_reward = True  # which ``Updating`` cannot give
+    _keeps_eligibility = True
     _decay_key = None
 
     def __init__(
@@ -1385,7 +1504,10 @@ class MSTDPET(MCC_LearningRule):
         s_pre, s_post = c.pre("s"), c.post("s")
         _update_decays(self)
         form = shape.param_shape if f.stored is None else f.entries.shape
-        reward = _read_reward(self, kwargs, len(s_pre))
+        if self._signal is None:
+            reward = _read_reward(self, kwargs, len(s_pre))
+        else:
+            reward = _signal_as_reward(self)
         several = isinstance(reward, torch.Tensor) and reward.numel() > 1
         # One trace per sample, unless the shape may sum the batch first and nothing
         # treats the samples differently.
@@ -1496,6 +1618,7 @@ class Rmax(MCC_LearningRule):
     state = ("eligibility_trace",)
     eligibility_trace = None
     _takes_reward = True  # which ``Updating`` cannot give
+    _keeps_eligibility = True
     _decay_key = None
 
     def __init__(
@@ -1597,7 +1720,10 @@ class Rmax(MCC_LearningRule):
         s = c.target.s.reshape(p.shape)  # not made float first: that costs a call
         stored = f.stored
         self._update_constants()
-        reward = _read_reward(self, kwargs, len(x_pre))
+        if self._signal is None:
+            reward = _read_reward(self, kwargs, len(x_pre))
+        else:
+            reward = _signal_as_reward(self)
 
         if p.is_cuda and not isinstance(self._ratio, torch.Tensor):
             below = torch.rsub(p, 1.0, alpha=-self._ratio)  # 1 + ratio * p in one call

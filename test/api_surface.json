@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "new: the votes most_spiked and top_percent in bindsnet.evaluation, and run_until_spikes in bindsnet.pipeline",
+  "reason": "a learning rule can read a layer at every step: signal and signal_var, which were reserved, now work, with MCC_LearningRule.read_signal and Topology.target_form",
   "date": "2026-12-31",
-  "commit": "5384b96",
+  "commit": "592817b",
   "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
@@ -186,6 +186,11 @@
    "date": "2026-12-31",
    "commit": "5384b96",
    "reason": "new: the votes most_spiked and top_percent in bindsnet.evaluation, and run_until_spikes in bindsnet.pipeline"
+  },
+  {
+   "date": "2026-12-31",
+   "commit": "592817b",
+   "reason": "a learning rule can read a layer at every step: signal and signal_var, which were reserved, now work, with MCC_LearningRule.read_signal and Topology.target_form"
   }
  ],
  "surface": {
@@ -366,6 +371,7 @@
   "bindsnet.learning.MCC_learning.MCC_LearningRule.add": "(self, pre, post, rate, sign, slot='')",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.learning_rate": "(self, i)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.load_state_tensors": "(self, tensors)",
+  "bindsnet.learning.MCC_learning.MCC_LearningRule.read_signal": "(self)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.reset_state_variables": "(self)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.scale_learning_rates": "(self, factor)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.state_tensors": "(self)",

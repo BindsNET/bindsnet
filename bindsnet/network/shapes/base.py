@@ -232,6 +232,9 @@ class Topology(ABC):
     param_shape: Optional[Tuple[int, ...]] = None
     # Shape of an offset given once per target (per output channel of a convolution).
     bias_shape: Tuple[int, ...] = ()
+    # ``[..., target.n]`` in this form multiplies the weights of each target neuron. None:
+    # neurons share weights, or the shape does not say.
+    target_form: Optional[Tuple[int, ...]] = None
     # False: a rule may sum the batch before it keeps a trace of the correlation.
     keeps_samples = True
     # True: :meth:`corr_sum` over the default reductions writes into ``out``.
