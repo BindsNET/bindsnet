@@ -64,8 +64,8 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `MCC_learning.InhibitorySTDP`: a rule for inhibitory synapses (Vogels et al. 2011, eq.
   1), on a `MulticompartmentConnection`. The inhibition grows where a target neuron spikes
   above `target_rate`, in Hz, and weakens where it spikes below. The average rate settles
-  near `target_rate`, not at it: 14% below in our test of the paper's network. An example
-  is in `bindsnet/learning/README.md`.
+  near `target_rate`, not at it: 14% below in our test with the input of the program
+  published with the paper. An example is in `bindsnet/learning/README.md`.
 - `InhibitorySTDP(rate_control=...)`: a slow control that brings the average rate of each
   target neuron to `target_rate`; 0.01 per second was tested most. Off by default. It is an
   addition of BindsNET, inspired by Harnack et al. (2015) and Miehl & Gjorgjieva (2022). The

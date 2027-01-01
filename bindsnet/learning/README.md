@@ -164,10 +164,11 @@ connection = MCC_Connection(inhibitory, target, w=torch.zeros(400, 10), wmin=-10
 ```
 
 **The average rate is near `target_rate`, not at it.** The rule holds the rate around the
-inhibitory spikes. In a test with the paper's network (one neuron, target 6.25 Hz) the
-average settled 14% below the target when inhibition followed the signals of excitation, as
-in the authors' own program, and 52% above it when it followed other signals. If you need the
-average itself at `target_rate`, give `rate_control=0.01`.
+inhibitory spikes. In a test with one neuron, set up as in the program that Vogels et al.
+published with their paper (target 6.25 Hz), the average settled 14% below the target when
+inhibition followed the signals of excitation, as in that program, and 52% above it when it
+followed other signals. Other input gives another gap. If you need the average itself at
+`target_rate`, give `rate_control=0.01`.
 
 **`rate_control`: the average at `target_rate`.** A slow control, off by default. Each target
 neuron follows its own average rate and moves its target until the average is right; the

@@ -1059,7 +1059,8 @@ class InhibitorySTDP(MCC_LearningRule):
     weakens it by :math:`\\alpha`. The two are equal when the target neuron fires at
     ``target_rate`` around the source spikes. That is its average rate only if its spikes
     and those of the source are not related in time. If excitation and inhibition follow
-    the same signals, the average settles below it: by 14% in the network of the paper.
+    the same signals, the average settles below it: by 14% with the input of the program
+    that Vogels et al. published with their paper.
 
     In the papers :math:`w` is the size of an inhibitory weight. Here inhibitory weights
     are negative: stronger inhibition is a more negative weight, and the feature's

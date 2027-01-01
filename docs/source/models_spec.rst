@@ -290,7 +290,7 @@ eqs. (15)-(17) of Agnes, Luppi & Vogels (2020), *J. Neurosci.* 40:9634,
 
 It strengthens inhibition until each target neuron fires at ``target_rate`` around the
 inhibitory spikes. Its average rate lies below that if excitation and inhibition follow the same
-signals, by 14% in the network of Vogels et al. In steps of
+signals, by 14% with the input of the program that Vogels et al. published. In steps of
 ``dt`` a trace already holds the spikes of its own step, so
 :math:`\alpha = 2\,\rho_0\,\delta t / (1 - e^{-\delta t/\tau})` for the target rate
 :math:`\rho_0`, in place of the papers' :math:`2\,\rho_0\,\tau`. For 5 Hz, 20 ms and steps of
