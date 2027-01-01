@@ -164,6 +164,8 @@ class MCC_LearningRule(ABC):
     signal_var = "s"
     # Whether the rule learns from a reward, or from a signal in its place.
     _takes_reward = False
+    # Whether the rule reads a signal for something else than a reward.
+    _reads_signal = False
     # Whether the reward multiplies a trace with one number per weight.
     _keeps_eligibility = False
 
@@ -207,8 +209,9 @@ class MCC_LearningRule(ABC):
         :param signal: A layer that takes the place of the reward, with one neuron, or
             with one per target neuron. The rule reads it at every step, after all layers
             have made that step. Add it to the network as well. For ``MSTDP``,
-            ``MSTDPET``, ``Rmax`` and rules of your own, see :meth:`read_signal`. ``BTSP``
-            takes its plateaus from it.
+            ``MSTDPET``, ``Rmax`` and rules of your own, see :meth:`read_signal`. In
+            ``PostPre`` it sets how strongly a source spike weakens a synapse,
+            and from it ``BTSP`` takes its plateaus.
         :param signal_var: The variable of ``signal`` to read: ``"s"``, its spikes, or the
             numbers that an ``Input`` layer is given; ``"x"``, its trace; or ``"v"``, its
             voltage.
@@ -264,7 +267,7 @@ class MCC_LearningRule(ABC):
         # language=rst
         """
         The layer that the rule reads in place of the reward, or None. Another layer can be
-        assigned at any time.
+        assigned at any time. It is read by ``signal_var``: set that first.
         """
         return self._signal
 
@@ -274,7 +277,8 @@ class MCC_LearningRule(ABC):
             self._signal = None
             return
         rule, n, var = type(self).__name__, self.target.n, self.signal_var
-        if type(self).update.__module__ == __name__ and not self._takes_reward:
+        reads = self._takes_reward or self._reads_signal
+        if type(self).update.__module__ == __name__ and not reads:
             raise TypeError(f"{rule} does not read a signal")
         if not isinstance(signal, Nodes):
             raise TypeError(f"signal takes a layer, not {signal!r:.60}")
@@ -289,6 +293,17 @@ class MCC_LearningRule(ABC):
             raise ValueError(
                 f"the signal layer, {type(signal).__name__}, has no variable {var!r}{hint}"
             )
+        thresh = getattr(signal, "thresh", None)
+        if (
+            var == "s"
+            and thresh is not None
+            and torch.as_tensor(thresh).isposinf().all()
+        ):
+            raise ValueError(
+                f"the signal layer, {type(signal).__name__}, never spikes, its threshold is "
+                "infinite, and signal_var='s' reads its spikes: read its voltage with "
+                "signal_var='v'"
+            )
         shape = self.connection.topology
         if signal.n > 1 and self._keeps_eligibility and shape.target_form is None:
             raise ValueError(
@@ -298,8 +313,13 @@ class MCC_LearningRule(ABC):
             )
         dims = shape.layout(torch.zeros(1, *self.target.shape)).dim()
         one = signal.n == 1
+        self._check_use_of_signal()
         self._signal_form = -1, *([1] * (dims - 1) if one else self.target.shape)
         self._signal = signal
+
+    def _check_use_of_signal(self) -> None:
+        # Whether a layer would change anything, asked when the rule is given one.
+        pass
 
     # Bounds of a rule that was built without a feature and without a range.
     _default_range = (-1, +1)
@@ -833,7 +853,17 @@ class PostPre(MCC_LearningRule):
     pre-synaptic update is negative and the post-synaptic update is positive. Same
     equations as ``bindsnet.learning.PostPre`` (Morrison et al. 2008, eqs. 13-14): the
     update is a per-spike increment and does not depend on the simulation step ``dt``.
+
+    With ``signal=layer`` the rate of the pre-synaptic update is ``nu[0]`` times what that
+    layer holds at the step. So one cell can watch a network and set how strongly its
+    synapses are weakened, as in `Ivanov & Michmizos (2021)
+    <https://arxiv.org/abs/2111.01760>`_, eqs. 4 and 7: there the voltage of a cell that
+    never spikes is the rate, which is ``nu=(1.0, a_plus), signal=cell, signal_var="v"``.
+    A number below 0 turns the weakening into strengthening. A subclass that calls this
+    ``update`` gets the same: do not multiply by the signal a second time.
     """
+
+    _reads_signal = True
 
     state = (
         "average_buffer_pre",
@@ -871,15 +901,28 @@ class PostPre(MCC_LearningRule):
         self.average_update = _read_average(average_update)
         self.continues_update = continues_update
 
+    def _check_use_of_signal(self) -> None:
+        # A subclass with its own ``update`` may use the layer in another way.
+        if type(self).update is PostPre.update and not self.nu[0].any():
+            raise ValueError(
+                "PostPre: the signal multiplies nu[0], the rate for source spikes, which is "
+                "0, so the layer would change nothing. Give nu=(1.0, ...) to use what the "
+                "layer holds as the rate"
+            )
+
     def update(self, **kwargs) -> None:
         # language=rst
         """
-        ``w += -nu[0] * s_pre x_post + nu[1] * x_pre s_post``.
+        ``w += -nu[0] * s_pre x_post + nu[1] * x_pre s_post``, where a signal multiplies
+        ``nu[0]``.
         """
         c = self.connection
         rate_pre, rate_post = self.nu
         if self._on(0, rate_pre):
-            self.add(c.pre("s"), c.post("x"), rate_pre, -1.0, "_pre")
+            x_post = c.post("x")
+            if self._signal is not None:
+                x_post = x_post * self.read_signal()
+            self.add(c.pre("s"), x_post, rate_pre, -1.0, "_pre")
         if self._on(1, rate_post):
             self.add(c.pre("x"), c.post("s"), rate_post, 1.0, "_post")
         super().update(**kwargs)

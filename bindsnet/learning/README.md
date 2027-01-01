@@ -282,7 +282,7 @@ for sample in samples:
   that loads it goes on with them. A file without rates brings back those from before the
   first `scale_learning_rates`. Rates that were only assigned are not in the file.
 
-## A layer in place of the reward: `signal`
+## A layer in place of the reward, or of a learning rate: `signal`
 
 `MSTDP`, `MSTDPET` and `Rmax` on a `MulticompartmentConnection` can read a layer at every
 step instead of the `reward` of `network.run`, which is one value for the whole run. Here
@@ -327,7 +327,64 @@ network.run({"X": spikes, "reward": rewards}, time=500)
   not run, because it was deleted, replaced or added to another network, `network.run`
   gives a warning: the rule goes on with what that layer held last.
 - `connection.update_rule.signal = layer` changes the layer later, and `None` brings back
-  the reward.
+  the reward. Set `signal_var` of the rule first if it changes too.
+
+### A cell that sets how strongly synapses are weakened
+
+`PostPre` learns without a reward. There the layer multiplies `nu[0]`, the rate at which a
+source spike weakens a synapse. With `nu=(1.0, a_plus)` that rate is what the layer holds.
+In Ivanov & Michmizos (2021, [arXiv 2111.01760](https://arxiv.org/abs/2111.01760), eqs. 4
+to 7) one cell watches a recurrent network: every spike inside it raises the value of the
+cell, every input spike lowers it, and that value is the rate. The cell is a `LIFNodes`
+neuron that cannot spike:
+
+```python
+import torch
+
+from bindsnet.learning.MCC_learning import PostPre
+from bindsnet.network import Network
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MCC_Connection
+
+b, w, tau, a_plus = 0.15, 0.015, 100.0, 0.15
+traces = dict(traces=True, traces_additive=True, tc_trace=10.0, trace_scale=0.1)
+network = Network()
+source = network.add_layer(Input(n=50, **traces), "X")
+target = network.add_layer(LIFNodes(n=100, thresh=20.0, rest=0.0, reset=0.0, **traces), "Y")
+cell = network.add_layer(
+    LIFNodes(n=1, thresh=float("inf"), rest=b, reset=b, refrac=0, tc_decay=tau), "cell")
+
+network.add_connection(MCC_Connection(source, cell, w=torch.full((50, 1), -w / tau)))
+network.add_connection(MCC_Connection(target, cell, w=torch.full((100, 1), w / tau)))
+learning = dict(update_rule=PostPre, nu=(1.0, a_plus), signal=cell, signal_var="v")
+for layer, low in ((source, -3.0), (target, 0.0)):
+    start = low + (3.0 - low) * torch.rand(layer.n, 100)
+    network.add_connection(
+        MCC_Connection(layer, target, w=start, wmin=low, wmax=3.0, **learning))
+
+network.run({"X": (torch.rand(250, 1, 50) < 0.05).float()}, time=250)
+print(cell.v)  # the rate at the end, 0.15 at the start
+```
+
+- `signal_var="v"` is needed: the cell never spikes, so reading its spikes is an error.
+- `tau`, `b` and `w` are the time constant, the resting value and the weight of the cell in
+  eq. 7. One spike moves the value by `w / tau`. The paper does not print `tau`, and gives
+  `w` as about 0.01 or 0.0075. 100 ms and 0.015, for 1,000 neurons, are the values of the
+  authors' code. The best `w` depends on how many neurons there are.
+- `trace_scale=0.1` lets a spike raise a trace by 0.1, as the paper's text and the authors'
+  code have it. Read literally, eqs. 5 and 6 would give 0.1 divided by the time constant.
+- As eq. 4 is printed, and in `PostPre`, a source spike lowers the weight of every synapse,
+  also a negative one. The authors' code turns the signs round for inhibitory synapses:
+  there a target spike lowers the weight, at the rate that the cell sets. This rule cannot
+  do that.
+- A spike reaches the cell one step after it was made, as it reaches any other layer.
+- With a batch every sample has its own cell. `network.reset_state_variables()` brings the
+  value back to `b`.
+- A value below 0 turns the weakening into strengthening. The paper sets no limit.
+- `nu[0]` may be one number per weight, as without a layer. To give the rule a layer while
+  `nu[0]` is 0 is an error, because the layer would do nothing. Setting `nu` to 0 later
+  switches the weakening off.
+- With `signal = None` later, `nu[0]` is the whole rate again: here 1.0, so set `nu` too.
 
 ## What reward is expected: one average per stimulus
 

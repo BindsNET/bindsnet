@@ -80,6 +80,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   that stimulus, with one running average per stimulus (Fremaux et al. 2010).
   `Network(reward_fn=...)` takes an object, such as `StimulusRPE(n_stimuli=2)`, as well as
   a class. `examples/reward/expected_reward.py` repeats a figure of the paper.
+- `PostPre(signal=<layer>)` on a `MulticompartmentConnection` reads from a layer how
+  strongly a source spike weakens a synapse. With a cell that never spikes and watches the
+  network, this is the rule of Ivanov & Michmizos (2021). An example is in
+  `bindsnet/learning/README.md`.
 
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close

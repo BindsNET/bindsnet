@@ -58,7 +58,15 @@ def _present(shape, size):
     return (torch.rand(size, generator=g) < 0.5) | (shape != "sparse")
 
 
-def _network(rule, shape="dense", batch=1, signal_n=None, source=None, **options):
+def _network(
+    rule,
+    shape="dense",
+    batch=1,
+    signal_n=None,
+    source=None,
+    nu=(RATE, 0.0),
+    **options,
+):
     """
     Layers "in" and "out" with one connection that learns by ``rule``, and with
     ``signal_n`` a layer "signal" that the rule reads.
@@ -86,7 +94,7 @@ def _network(rule, shape="dense", batch=1, signal_n=None, source=None, **options
         w,
         range=[-1e4, 1e4],
         learning_rule=rule,
-        nu=(RATE, 0.0),
+        nu=nu,
         sparse=shape == "sparse",
         **options,
     )
@@ -312,11 +320,9 @@ def test_what_a_signal_may_be():
             build(rule, "conv", 15)
 
 
-@pytest.mark.parametrize(
-    "rule", [M.PostPre, M.WeightDependentPostPre, M.Hebbian, M.DiehlAndCook]
-)
+@pytest.mark.parametrize("rule", [M.WeightDependentPostPre, M.Hebbian, M.DiehlAndCook])
 def test_a_rule_that_would_not_read_the_signal_refuses_it(rule):
-    """``PostPre`` and the like would drop it without a word.
+    """``Hebbian`` and the like would drop it without a word.
 
     Caught: no such check.
     """
@@ -689,18 +695,18 @@ def test_a_signal_given_later(rule):
 
 
 def test_a_subclass_that_would_not_read_the_signal():
-    """A subclass of ``PostPre`` with its own name is still ``PostPre``.
+    """A subclass of ``Hebbian`` with its own name is still ``Hebbian``.
 
     Caught: only the module of the class looked at, not that of its ``update``.
     """
 
-    class Mine(M.PostPre):
+    class Mine(M.Hebbian):
         pass
 
     with pytest.raises(TypeError, match="Mine does not read a signal"):
         _network(Mine, signal_n=1)
 
-    class Reads(M.PostPre):
+    class Reads(M.Hebbian):
         def update(self, **kwargs):
             self.seen = self.read_signal()
             super().update(**kwargs)

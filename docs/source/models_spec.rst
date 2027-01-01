@@ -232,6 +232,24 @@ This is the additive pair-based trace STDP of Morrison, Diesmann & Gerstner (200
 accumulates 1 per spike; ``traces_additive=False`` resets the trace to 1 on each spike.
 Validated in ``test/network/test_learning_rule_specs.py``.
 
+On a ``MulticompartmentConnection``, ``signal=layer`` multiplies :math:`\nu_\text{pre}` by
+what that layer holds at the step. With :math:`\nu_\text{pre} = 1` and the voltage of a cell
+that never spikes this is the plasticity of Ivanov & Michmizos (2021), arXiv 2111.01760,
+eqs. (4)-(7). There the rate of depression follows
+
+.. math::
+
+   \tau \frac{dA}{dt} = -A + w \sum_{i \in \text{network}} \delta(t - t_i)
+                        - w \sum_{j \in \text{input}} \delta(t - t_j) + b
+
+so a spike moves the rate by :math:`w / \tau`. This is eq. (4) as printed, the same for
+excitatory and inhibitory synapses; the authors' code turns the signs round for inhibitory
+ones, which this rule does not do.
+
+An example is in ``bindsnet/learning/README.md``. The cell and the weights are compared with
+a reference written from the paper in ``test/network/test_signal_as_rate.py``. No script in
+this repository measures the accuracy of such a network.
+
 .. note::
 
    ``PostPre`` is **not** the rule of Diehl & Cook (2015) even though it is the rule

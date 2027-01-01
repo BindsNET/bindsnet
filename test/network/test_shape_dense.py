@@ -2345,8 +2345,8 @@ def test_old_rules_and_wrong_rules():
     for wrong in (Mine, L.LearningRule):
         with pytest.raises(TypeError, match="MCC_LearningRule"):
             build(wrong)
-    with pytest.raises(TypeError, match="PostPre does not read a signal"):
-        build(M.PostPre, signal=LIFNodes(n=1))
+    with pytest.raises(TypeError, match="Hebbian does not read a signal"):
+        build(M.Hebbian, signal=LIFNodes(n=1))
     conn = build(M.MSTDP)
     conn.dt = None
     with pytest.raises(RuntimeError, match="add the connection to a Network"):
