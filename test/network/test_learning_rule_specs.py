@@ -451,8 +451,39 @@ class TestRmaxVasilaki2009:
             reward=0.0,
         )
         rho = layer.rho_0 * torch.exp((layer.v - layer.thresh) / layer.d_thresh)
-        assert torch.allclose(layer.rho, rho)
-        assert torch.allclose(layer.s_prob, 1.0 - torch.exp(-rho * 0.5))
+        kept = ~layer.s  # a neuron that spiked has its voltage reset already
+        assert kept.any()
+        assert torch.allclose(layer.rho[kept], rho[kept])
+        assert torch.allclose(layer.s_prob, 1.0 - torch.exp(-layer.rho * 0.5))
+
+    def test_srm0_after_a_spike(self):
+        """By default a spike sets the voltage to -75 mV, 5 mV below rest, and there is no
+        pause: input counts at once, and a spike may follow in the next step. So it is in
+        Fig. 1A of the paper, where the voltage is the same after every spike. (In its
+        eq. 11 a spike lowers the voltage by 5 mV instead.)
+
+        Caught: a pause of 5 ms as the default, as before 0.4.1; one of a single step; a
+        reset to -70 mV, as before 0.4.1; a voltage lowered by 5 mV.
+        """
+        steps, n = 200, 20
+        layer = SRM0Nodes(n=n)
+        layer.compute_decays(1.0)
+        layer.set_batch_size(1)
+        x = 8.0 * torch.rand(steps, 1, n, generator=torch.Generator().manual_seed(1))
+        v, spikes = torch.full((1, n), -70.0), []
+        for t in range(steps):
+            v = math.exp(-1.0 / 10.0) * (v + 70.0) - 70.0 + x[t]
+            p = 1.0 - torch.exp(-torch.exp((v + 50.0) / 5.0))
+            torch.manual_seed(t)
+            s = torch.rand_like(p) < p
+            v = torch.where(s, torch.tensor(-75.0), v)
+            torch.manual_seed(t)
+            layer.forward(x[t].clone())
+            assert torch.equal(layer.s, s), t
+            assert torch.allclose(layer.v, v, rtol=0, atol=1e-4), t
+            spikes.append(s)
+        s = torch.cat(spikes)
+        assert (s[1:] & s[:-1]).any()  # two in a row
 
     @pytest.mark.parametrize("tc_c", [0.0, 5.0, 1e9])
     @pytest.mark.parametrize("dt", [1.0, 0.5])

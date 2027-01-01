@@ -1911,8 +1911,8 @@ class SRM0Nodes(Nodes):
         sum_input: bool = False,
         thresh: Union[float, torch.Tensor] = -50.0,
         rest: Union[float, torch.Tensor] = -70.0,
-        reset: Union[float, torch.Tensor] = -70.0,
-        refrac: Union[int, torch.Tensor] = 5,
+        reset: Union[float, torch.Tensor] = -75.0,
+        refrac: Union[int, torch.Tensor] = 0,
         tc_decay: Union[float, torch.Tensor] = 10.0,
         lbound: float = None,
         eps_0: Union[float, torch.Tensor] = 1.0,
@@ -1933,8 +1933,10 @@ class SRM0Nodes(Nodes):
         :param sum_input: Whether to sum all inputs.
         :param thresh: Spike threshold voltage.
         :param rest: Resting membrane voltage.
-        :param reset: Post-spike reset voltage.
-        :param refrac: Refractory (non-firing) period of the neuron.
+        :param reset: Post-spike reset voltage. The default, 5 mV below the default ``rest``, is that of Fig. 1A of the
+            paper. Its eq. 11 differs: there a spike lowers the voltage by 5 mV.
+        :param refrac: Time after a spike in which the neuron ignores its input; it can still spike. 0: no such
+            time, as in the paper.
         :param tc_decay: Time constant of neuron voltage decay.
         :param lbound: Lower bound of the voltage.
         :param eps_0: Scaling factor for pre-synaptic spike contributions.

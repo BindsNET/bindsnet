@@ -39,6 +39,12 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   connection whose features together give both signs, such as a positive `Weight` with a
   negative `Bias`; before, each feature was looked at alone. A `Degradation` with a
   function of its own is not checked.
+- `SRM0Nodes` has no pause after a spike by default (`refrac=0`, before 5), and a spike sets
+  its voltage to -75 mV (`reset`, before -70), both as in Fig. 1A of Vasilaki et al. (2009);
+  their eq. (11) lowers the voltage by 5 mV at a spike instead. It fires more the stronger
+  the input (at 1, 2, 4 and 8 mV a step 1.0, 1.2, 1.6 and 2.3 times as often), so networks
+  that learn with `Rmax` change. `refrac=5, reset=-70.0` gives the old behaviour. Saved
+  networks keep their values.
 
 ### Added
 - `bindsnet.evaluation.most_spiked` and `top_percent`: the votes "most-spiked" and "top

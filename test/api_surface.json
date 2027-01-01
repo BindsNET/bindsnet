@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "a learning rule can read a layer at every step: signal and signal_var, which were reserved, now work, with MCC_LearningRule.read_signal and Topology.target_form",
+  "reason": "SRM0Nodes: the defaults are refrac=0 (was 5) and reset=-75.0 (was -70.0), as in Fig. 1A of Vasilaki et al. 2009",
   "date": "2026-12-31",
-  "commit": "592817b",
+  "commit": "953d280",
   "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
@@ -191,6 +191,11 @@
    "date": "2026-12-31",
    "commit": "592817b",
    "reason": "a learning rule can read a layer at every step: signal and signal_var, which were reserved, now work, with MCC_LearningRule.read_signal and Topology.target_form"
+  },
+  {
+   "date": "2026-12-31",
+   "commit": "953d280",
+   "reason": "SRM0Nodes: the defaults are refrac=0 (was 5) and reset=-75.0 (was -70.0), as in Fig. 1A of Vasilaki et al. 2009"
   }
  ],
  "surface": {
@@ -500,7 +505,7 @@
   "bindsnet.network.nodes.Nodes.reset_state_variables": "(self)",
   "bindsnet.network.nodes.Nodes.set_batch_size": "(self, batch_size)",
   "bindsnet.network.nodes.Nodes.train": "(self, mode=True)",
-  "bindsnet.network.nodes.SRM0Nodes": "(n=None, shape=None, traces=False, traces_additive=False, tc_trace=20.0, trace_scale=1.0, sum_input=False, thresh=-50.0, rest=-70.0, reset=-70.0, refrac=5, tc_decay=10.0, lbound=None, eps_0=1.0, rho_0=1.0, d_thresh=5.0, **kwargs)",
+  "bindsnet.network.nodes.SRM0Nodes": "(n=None, shape=None, traces=False, traces_additive=False, tc_trace=20.0, trace_scale=1.0, sum_input=False, thresh=-50.0, rest=-70.0, reset=-75.0, refrac=0, tc_decay=10.0, lbound=None, eps_0=1.0, rho_0=1.0, d_thresh=5.0, **kwargs)",
   "bindsnet.network.nodes.SRM0Nodes.compute_decays": "(self, dt)",
   "bindsnet.network.nodes.SRM0Nodes.forward": "(self, x)",
   "bindsnet.network.nodes.SRM0Nodes.reset_state_variables": "(self)",

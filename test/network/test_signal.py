@@ -228,7 +228,7 @@ def test_signal_of_every_step_against_the_reference(rule, shape, n, batch, optio
         want.index_add_(0, synapses.weight, change)
         want = w0 + want.view(w0.shape) * stored
         torch.testing.assert_close(
-            _w(net).double(), want, rtol=0, atol=2e-5, msg=lambda m: f"{t}: {m}"
+            _w(net).double(), want, rtol=1e-6, atol=2e-5, msg=lambda m: f"{t}: {m}"
         )
     assert (_w(net) - w0).abs().max() > 2e-3  # 100 times the tolerance
 

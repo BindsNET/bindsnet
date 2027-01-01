@@ -88,7 +88,7 @@ RATES = {
     "DiehlAndCook": (1e-2, 1e-2),
     "MSTDP": (2e-2, 2e-2),
     "MSTDPET": (1e-1, 1e-1),
-    "Rmax": (2e-2, 2e-2),
+    "Rmax": (1e-2, 1e-2),
 }
 REWARDED = ("MSTDP", "MSTDPET", "Rmax")
 LEARNERS = [

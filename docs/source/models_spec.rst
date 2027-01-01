@@ -179,6 +179,13 @@ Simplified Spike Response Model with **stochastic** ("escape noise") firing:
    \qquad P(\text{spike}) = 1 - e^{-\rho\,dt},
    \qquad s_t = [\,U(0,1) < P(\text{spike})\,]
 
+On spike: :math:`v \leftarrow v_\text{reset}`, by default -75 mV, 5 mV below the default rest. There is
+no pause after a spike by default (``refrac=0``): only the lower voltage makes the next spike
+less likely. Both are as in Fig. 1A of Vasilaki et al. (2009), where the voltage is the same
+after every spike. Their eq. (11) differs: there a spike lowers the voltage by 5 mV, so rates
+under strong input would be higher. With ``refrac`` above 0 the neuron ignores its input for that
+time and can still spike.
+
 Cumulative SRM (``CSRMNodes``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Cumulative Spike Response Model (Gerstner & van Hemmen 1992; Gerstner et al. 1996):
