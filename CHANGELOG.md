@@ -58,6 +58,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `signal=<layer>` and `signal_var=` for `MSTDP`, `MSTDPET` and `Rmax` on a
   `MulticompartmentConnection`, with one neuron or one per target neuron. A rule of your
   own reads it with `self.read_signal()`. An example is in `bindsnet/learning/README.md`.
+- `SHD`, a loader for the Spiking Heidelberg Digits (Cramer et al. 2020): about 10,000
+  recordings of spoken digits, already turned into spikes. It needs `h5py`, which is not
+  installed with BindsNET.
 
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close

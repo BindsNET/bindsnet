@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "SRM0Nodes: the defaults are refrac=0 (was 5) and reset=-75.0 (was -70.0), as in Fig. 1A of Vasilaki et al. 2009",
+  "reason": "bindsnet.datasets.SHD, a loader for the Spiking Heidelberg Digits",
   "date": "2026-12-31",
-  "commit": "953d280",
+  "commit": "d6f2d3f",
   "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
@@ -196,6 +196,11 @@
    "date": "2026-12-31",
    "commit": "953d280",
    "reason": "SRM0Nodes: the defaults are refrac=0 (was 5) and reset=-75.0 (was -70.0), as in Fig. 1A of Vasilaki et al. 2009"
+  },
+  {
+   "date": "2026-12-31",
+   "commit": "d6f2d3f",
+   "reason": "bindsnet.datasets.SHD, a loader for the Spiking Heidelberg Digits"
   }
  ],
  "surface": {
@@ -297,6 +302,7 @@
   "bindsnet.datasets.preprocess.sample_rand_uniform": "()",
   "bindsnet.datasets.preprocess.shift_crop_training_sample": "(sample, bb_params)",
   "bindsnet.datasets.preprocess.subsample": "(image, x, y)",
+  "bindsnet.datasets.shd.SHD": "(path, train=True, download=False, dt=1.0, time=1400.0)",
   "bindsnet.datasets.spoken_mnist.SpokenMNIST": "(path, download=False, shuffle=True, train=True, split=0.8, num_samples=-1)",
   "bindsnet.datasets.spoken_mnist.SpokenMNIST.process_data": "(self, file_names)",
   "bindsnet.datasets.torchvision_wrapper.create_torchvision_dataset_wrapper": "(ds_type)",
