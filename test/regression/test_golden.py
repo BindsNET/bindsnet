@@ -11,7 +11,8 @@ networks that failed for each):
 * ``PostPre`` switching its layers to additive (all-to-all) traces.
 
 Spikes and other non-float tensors must be identical; floats must agree within
-``atol=1e-6``. If a change to the results is intended, regenerate with
+``atol=1e-6`` (more on a torch without Intel's MKL, see ``networks.float_atol``). If a
+change to the results is intended, regenerate with
 ``python test/regression/regen.py --reason "<why>"`` and commit the new files.
 """
 

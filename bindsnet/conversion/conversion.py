@@ -1,5 +1,5 @@
 from copy import deepcopy
-from typing import Dict, Optional, Sequence, Union
+from typing import Dict, Iterable, Iterator, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -9,7 +9,12 @@ from torch.nn.modules.utils import _pair
 import bindsnet.network.nodes as nodes
 import bindsnet.network.topology as topology
 from bindsnet.conversion.nodes import PassThroughNodes, SubtractiveResetIFNodes
-from bindsnet.conversion.topology import ConstantPad2dConnection, PermuteConnection
+from bindsnet.conversion.topology import (
+    ConstantPad2dConnection,
+    PermuteConnection,
+    _Padded,
+    _Permuted,
+)
 from bindsnet.network import Network
 
 
@@ -80,6 +85,58 @@ class FeatureExtractor(nn.Module):
         return activations
 
 
+def _largest(activations: torch.Tensor, percentile: float) -> float:
+    # What a layer is scaled by. One that was silent on all of the data is not scaled.
+    return np.percentile(activations.cpu(), percentile) or 1.0
+
+
+def _in_order(module: nn.Module, repeats: bool) -> Iterator[nn.Module]:
+    # language=rst
+    """
+    The modules in ``module`` in the order in which they are applied. Those in a
+    ``Sequential``, at any depth, come in its place.
+
+    :param module: The network, or a list of modules in it.
+    :param repeats: Whether a module that a list holds twice comes twice.
+    """
+    for child in module._modules.values() if repeats else module.children():
+        if isinstance(child, nn.Sequential):
+            yield from _in_order(child, repeats)
+        elif child is not None:
+            yield child
+
+
+def _normalize_list(
+    modules: Iterable[nn.Module], x: torch.Tensor, percentile: float
+) -> None:
+    # language=rst
+    """
+    Scale a list of modules, each applied to the output of the one before: every
+    layer is divided by its own largest output and multiplied by that of the layer before,
+    so the list computes what it did, divided by the largest output of its last layer.
+
+    Outputs below 0 count as 0, also if a module applies its ReLU in ``forward``, where it
+    is not seen: the neurons that replace a layer do not pass them on.
+
+    :param modules: The modules in order.
+    :param x: Data that the first one takes.
+    :param percentile: Which of the outputs of a layer counts as its largest.
+    """
+    before = 1.0
+    for module in modules:
+        layer = isinstance(module, (nn.Linear, nn.Conv2d))
+        if isinstance(module, nn.Linear):
+            x = x.view(-1, module.in_features)
+        x = module(x)
+        if layer:
+            x = x.clamp(min=0)
+            largest = _largest(x, percentile)
+            module.weight *= before / largest
+            if module.bias is not None:
+                module.bias /= largest
+            before = largest
+
+
 def data_based_normalization(
     ann: Union[nn.Module, str], data: torch.Tensor, percentile: float = 99.9
 ):
@@ -116,52 +173,14 @@ def data_based_normalization(
             param.requires_grad = value
 
     set_requires_grad(ann, value=False)
-    extractor = FeatureExtractor(ann)
-    all_activations = extractor.forward(data)
-
-    prev_module = None
-    prev_factor = 1
-    for name, module in ann._modules.items():
-        if isinstance(module, nn.Sequential):
-            extractor2 = FeatureExtractor(module)
-            all_activations2 = extractor2.forward(data)
-            for name2, module in module.named_children():
-                activations = all_activations2[name2]
-
-                if isinstance(module, nn.ReLU):
-                    if prev_module is not None:
-                        scale_factor = np.percentile(activations.cpu(), percentile)
-
-                        prev_module.weight *= prev_factor / scale_factor
-                        prev_module.bias /= scale_factor
-
-                        prev_factor = scale_factor
-
-                elif isinstance(module, nn.Linear) or isinstance(module, nn.Conv2d):
-                    prev_module = module
-
-        if isinstance(module, nn.Linear):
-            if prev_module is not None:
-                scale_factor = np.percentile(activations.cpu(), percentile)
-                prev_module.weight *= prev_factor / scale_factor
-                prev_module.bias /= scale_factor
-                prev_factor = scale_factor
-
-        else:
-            activations = all_activations[name]
-            if isinstance(module, nn.ReLU):
-                if prev_module is not None:
-                    scale_factor = np.percentile(activations.cpu(), percentile)
-
-                    prev_module.weight *= prev_factor / scale_factor
-                    prev_module.bias /= scale_factor
-
-                    prev_factor = scale_factor
-
-            elif isinstance(module, nn.Linear) or isinstance(module, nn.Conv2d):
-                prev_module = module
-
+    _normalize_list(_in_order(ann, repeats=True), data, percentile)
     return ann
+
+
+def _size_after(size: int, module: nn.Module, i: int) -> int:
+    # Size of dimension ``i`` behind a convolution or a pooling, as torch computes it.
+    kernel = module.dilation[i] * (module.kernel_size[i] - 1) + 1
+    return (size + 2 * module.padding[i] - kernel) // module.stride[i] + 1
 
 
 def _ann_to_snn_helper(prev, current, node_type, last=False, **kwargs):
@@ -185,36 +204,34 @@ def _ann_to_snn_helper(prev, current, node_type, last=False, **kwargs):
             sum_input=last,
             **kwargs,
         )
-        bias = current.bias if current.bias is not None else torch.zeros(layer.n)
-        connection = topology.Connection(
-            source=prev, target=layer, w=current.weight.t(), b=bias
+        w = current.weight.detach().t()
+        bias = current.bias if current.bias is not None else w.new_zeros(layer.n)
+        connection = topology.MCC_Connection(
+            source=prev, target=layer, w=w, b=bias.detach()
         )
 
     elif isinstance(current, nn.Conv2d):
         input_height, input_width = prev.shape[1], prev.shape[2]
         out_channels = current.out_channels
 
-        width = (
-            input_height - current.kernel_size[0] + 2 * current.padding[0]
-        ) / current.stride[0] + 1
-        height = (
-            input_width - current.kernel_size[1] + 2 * current.padding[1]
-        ) / current.stride[1] + 1
-        shape = (out_channels, int(width), int(height))
+        width = _size_after(input_height, current, 0)
+        height = _size_after(input_width, current, 1)
+        shape = (out_channels, width, height)
 
         layer = node_type(
             shape=shape, reset=0, thresh=1, refrac=0, sum_input=last, **kwargs
         )
-        bias = current.bias if current.bias is not None else torch.zeros(layer.shape[1])
-        connection = topology.Conv2dConnection(
+        w = current.weight.detach()
+        bias = current.bias if current.bias is not None else w.new_zeros(out_channels)
+        connection = topology.MCC_Conv2dConnection(
             source=prev,
             target=layer,
             kernel_size=current.kernel_size,
             stride=current.stride,
             padding=current.padding,
             dilation=current.dilation,
-            w=current.weight,
-            b=bias,
+            w=w,
+            b=bias.detach(),
         )
 
     elif isinstance(current, nn.MaxPool2d):
@@ -222,17 +239,14 @@ def _ann_to_snn_helper(prev, current, node_type, last=False, **kwargs):
         current.kernel_size = _pair(current.kernel_size)
         current.padding = _pair(current.padding)
         current.stride = _pair(current.stride)
+        current.dilation = _pair(current.dilation)
 
-        width = (
-            input_height - current.kernel_size[0] + 2 * current.padding[0]
-        ) / current.stride[0] + 1
-        height = (
-            input_width - current.kernel_size[1] + 2 * current.padding[1]
-        ) / current.stride[1] + 1
-        shape = (prev.shape[0], int(width), int(height))
+        width = _size_after(input_height, current, 0)
+        height = _size_after(input_width, current, 1)
+        shape = (prev.shape[0], width, height)
 
         layer = PassThroughNodes(shape=shape)
-        connection = topology.MaxPool2dConnection(
+        connection = topology.MCC_MaxPool2dConnection(
             source=prev,
             target=layer,
             kernel_size=current.kernel_size,
@@ -243,23 +257,17 @@ def _ann_to_snn_helper(prev, current, node_type, last=False, **kwargs):
         )
 
     elif isinstance(current, Permute):
-        layer = PassThroughNodes(
-            shape=[
-                prev.shape[current.dims[0]],
-                prev.shape[current.dims[1]],
-                prev.shape[current.dims[2]],
-            ]
-        )
+        layer = PassThroughNodes(shape=_Permuted(current.dims).output_shape(prev.shape))
 
         connection = PermuteConnection(source=prev, target=layer, dims=current.dims)
 
     elif isinstance(current, nn.ConstantPad2d):
+        if current.value != 0:
+            raise NotImplementedError(
+                f"ann_to_snn converts ConstantPad2d with the value 0, not {current.value}"
+            )
         layer = PassThroughNodes(
-            shape=[
-                prev.shape[0],
-                current.padding[0] + current.padding[1] + prev.shape[1],
-                current.padding[2] + current.padding[3] + prev.shape[2],
-            ]
+            shape=_Padded(current.padding).output_shape(prev.shape)
         )
 
         connection = ConstantPad2dConnection(
@@ -326,13 +334,7 @@ def ann_to_snn(
     input_layer = nodes.Input(shape=input_shape)
     snn.add_layer(input_layer, name="Input")
 
-    children = []
-    for c in ann.children():
-        if isinstance(c, nn.Sequential):
-            for c2 in list(c.children()):
-                children.append(c2)
-        else:
-            children.append(c)
+    children = list(_in_order(ann, repeats=False))
 
     i = 0
     prev = input_layer
@@ -346,7 +348,7 @@ def ann_to_snn(
             continue
 
         snn.add_layer(layer, name=str(i))
-        snn.add_connection(connection, source=str(i - 1), target=str(i))
+        snn.add_connection(connection)
 
         prev = layer
 
@@ -359,6 +361,6 @@ def ann_to_snn(
 
     if layer is not None or connection is not None:
         snn.add_layer(layer, name=str(i))
-        snn.add_connection(connection, source=str(i - 1), target=str(i))
+        snn.add_connection(connection)
 
     return snn

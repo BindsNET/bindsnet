@@ -31,15 +31,18 @@ import pytest
 import torch
 
 from bindsnet.learning import MSTDP, MSTDPET
+from bindsnet.network import Network
 from bindsnet.network.nodes import Input, LIFNodes
 from bindsnet.network.topology import (
     Connection,
     Conv1dConnection,
     Conv2dConnection,
     Conv3dConnection,
+    LocalConnection,
     LocalConnection1D,
     LocalConnection2D,
     LocalConnection3D,
+    SparseConnection,
 )
 
 TOL = 1e-5
@@ -491,3 +494,110 @@ class TestConvMSTDP:
             )
             dW_s = dW_s + d
         assert (dW_b - dW_s).abs().max().item() < 1e-4
+
+
+# --------------------------------------------------------------------------- #
+# Another batch size in the next run.                                         #
+# --------------------------------------------------------------------------- #
+_DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
+    ),
+]
+_ALL_CONNECTIONS = {
+    Connection: ((12,), (6,)),
+    SparseConnection: ((12,), (6,)),
+    Conv1dConnection: ((1, 8), (2, 6)),
+    Conv2dConnection: ((1, 5, 5), (2, 3, 3)),
+    Conv3dConnection: ((1, 4, 4, 4), (2, 2, 2, 2)),
+    LocalConnection: ((1, 5, 5), (2, 3, 3)),
+    LocalConnection1D: ((1, 8), (2, 6)),
+    LocalConnection2D: ((1, 5, 5), (2, 3, 3)),
+    LocalConnection3D: ((1, 4, 4, 4), (2, 2, 2, 2)),
+}
+
+
+def _make_net(conn_cls, rule, device):
+    torch.manual_seed(0)
+    in_shape, out_shape = _ALL_CONNECTIONS[conn_cls]
+    net = Network(dt=1.0)
+    source = Input(shape=in_shape, traces=True)
+    target = LIFNodes(shape=out_shape, traces=True, thresh=-64.0)
+    kw = dict(update_rule=rule, nu=1e-3, reduction=torch.sum)
+    if conn_cls is Connection:
+        kw["w"] = torch.rand(12, 6)
+    elif conn_cls is SparseConnection:
+        kw["w"] = torch.rand(12, 6).to_sparse()
+    else:
+        kw["kernel_size"] = 3
+    if "Local" in conn_cls.__name__:
+        kw.update(stride=1, n_filters=2)
+    conn = conn_cls(source, target, **kw)
+    if "w" not in kw:
+        conn.w.data = torch.rand(conn.w.shape)
+    net.add_layer(source, "in")
+    net.add_layer(target, "out")
+    net.add_connection(conn, "in", "out")
+    net.to(device)
+    return net, conn
+
+
+def _run(net, batch, seed, **kw):
+    g = torch.Generator().manual_seed(seed)
+    s = torch.rand(8, batch, *net.layers["in"].shape, generator=g) < 0.5
+    device = net.connections[("in", "out")].w.device
+    net.run({"in": s.to(device)}, time=8, reward=1.0, **kw)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("sizes", [(4, 1), (1, 4), (4, 2)])
+@pytest.mark.parametrize("rule", [MSTDP, MSTDPET])
+@pytest.mark.parametrize("conn_cls", _ALL_CONNECTIONS)
+class TestAnotherBatchSize:
+    """The rules keep one trace per sample from run to run, until a reset."""
+
+    def test_is_an_error_before_a_weight_changes(self, conn_cls, rule, sizes, device):
+        """Caught: no check. Single samples after a batch then learned from memory that
+        does not belong to the network, on a GPU, without a message: neither
+        ``torch.bmm`` nor a convolution step that cuDNN has planned before compares the
+        numbers of samples (torch 2.14.1). A run with single samples first makes cuDNN
+        plan them."""
+        _run(_make_net(conn_cls, rule, device)[0], sizes[1], seed=2)
+        net, conn = _make_net(conn_cls, rule, device)
+        _run(net, sizes[0], seed=1)
+        before = conn.w.detach().to_dense().clone()
+        with pytest.raises(RuntimeError, match="reset_state_variables"):
+            _run(net, sizes[1], seed=2)
+        assert torch.equal(conn.w.to_dense(), before)
+
+    def test_works_after_a_reset(self, conn_cls, rule, sizes, device):
+        """As in a new network that starts with the same weights.
+
+        Caught: traces that outlive the reset.
+        """
+        net, conn = _make_net(conn_cls, rule, device)
+        _run(net, sizes[0], seed=1)
+        net.reset_state_variables()
+        fresh, twin = _make_net(conn_cls, rule, device)
+        with torch.no_grad():
+            twin.w.copy_(conn.w)
+        before = conn.w.detach().to_dense().clone()
+        _run(net, sizes[1], seed=2)
+        _run(fresh, sizes[1], seed=2)
+        # (Two equal networks with a 3D convolution differ by rounding on a GPU.)
+        torch.testing.assert_close(conn.w.to_dense(), twin.w.to_dense())
+        assert not torch.allclose(conn.w.to_dense(), before)
+
+    def test_is_allowed_without_learning(self, conn_cls, rule, sizes, device):
+        """A test with single samples between two training batches.
+
+        Caught: an error at every change of the batch size.
+        """
+        net, _ = _make_net(conn_cls, rule, device)
+        _run(net, sizes[0], seed=1)
+        net.learning = False
+        _run(net, sizes[1], seed=2)
+        net.learning = True
+        _run(net, sizes[0], seed=3)

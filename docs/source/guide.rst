@@ -10,3 +10,4 @@ Welcome to BindsNET's user manual! To get started, click on one of the links bel
    
    guide/guide_part_i
    guide/guide_part_ii
+   guide/guide_moving

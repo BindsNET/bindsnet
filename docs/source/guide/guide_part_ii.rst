@@ -35,14 +35,14 @@ compared to the two- and three-factor rules mentioned above.
 Creating a learning rule in BindsNET
 ------------------------------------
 
-At present, learning rules are attached to specific :code:`Connection` objects. For
-example, to create a connection with a STDP learning rule on the synapses:
+Learning rules change the weights of a connection while the network runs. The rules are in
+:py:mod:`bindsnet.learning.MCC_learning`. To give a connection a STDP learning rule:
 
 .. code-block:: python
 
+    from bindsnet.learning.MCC_learning import PostPre
     from bindsnet.network.nodes import Input, LIFNodes
-    from bindsnet.network.topology import Connection
-    from bindsnet.learning import PostPre
+    from bindsnet.network.topology import MCC_Connection
 
     # Create two populations of neurons, one to act as the "source"
     # population, and the other, the "target population".
@@ -52,39 +52,39 @@ example, to create a connection with a STDP learning rule on the synapses:
     target_layer = LIFNodes(n=1000, traces=True)
 
     # Connect the two layers.
-    connection = Connection(
-        source=source_layer, target=target_layer, update_rule=PostPre, nu=(1e-4, 1e-2)
+    connection = MCC_Connection(
+        source_layer, target_layer, wmin=0, wmax=1, norm=50,
+        update_rule=PostPre, nu=(1e-4, 1e-2)
     )
 
-The connection may be added to a :code:`Network` instance as usual. The :code:`Connection` object
-takes arguments :code:`update_rule`, of type :code:`bindsnet.learning.LearningRule`, as well
-as :code:`nu`, a 2-tuple specifying pre- and post-synaptic learning rates; i.e., multiplicative
-factors which modulate how quickly synapse weights change.
+The connection may be added to a :code:`Network` instance as usual. :code:`update_rule` is the class of the rule, and
+:code:`nu` is a pair of learning rates, for pre- and post-synaptic events: factors which set how quickly the weights
+change. Without :code:`nu` both rates are 0, and nothing is learned.
 
-Learning rules also accept arguments :code:`reduction`, which specifies how parameter updates are
-aggregated across the batch dimension, and :code:`weight_decay`, which specifies the time constant
-of the rate of decay of synapse weights to zero. By default, parameter updates are averaged across
-the batch dimension, and there is no weight decay.
+Two more arguments matter for learning. :code:`reduction` says how the changes of the samples of a batch are put
+together; by default they are summed. :code:`weight_decay` is the fraction of each weight that is lost at every time step;
+by default there is none.
 
-Other supported learning rules include :code:`Hebbian`, :code:`WeightDependentPostPre`,
-:code:`MSTDP` (reward-modulated STDP), and :code:`MSTDPET` (reward-modulated STDP with
-eligibility traces).
+The rules are :code:`PostPre`, :code:`WeightDependentPostPre`, :code:`Hebbian`, :code:`DiehlAndCook`, :code:`MSTDP`
+(reward-modulated STDP), :code:`MSTDPET` (reward-modulated STDP with eligibility traces), :code:`Rmax` (a reward rule for
+stochastic neurons), and :code:`NoOp` (no learning). The papers and equations are in :doc:`../models_spec`. Each of the
+two rates in :code:`nu` may be a tensor with one rate per weight, and :code:`network.scale_learning_rates(0.99)` lowers the
+rates of all these rules during training. To write your own rule, subclass :code:`MCC_LearningRule` in that module; the
+end of :code:`bindsnet/learning/README.md` shows how.
 
-Custom learning rules can be implemented by subclassing :code:`bindsnet.learning.LearningRule`
-and providing implementations for the types of :code:`AbstractConnection` objects intended to be used.
-For example, the :code:`Connection` and :code:`LocalConnection` objects rely on the implementation
-of a private method, :code:`_connection_update`, whereas the :code:`Conv2dConnection` object
-uses the :code:`_conv2d_connection_update` version.
+Rules on a feature
+------------------
 
-If using a MulticompartmentConneciton, you can add a learning rule to a specific feature. Note that only
-:code:`NoOp`, :code:`PostPre`, :code:`MSTDP`, :code:`MSTDPET` are supported, and located at 
-bindsnet.learning.MCC_learning. Below is an example of how to apply a PostPre learning rule to a weight function.
-Note that the bias does not have a learning rule, so it will remain static.
+In a :code:`MulticompartmentConnection` that you build from features, the learning rule belongs to a feature. Here the
+weight learns with :code:`PostPre`. The bias has no learning rule, so it stays as it is.
 
 .. code-block:: python
 
+    import torch
+
     from bindsnet.network.nodes import Input, LIFNodes
     from bindsnet.network.topology import MulticompartmentConnection
+    from bindsnet.network.topology_features import Bias, Weight
     from bindsnet.learning.MCC_learning import PostPre
 
     # Create two populations of neurons, one to act as the "source"
@@ -101,6 +101,9 @@ Note that the bias does not have a learning rule, so it will remain static.
 
     # Connect the two layers.
     connection = MulticompartmentConnection(
-        source=source_layer, target=target_layer,
-        pipeline=[weights, bias])
+        source=source_layer, target=target_layer, device="cpu",
+        pipeline=[weights, bias]
     )
+
+A connection built in this way does not call its rules by itself when you call :code:`connection.update()` by hand: pass
+:code:`learning=True`. :code:`Network.run` passes it for you.

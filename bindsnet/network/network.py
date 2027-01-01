@@ -1,12 +1,20 @@
 import tempfile
-from typing import Dict, Iterable, Optional, Type
+import warnings
+from numbers import Number
+from typing import Dict, Iterable, Optional, Sequence, Type, Union
 
 import torch
 
+from bindsnet._deprecation import REMOVED, announce, warn_of_old_file
+from bindsnet.encoding.streams import Stream
 from bindsnet.learning.reward import AbstractReward
 from bindsnet.network.monitors import AbstractMonitor
-from bindsnet.network.nodes import CSRMNodes, Nodes
-from bindsnet.network.topology import AbstractConnection
+from bindsnet.network.nodes import AbstractInput, CSRMNodes, Input, Nodes, _by_sign
+from bindsnet.network.topology import (
+    AbstractConnection,
+    AbstractMulticompartmentConnection,
+)
+from bindsnet.utils import time_steps
 
 
 def load(
@@ -40,8 +48,8 @@ def load(
 
     :param file_name: Path to serialized network object on disk.
     :param map_location: One of ``"cpu"`` or ``"cuda"``. Defaults to ``"cpu"``.
-    :param learning: Whether to load with learning enabled. Default loads value from
-        disk.
+    :param learning: Whether to load with learning enabled, in the connections and in
+        the layers, as ``Network.train`` sets it. Default loads value from disk.
     :param weights_only: Passed through to :func:`torch.load`. Defaults to
         ``False``, which permits code execution and is required to load files
         written by :py:meth:`Network.save`. Set to ``True`` to refuse code
@@ -51,9 +59,17 @@ def load(
         open(file_name, "rb"), map_location=map_location, weights_only=weights_only
     )
     if learning is not None and "learning" in vars(network):
-        network.learning = learning
+        network.train(learning)  # its layers too, whose thresholds may adapt
+    warn_of_old_file(file_name, network)
 
     return network
+
+
+# Options of ``Network.run`` that are given by name, and what the names stand for.
+_NAMED_IN_RUN = {
+    **dict.fromkeys(("inputs", "clamp", "unclamp", "injects_v"), "layer"),
+    **dict.fromkeys(("masks", "a_plus", "a_minus"), "connection"),
+}
 
 
 class Network(torch.nn.Module):
@@ -76,7 +92,7 @@ class Network(torch.nn.Module):
 
         X = nodes.Input(100)  # Input layer.
         Y = nodes.LIFNodes(100)  # Layer of LIF neurons.
-        C = topology.Connection(source=X, target=Y, w=torch.rand(X.n, Y.n))  # Connection from X to Y.
+        C = topology.MCC_Connection(source=X, target=Y, w=torch.rand(X.n, Y.n))  # Connection from X to Y.
 
         # Spike monitor objects.
         M1 = monitors.Monitor(obj=X, state_vars=['s'])
@@ -91,7 +107,7 @@ class Network(torch.nn.Module):
 
         # Create Poisson-distributed spike train inputs.
         data = 15 * torch.rand(100)  # Generate random Poisson rates for 100 input neurons.
-        train = encoding.poisson(datum=data, time=5000)  # Encode input as 5000ms Poisson spike trains.
+        train = encoding.poisson(datum=data, time=5000, spike_dtype=torch.bool)  # Encode input as 5000ms Poisson spike trains.
 
         # Simulate network on generated spike trains.
         inputs = {'X' : train}  # Create inputs mapping.
@@ -102,7 +118,7 @@ class Network(torch.nn.Module):
 
         fig, axes = plt.subplots(2, 1, figsize=(12, 7))
         for i, layer in enumerate(spikes):
-            axes[i].matshow(spikes[layer], cmap='binary')
+            axes[i].matshow(spikes[layer].squeeze(1).T, cmap='binary')  # [neuron, time]
             axes[i].set_title('%s spikes' % layer)
             axes[i].set_xlabel('Time'); axes[i].set_ylabel('Index of neuron')
             axes[i].set_xticks(()); axes[i].set_yticks(())
@@ -144,49 +160,192 @@ class Network(torch.nn.Module):
         else:
             self.reward_fn = None
 
-    def add_layer(self, layer: Nodes, name: str) -> None:
+    def add_layer(self, layer: Nodes, name: Optional[str] = None) -> Nodes:
         # language=rst
         """
         Adds a layer of nodes to the network.
 
         :param layer: A subclass of the ``Nodes`` object.
-        :param name: Logical name of layer.
+        :param name: Logical name of layer, kept in ``layer.name``. If left out, the
+            layer is called ``<class name>_<k>``, for example ``LIFNodes_1``.
+        :return: The layer.
         """
+        if name is None:
+            name = self._automatic_name(layer, self.layers, type(layer).__name__)
+
+        first = self.layers.get(name, layer)
+        if first is not layer:
+            built = [
+                pair
+                for pair, connection in self.connections.items()
+                if connection.source is first or connection.target is first
+            ]
+            warnings.warn(
+                f"The network already has a layer {name!r}. The new one replaces it."
+                + (
+                    f" The connections {built} were built on the first one and keep it: "
+                    "its last spikes go on being sent at every step. Build them again "
+                    "on the new layer."
+                    if built
+                    else ""
+                )
+                + " To replace a layer on purpose, first do "
+                f"`del network.layers[{name!r}]`.",
+                stacklevel=2,
+            )
+
         self.layers[name] = layer
         self.add_module(name, layer)
+        self._tell_name(layer, name)
 
         layer.train(self.learning)
         layer.compute_decays(self.dt)
         layer.set_batch_size(self.batch_size)
 
+        return layer
+
     def add_connection(
-        self, connection: AbstractConnection, source: str, target: str
-    ) -> None:
+        self,
+        connection: AbstractConnection,
+        source: Optional[Union[str, Nodes]] = None,
+        target: Optional[Union[str, Nodes]] = None,
+    ) -> AbstractConnection:
         # language=rst
         """
         Adds a connection between layers of nodes to the network.
 
-        :param connection: An instance of class ``Connection``.
-        :param source: Logical name of the connection's source layer.
-        :param target: Logical name of the connection's target layer.
+        ``source`` and ``target`` can be left out: the connection knows its two layers,
+        and their names are looked up. Add the layers first.
+
+        :param connection: A connection, for example what ``topology.MCC_Connection``
+            returns.
+        :param source: The connection's source layer, or its logical name.
+        :param target: The connection's target layer, or its logical name.
+        :return: The connection.
         """
+        source = self._layer_name(connection, "source", source)
+        target = self._layer_name(connection, "target", target)
+
+        if self.connections.get((source, target), connection) is not connection:
+            announce(
+                f"The network already has a connection {(source, target)}. The new one "
+                "replaces it, and the first one no longer acts. From BindsNET "
+                f"{REMOVED} this will be an error. To replace it on purpose, first do "
+                f"`del network.connections[{(source, target)}]`."
+            )
+
         self.connections[(source, target)] = connection
         self.add_module(source + "_to_" + target, connection)
 
         connection.dt = self.dt
         connection.train(self.learning)
 
-    def add_monitor(self, monitor: AbstractMonitor, name: str) -> None:
+        return connection
+
+    def add_monitor(
+        self, monitor: AbstractMonitor, name: Optional[str] = None
+    ) -> AbstractMonitor:
         # language=rst
         """
         Adds a monitor on a network object to the network.
 
         :param monitor: An instance of class ``Monitor``.
-        :param name: Logical name of monitor object.
+        :param name: Logical name of monitor object. If left out, the monitor is called
+            ``monitor_<k>``, for example ``monitor_1``.
+        :return: The monitor.
         """
+        if name is None:
+            name = self._automatic_name(monitor, self.monitors, "monitor")
+
         self.monitors[name] = monitor
         monitor.network = self
         monitor.dt = self.dt
+
+        return monitor
+
+    @staticmethod
+    def _tell_name(layer: Nodes, name: str) -> None:
+        # A layer class of a user may have a ``name`` that cannot be set, and keeps it. The
+        # network finds its layers by the keys of ``layers``, never by ``layer.name``.
+        own = getattr(type(layer), "name", None)
+        if not (isinstance(own, property) and own.fset is None):
+            layer.name = name
+
+    @staticmethod
+    def _automatic_name(item, group: dict, prefix: str) -> str:
+        # language=rst
+        """
+        The name for an item that is added without one: the first free
+        ``<prefix>_<k>``. An item that ``group`` already holds keeps its name, because
+        under a second name it would act twice in every time step.
+        """
+        for name, other in group.items():
+            if other is item:
+                return name
+        k = 1
+        while f"{prefix}_{k}" in group:
+            k += 1
+        return f"{prefix}_{k}"
+
+    def _layer_name(
+        self, connection: AbstractConnection, role: str, given: Union[str, Nodes, None]
+    ) -> str:
+        # language=rst
+        """
+        The name of one of the two layers of a connection that is being added.
+
+        :param role: ``"source"`` or ``"target"``.
+        :param given: What the caller passed for it. A name is returned as it is, with a
+            warning if it does not belong to the layer.
+        """
+        layer = getattr(connection, role)
+        names = [name for name, other in self.layers.items() if other is layer]
+
+        if isinstance(given, str):
+            if given not in names:
+                if given in self.layers:
+                    built = f"the layer {names[0]!r}" if names else "another layer"
+                    problem = f"the connection was built with {built} as its {role}"
+                    effect = f"The spikes will arrive at {given!r}"
+                else:
+                    problem = "the network has no layer of that name"
+                    effect = "The spikes arrive nowhere as long as there is none"
+                if role == "source":
+                    effect = "The spikes come from the layer it was built with"
+                announce(
+                    f"add_connection got {role}={given!r}, but {problem}. {effect}. From "
+                    f"BindsNET {REMOVED} this will be an error. Add both layers first, "
+                    "then leave out source and target to have the names looked up."
+                )
+            return given
+
+        if given is not None and given is not layer:
+            raise ValueError(
+                f"The {role} given to add_connection is not the {role} layer that the "
+                "connection was built with."
+            )
+        if not names:
+            raise ValueError(
+                f"The {role} layer of this connection is not in the network. Add it "
+                "first, with add_layer."
+            )
+        if len(names) > 1:
+            raise ValueError(
+                f"The {role} layer of this connection is in the network under more than "
+                f"one name: {', '.join(map(repr, names))}. Say which one is meant."
+            )
+        return names[0]
+
+    def __setstate__(self, state: dict) -> None:
+        # language=rst
+        """
+        Restores a pickled or copied network. The layers of one that BindsNET 0.3.5 or
+        older saved do not have their names yet.
+        """
+        super().__setstate__(state)
+        for name, layer in self.layers.items():
+            if layer.name is None:
+                self._tell_name(layer, name)
 
     def save(self, file_name: str) -> None:
         # language=rst
@@ -217,7 +376,7 @@ class Network(torch.nn.Module):
 
             X = nodes.Input(100)  # Input layer.
             Y = nodes.LIFNodes(100)  # Layer of LIF neurons.
-            C = topology.Connection(source=X, target=Y, w=torch.rand(X.n, Y.n))  # Connection from X to Y.
+            C = topology.MCC_Connection(source=X, target=Y, w=torch.rand(X.n, Y.n))  # Connection from X to Y.
 
             # Add everything to the network object.
             network.add_layer(layer=X, name='X')
@@ -265,7 +424,17 @@ class Network(torch.nn.Module):
                 source = self.connections[c].source
                 target = self.connections[c].target
 
+                if target.splits_input:
+                    out = self.connections[c].compute(source.s)
+                    out = _by_sign(out.reshape(self.batch_size, *target.shape))
+                    inputs[c[1]] = inputs[c[1]] + out if c[1] in inputs else out
+                    continue
+
                 if not c[1] in inputs:
+                    if target.s.is_cuda and not isinstance(target, CSRMNodes):
+                        out = self.connections[c].compute(source.s)
+                        inputs[c[1]] = self._first_input(out, target)
+                        continue
                     if isinstance(target, CSRMNodes):
                         inputs[c[1]] = torch.zeros(
                             self.batch_size,
@@ -286,15 +455,68 @@ class Network(torch.nn.Module):
 
         return inputs
 
+    def _first_input(self, out: torch.Tensor, target: Nodes) -> torch.Tensor:
+        # ``out`` added to zeros, in a tensor of its own. One operation less on a GPU if
+        # ``out`` has the form of that tensor already; -0.0 becomes 0.0 either way.
+        shape = (self.batch_size, *target.shape)
+        if (
+            isinstance(out, torch.Tensor)
+            and out.shape == shape
+            and out.dtype is torch.get_default_dtype()
+            and out.device == target.s.device
+            and out.layout is torch.strided
+            and out.is_contiguous()
+        ):
+            return out + 0.0
+        total = torch.zeros(shape, device=target.s.device)
+        total += out
+        return total
+
+    def _check_streams(self, streams: Dict[str, Stream], batch_size: int) -> None:
+        # Without these checks a wrong stream runs on without a message, or fails with an
+        # error that does not name it.
+        seen = {}
+        for name, stream in streams.items():
+            if name not in self.layers:
+                continue
+            layer = self.layers[name]
+            window = (
+                [int(layer.res_window_size)] if isinstance(layer, CSRMNodes) else []
+            )
+            given = [stream.batch_size, *stream.shape]
+            needed = [batch_size, *window, *layer.shape]
+            if given != needed:
+                raise ValueError(
+                    f"The stream for layer {name!r} has steps of shape {given}, but the "
+                    f"layer needs [batch, *shape] = {needed}"
+                )
+            if stream.dt is not None and stream.dt != self.dt:
+                raise ValueError(
+                    f"The stream for layer {name!r} was made with dt={stream.dt}, but "
+                    f"the network has dt={self.dt}"
+                )
+            if id(stream) in seen:
+                raise ValueError(
+                    f"Layers {seen[id(stream)]!r} and {name!r} have the same stream, "
+                    "which gives each step once; make one stream for each layer"
+                )
+            seen[id(stream)] = name
+
     def run(
-        self, inputs: Dict[str, torch.Tensor], time: int, one_step=False, **kwargs
+        self,
+        inputs: Dict[str, Union[torch.Tensor, Stream]],
+        time: int,
+        one_step=False,
+        **kwargs,
     ) -> None:
         # language=rst
         """
         Simulate network for given inputs and time.
 
         :param inputs: Dictionary of ``Tensor``s of shape ``[time, *input_shape]`` or
-                      ``[time, batch_size, *input_shape]``.
+                      ``[time, batch_size, *input_shape]``. In place of a tensor, a
+                      stream from ``bindsnet.encoding.streams`` makes the input step by
+                      step during the run, which saves memory in long runs.
         :param time: Simulation time.
         :param one_step: Whether to run the network in "feed-forward" mode, where inputs
             propagate all the way through the network in a single simulation time step.
@@ -363,13 +585,23 @@ class Network(torch.nn.Module):
         masks = kwargs.get("masks", {})
         injects_v = kwargs.get("injects_v", {})
 
+        self._warn_of_unknown_names(inputs, kwargs)
+
         # Compute reward.
         if self.reward_fn is not None:
             kwargs["reward"] = self.reward_fn.compute(**kwargs)
 
         # Dynamic setting of batch size.
         if inputs != {}:
+            streams = {}
             for key in inputs:
+                if isinstance(inputs[key], Stream):
+                    streams[key] = inputs[key]
+                    continue  # its steps are [batch, n_0, ...]
+                if not isinstance(inputs[key], torch.Tensor):
+                    raise TypeError(
+                        f"inputs: {key!r} needs a tensor or a stream, not {type(inputs[key]).__name__}"
+                    )
                 # goal shape is [time, batch, n_0, ...]
                 if len(inputs[key].size()) == 1:
                     # current shape is [n_0, ...]
@@ -382,9 +614,16 @@ class Network(torch.nn.Module):
                     inputs[key] = inputs[key].unsqueeze(1)
 
             for key in inputs:
-                # batch dimension is 1, grab this and use for batch size
-                if inputs[key].size(1) != self.batch_size:
-                    self.batch_size = inputs[key].size(1)
+                if key in streams:
+                    batch_size = streams[key].batch_size
+                else:
+                    # batch dimension is 1, grab this and use for batch size
+                    batch_size = inputs[key].size(1)
+                if streams:
+                    self._check_streams(streams, batch_size)
+
+                if batch_size != self.batch_size:
+                    self.batch_size = batch_size
 
                     for l in self.layers:
                         self.layers[l].set_batch_size(self.batch_size)
@@ -395,7 +634,16 @@ class Network(torch.nn.Module):
                 break
 
         # Effective number of timesteps.
-        timesteps = int(time / self.dt)
+        if not isinstance(time, (int, float, Number, torch.Tensor)):
+            raise TypeError(f"time takes a number, not {time!r:.60}")
+        timesteps = time_steps(time, self.dt)
+        for key, x in inputs.items():
+            if isinstance(x, Stream) or key not in self.layers:
+                continue  # a stream makes its steps as they are asked for
+            if len(x) < timesteps:
+                raise ValueError(
+                    f"inputs: {key!r} has {len(x)} time steps, and the run {timesteps}"
+                )
 
         # Run synapse updates.
         if "a_minus" in kwargs:
@@ -418,6 +666,13 @@ class Network(torch.nn.Module):
         else:
             A_Plus = None
 
+        for c in self.connections.values():
+            if hasattr(c, "_learning"):
+                # For an ``Updating`` sub-feature, which learns inside ``compute``.
+                c.__dict__["_learning"] = self.learning
+
+        self._check_signs()
+
         # Simulate network activity for `time` timesteps.
         for t in range(timesteps):
             # Get input to all layers (synchronous mode).
@@ -429,9 +684,15 @@ class Network(torch.nn.Module):
                 # Update each layer of nodes.
                 if l in inputs:
                     if l in current_inputs:
-                        current_inputs[l] += inputs[l][t]
-                    else:
+                        x = inputs[l][t]
+                        if self.layers[l].splits_input:
+                            x = _by_sign(x)
+                        current_inputs[l] += x
+                    elif isinstance(self.layers[l], AbstractInput):
                         current_inputs[l] = inputs[l][t]
+                    else:
+                        # The caller's own tensor, and the layer may write into it.
+                        current_inputs[l] = inputs[l][t].clone()
 
                 if one_step:
                     # Get input to this layer (one-step mode).
@@ -501,9 +762,58 @@ class Network(torch.nn.Module):
             for m in self.monitors:
                 self.monitors[m].record()
 
+        # An input layer holds the last step of the caller's tensor, which the caller may
+        # fill again before the next run, where these spikes are delivered.
+        for layer in self.layers.values():
+            if isinstance(layer, Input):
+                layer.s = layer.s.clone()
+
         # Re-normalize connections.
         for c in self.connections:
             self.connections[c].normalize()
+
+    def _check_signs(self) -> None:
+        # A layer that wants excitation and inhibition apart gets one number per neuron from
+        # each connection, so all its weights must have the same sign.
+        for names, c in self.connections.items():
+            if not c.target.splits_input:
+                continue
+            for part in getattr(c, "pipeline", [c]):
+                w = getattr(part, "value", getattr(part, "w", None))
+                if not isinstance(w, torch.Tensor) or w.dtype is torch.bool:
+                    continue
+                w = w.coalesce().values() if w.is_sparse else w
+                if w.numel() and w.min() < 0 < w.max():
+                    raise ValueError(
+                        f"connection {names} has weights of both signs, and a "
+                        f"{type(c.target).__name__} layer needs excitation and inhibition "
+                        "from two connections, each with weights of one sign"
+                    )
+
+    def _warn_of_unknown_names(self, inputs: dict, options: dict) -> None:
+        # What ``run`` is given under a name the network does not have is not used, and a
+        # connection to a layer that is not in the network passes on no spike.
+        for option, x in (("inputs", inputs), *options.items()):
+            kind = _NAMED_IN_RUN.get(option)
+            if kind is None or not isinstance(x, dict):
+                continue
+            known = self.layers if kind == "layer" else self.connections
+            unknown = [name for name in x if name not in known]
+            if unknown:
+                warnings.warn(
+                    f"{option}: the network has no {kind} "
+                    f"{', '.join(map(repr, unknown))}; it is not used"
+                )
+        layer = self.layers.get
+        for names, c in self.connections.items():
+            if layer(names[0]) is c.source and layer(names[1]) is c.target:
+                continue
+            for name, built_with in zip(names, (c.source, c.target)):
+                if layer(name) is not built_with:
+                    warnings.warn(
+                        f"connection {names}: {name!r} is not the layer that the "
+                        "connection was built with, whose spikes it reads"
+                    )
 
     def reset_state_variables(self) -> None:
         # language=rst
@@ -518,6 +828,33 @@ class Network(torch.nn.Module):
 
         for monitor in self.monitors:
             self.monitors[monitor].reset_state_variables()
+
+    def scale_learning_rates(self, factor: Union[float, Sequence[float]]) -> None:
+        # language=rst
+        """
+        Multiply the learning rates of the network by ``factor``: those of every learning
+        rule on a ``MulticompartmentConnection``, see
+        ``MCC_LearningRule.scale_learning_rates``. Connections of the older classes, such
+        as ``Connection``, are not scaled; a warning names those that learn.
+
+        :param factor: One number, or a pair for the pre- and the post-synaptic rate.
+        """
+        from bindsnet.learning.learning import NoOp  # here: a circular import
+
+        left_out = []
+        for name, connection in self.connections.items():
+            if isinstance(connection, AbstractMulticompartmentConnection):
+                for feature in connection.pipeline:
+                    rule = getattr(feature, "learning_rule", None)
+                    if rule is not None:  # a sub-feature has none
+                        rule.scale_learning_rates(factor)
+            elif not isinstance(connection.update_rule, NoOp):
+                left_out.append(name)
+        if left_out:
+            warnings.warn(
+                f"scale_learning_rates does not change the rates of {left_out}: only a "
+                "MulticompartmentConnection has them scaled"
+            )
 
     def train(self, mode: bool = True) -> "torch.nn.Module":
         # language=rst

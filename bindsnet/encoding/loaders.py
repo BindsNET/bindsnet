@@ -24,21 +24,13 @@ def bernoulli_loader(
     Keyword arguments:
 
     :param float max_prob: Maximum probability of spike per Bernoulli trial.
+    :param device: Device of the spikes, ``"cpu"`` if left out.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or ``torch.uint8``
         (see ``bindsnet.encoding.bernoulli``).
     """
-    # Setting kwargs.
-    max_prob = kwargs.get("max_prob", 1.0)
-
     for i in range(len(data)):
         # Encode datum as Bernoulli spike trains.
-        yield bernoulli(
-            datum=data[i],
-            time=time,
-            dt=dt,
-            max_prob=max_prob,
-            spike_dtype=kwargs.get("spike_dtype"),
-        )
+        yield bernoulli(datum=data[i], time=time, dt=dt, **kwargs)
 
 
 def poisson_loader(
@@ -53,20 +45,22 @@ def poisson_loader(
     data.
 
     :param data: Tensor of shape ``[n_samples, n_1, ..., n_k]``.
-    :param time: Length of Poisson spike train per input variable.
+    :param time: Length of the spike train per input variable.
     :param dt: Simulation time step.
-    :return: Tensors of shape ``[time, n_1, ..., n_k]`` of Poisson-distributed spikes.
+    :return: Tensors of shape ``[time, n_1, ..., n_k]`` of spikes.
 
     Keyword arguments:
 
+    :param bool approx: Use a rough approximation instead.
+    :param bool true_poisson: ``False`` for the more regular trains of the versions
+        before 0.4.0 (see ``bindsnet.encoding.poisson``).
+    :param device: Device of the spikes, ``"cpu"`` if left out.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or ``torch.uint8``
         (see ``bindsnet.encoding.poisson``).
     """
     for i in range(len(data)):
         # Encode datum as Poisson spike trains.
-        yield poisson(
-            datum=data[i], time=time, dt=dt, spike_dtype=kwargs.get("spike_dtype")
-        )
+        yield poisson(datum=data[i], time=time, dt=dt, **kwargs)
 
 
 def rank_order_loader(
@@ -87,11 +81,10 @@ def rank_order_loader(
 
     Keyword arguments:
 
+    :param device: Device of the spikes, ``"cpu"`` if left out.
     :param spike_dtype: Type of the returned spikes, ``torch.bool`` or ``torch.uint8``
         (see ``bindsnet.encoding.rank_order``).
     """
     for i in range(len(data)):
         # Encode datum as rank order-encoded spike trains.
-        yield rank_order(
-            datum=data[i], time=time, dt=dt, spike_dtype=kwargs.get("spike_dtype")
-        )
+        yield rank_order(datum=data[i], time=time, dt=dt, **kwargs)

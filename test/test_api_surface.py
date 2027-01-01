@@ -76,7 +76,9 @@ def collect_surface():
     """Map ``module.Name[.method]`` to its signature text, for all of bindsnet."""
     surface = {}
     modules = [bindsnet.__name__] + [
-        m.name for m in pkgutil.walk_packages(bindsnet.__path__, "bindsnet.")
+        m.name
+        for m in pkgutil.walk_packages(bindsnet.__path__, "bindsnet.")
+        if "._" not in m.name  # private
     ]
     for modname in sorted(modules):
         module = importlib.import_module(modname)

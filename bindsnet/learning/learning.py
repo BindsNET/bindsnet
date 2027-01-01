@@ -8,6 +8,7 @@ import torch.nn.functional as F
 import torch.nn.grad as conv_grad
 from torch.nn.modules.utils import _pair
 
+from bindsnet._deprecation import warn_if_old
 from bindsnet.utils import im2col_indices
 
 from ..network.nodes import SRM0Nodes
@@ -104,6 +105,23 @@ def _cached_decay(rule, name: str) -> torch.Tensor:
     return cache[key]
 
 
+def _refuse_other_batch_size(rule, name: str) -> None:
+    # language=rst
+    """
+    Raise if the traces (attribute ``name``) are left from a run with another number of
+    samples. torch does not always notice. On a GPU, ``torch.bmm`` and a convolution step
+    that cuDNN has planned before then read memory that does not belong to the traces
+    (torch 2.14.1). In ``Rmax``, one new sample is added to the trace of every old one.
+    """
+    traces, batch_size = rule.__dict__.get(name), rule.source.batch_size
+    if traces is not None and traces.size(0) != batch_size:
+        raise RuntimeError(
+            f"{type(rule).__name__} holds the traces of a run with {traces.size(0)} "
+            f"samples per batch, and this run has {batch_size}: call "
+            "network.reset_state_variables() before learning with another batch size"
+        )
+
+
 def _reward_rates(rule, kwargs: dict, device: torch.device):
     # language=rst
     """
@@ -111,7 +129,11 @@ def _reward_rates(rule, kwargs: dict, device: torch.device):
     rules. The defaults (``1.0`` / ``-1.0``) are allocated once on ``device`` and
     reused, so a run that does not pass ``a_plus``/``a_minus`` no longer copies a
     fresh scalar to the device on every timestep.
+
+    Every update of ``MSTDP`` and ``MSTDPET`` asks for them before it changes a weight,
+    so the traces are checked here.
     """
+    _refuse_other_batch_size(rule, "p_plus")
     cache = rule.__dict__.setdefault("_rate_cache", {})
     if cache.get("device") != device:
         cache["device"] = device
@@ -132,6 +154,10 @@ class LearningRule(ABC):
     # language=rst
     """
     Abstract base class for learning rules.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. For a rule of your own, make a subclass of
+        :py:class:`bindsnet.learning.MCC_learning.MCC_LearningRule`.
     """
 
     def __init__(
@@ -154,6 +180,8 @@ class LearningRule(ABC):
             dimension.
         :param weight_decay: Coefficient controlling rate of decay of the weights each iteration.
         """
+        warn_if_old(self)
+
         # Connection parameters.
         self.connection = connection
         self.source = connection.source
@@ -280,6 +308,10 @@ class PostPre(LearningRule):
     """
     Simple STDP rule involving both pre- and post-synaptic spiking activity. By default,
     pre-synaptic update is negative and the post-synaptic update is positive.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.PostPre`.
     """
 
     def __init__(
@@ -694,6 +726,10 @@ class WeightDependentPostPre(LearningRule):
     STDP rule involving both pre- and post-synaptic spiking activity. The post-synaptic
     update is positive and the pre- synaptic update is negative, and both are dependent
     on the magnitude of the synaptic weights.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.WeightDependentPostPre`.
     """
 
     def __init__(
@@ -1170,6 +1206,10 @@ class Hebbian(LearningRule):
     # language=rst
     """
     Simple Hebbian learning rule. Pre- and post-synaptic updates are both positive.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.Hebbian`.
     """
 
     def __init__(
@@ -1568,6 +1608,10 @@ class DiehlAndCook(LearningRule):
     :math:`\\mu` sets the weight dependence. Pre-synaptic spikes do not change the
     weight, unlike ``PostPre``. The paper gives no numeric values for
     :math:`x_\\text{tar}` and :math:`\\mu`; the defaults here (0 and 1) are BindsNET's.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.DiehlAndCook`.
     """
 
     def __init__(
@@ -1653,6 +1697,10 @@ class MSTDP(LearningRule):
     """
     Reward-modulated STDP. Adapted from `(Florian 2007)
     <https://florian.io/papers/2007_Florian_Modulated_STDP.pdf>`_.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.MSTDP`.
     """
 
     _step_state = ("p_plus", "p_minus", "eligibility")
@@ -2158,6 +2206,10 @@ class MSTDPET(LearningRule):
     """
     Reward-modulated STDP with eligibility trace. Adapted from
     `(Florian 2007) <https://florian.io/papers/2007_Florian_Modulated_STDP.pdf>`_.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.MSTDPET`.
     """
 
     _step_state = ("p_plus", "p_minus", "eligibility", "eligibility_trace")
@@ -2696,6 +2748,10 @@ class Rmax(LearningRule):
     Reward-modulated learning rule derived from reward maximization principles. Adapted
     from `(Vasilaki et al., 2009)
     <https://intranet.physio.unibe.ch/Publikationen/Dokumente/Vasilaki2009PloSComputBio_1.pdf>`_.
+
+    .. deprecated:: 0.4.0
+        Removed in 0.5.0. Use
+        :py:class:`bindsnet.learning.MCC_learning.Rmax`.
     """
 
     _step_state = ("eligibility_trace",)
@@ -2770,6 +2826,7 @@ class Rmax(LearningRule):
             A per-sample reward has shape ``[batch, 1, 1]``.
         """
         batch_size = self.source.batch_size
+        _refuse_other_batch_size(self, "eligibility_trace")
 
         # Initialize eligibility trace (one per sample).
         if not hasattr(self, "eligibility_trace"):

@@ -77,6 +77,20 @@ To add a layer to the network, use the :code:`add_layer` function, and give it a
 Such layers are kept in the dictionary attribute :code:`network.layers`, and can be accessed by the user; e.g., by
 :code:`network.layers['LIF population']`.
 
+The function returns the layer, and the layer keeps its name in :code:`layer.name`, so both steps fit in one line. If you
+leave the name out, the layer gets one from its class and a number, such as :code:`LIFNodes_1`:
+
+.. code-block:: python
+
+    layer = network.add_layer(LIFNodes(n=100, shape=(10, 10)))
+    print(layer.name)  # LIFNodes_1
+
+The number depends on the order in which the layers are added. Give a name yourself to layers you feed input to, and in
+networks you save.
+
+A new layer with a name that is in use replaces the first one, with a warning: connections built on the first layer keep
+it, and must be built again.
+
 Other layer types include :py:class:`bindsnet.network.nodes.Input` (for user-specified input spikes),
 :py:class:`bindsnet.network.nodes.McCullochPitts` (the McCulloch-Pitts neuron model),
 :py:class:`bindsnet.network.nodes.AdaptiveLIFNodes` (LIF neurons with adaptive thresholds), and
@@ -86,19 +100,21 @@ added to the network.
 Custom nodes objects can be implemented by sub-classing :py:class:`bindsnet.network.nodes.Nodes`, an abstract class with
 common logic for neuron simulation. The functions :code:`forward(self, x: torch.Tensor)` (computes effects of input
 data on neuron population; e.g., voltage changes, spike occurrences, etc.), :code:`reset_state_variables(self)` (resets neuron state
-variables to default values), and :code:`_compute_decays(self)` must be implemented, as they are included as abstract
-functions of :py:class:`bindsnet.network.nodes.Nodes`.
+variables to default values), and :code:`compute_decays(self, dt)` (computes what depends on the time step) are the ones to
+write. Each should also call the function of the same name in :py:class:`bindsnet.network.nodes.Nodes`, which takes care of
+the spikes and their traces.
 
 Creating and adding connections
 *******************************
 
 Connections can be added between different populations of neurons (a *projection*), or from a population back to itself
-(a *recurrent* connection). To create an all-to-all connection:
+(a *recurrent* connection). :code:`MCC_Connection` makes an all-to-all connection, with one weight for every pair of
+neurons:
 
 .. code-block:: python
 
     from bindsnet.network.nodes import Input, LIFNodes
-    from bindsnet.network.topology import Connection
+    from bindsnet.network.topology import MCC_Connection
 
     # Create two populations of neurons, one to act as the "source"
     # population, and the other, the "target population".
@@ -106,16 +122,43 @@ Connections can be added between different populations of neurons (a *projection
     target_layer = LIFNodes(n=1000)
 
     # Connect the two layers.
-    connection = Connection(
-        source=source_layer, target=target_layer
+    connection = MCC_Connection(source_layer, target_layer)
+
+Both :code:`source` and :code:`target` are required. These must be objects that subclass
+`bindsnet.network.nodes.Nodes`. Other arguments include :code:`w` (the weights; drawn at random between :code:`wmin` and
+:code:`wmax` if you leave it out), :code:`b` (one bias per target neuron), :code:`wmin` and :code:`wmax` (the lowest and
+highest weight allowed), :code:`update_rule` (a learning rule from :py:mod:`bindsnet.learning.MCC_learning`) with
+:code:`nu` (its learning rates; without them the rule changes nothing), and :code:`norm` (what the absolute weights of
+each target neuron, or of each kernel of a convolution, are made to sum to).
+
+:code:`MCC_Connection` is a function. It returns a
+:py:class:`bindsnet.network.topology.MulticompartmentConnection`, which has the attributes :code:`w`, :code:`b`,
+:code:`wmin`, :code:`wmax` and :code:`norm`. There is one such function for each shape of connection:
+
+- :code:`MCC_Connection`, :code:`MCC_SparseConnection` (stores only the weights that are not 0) and
+  :code:`MCC_MeanFieldConnection` (every target neuron gets the mean of the source spikes times its own weight),
+- convolutions: :code:`MCC_Conv1dConnection`, :code:`MCC_Conv2dConnection` and :code:`MCC_Conv3dConnection`,
+- local connections: :code:`MCC_LocalConnection`, :code:`MCC_LocalConnection1D`, :code:`MCC_LocalConnection2D` and
+  :code:`MCC_LocalConnection3D`,
+- max pooling, which has no weights: :code:`MCC_MaxPool1dConnection`, :code:`MCC_MaxPool2dConnection` and
+  :code:`MCC_MaxPool3dConnection`.
+
+A convolution with a learning rule, for example:
+
+.. code-block:: python
+
+    from bindsnet.learning.MCC_learning import PostPre
+    from bindsnet.network.topology import MCC_Conv2dConnection
+
+    image = Input(shape=(1, 28, 28), traces=True)
+    feature_maps = LIFNodes(shape=(8, 24, 24), traces=True)  # 8 kernels of size 5
+    convolution = MCC_Conv2dConnection(
+        image, feature_maps, kernel_size=5,
+        wmin=0, wmax=1, update_rule=PostPre, nu=(1e-4, 1e-2)
     )
 
-Like nodes, each connection object has many keyword arguments, but both :code:`source` and :code:`target` are required.
-These must be objects that subclass `bindsnet.network.nodes.Nodes`. Other arguments include :code:`w` and :code:`b`
-(weight and bias tensors for the connection), :code:`wmin` and :code:`wmax` (minimum and maximum allowable weight
-values), :code:`update_rule` (:py:class:`bindsnet.learning.LearningRule`; used for updating connection weights based on
-pre- and post-synaptic neuron activity and / or global neuromodulatory signals), and :code:`norm` (a floating point value
-to normalize weights by).
+The older connection classes, such as :code:`Connection`, are deprecated and will be removed in BindsNET 0.5.0. See
+:ref:`guide_moving` to change code that uses them.
 
 To add a connection to the network, use the :code:`add_connection` function, and pass the names given to source and
 target populations as :code:`source` and :code:`target` arguments. Make sure that the source and target neurons are
@@ -133,25 +176,36 @@ added to the network as well:
         connection=connection, source="A", target="B"
     )
 
-Connections are kept in the dictionary attribute :code:`network.connections`, and can be accessed by the user; e.g., by
-:code:`network.connections['A', 'B']`. The layers must be added to the network with matching names (respectively,
-:code:`A` and :code:`B`) in order for the connection to work properly. There are no restrictions on the directionality
-of connections; layer "A" may connect to layer "B", and "B" back to "A", or "A" may connect directly back to itself.
-
-Custom connection objects can be implemented by sub-classing :py:class:`bindsnet.network.topology.AbstractConnection`, an
-abstract class with common logic for computing synapse outputs and updates. This includes functions :code:`compute` (for computing
-input to downstream layer as a function of spikes and connection weights), :code:`update` (for updating connection
-weights based on pre-, post-synaptic activity and possibly other signals; e.g., reward prediction error),
-:code:`normalize` (for ensuring weights incident to post-synaptic neurons sum to a pre-specified value), and :code:`reset_state_variables`
-(for re-initializing stateful variables for the start of a new simulation).
-
-For more complex connections, the MulticompartmentConnection class can be used. The MulticompartmentConnection will pass spikes through different "features"
-such as weights, bias's, and boolean masks in a specified order. Features are passed to the MulticompartmentConnection constructor in a list, and executed in order. 
-For example, the code below uses a pipeline containing a weight and bias feature. During runtime, spikes from the source will be multiplied by the weights first, 
-then a bias added second. Additional features can be added before/after/between these two.
-To create a simple all-to-all connection with a weight and bias:
+A connection knows its two layers, so their names can be left out. This builds the same network:
 
 .. code-block:: python
+
+    network = Network()
+    source_layer = network.add_layer(Input(n=100), name="A")
+    target_layer = network.add_layer(LIFNodes(n=1000), name="B")
+    connection = network.add_connection(MCC_Connection(source_layer, target_layer))
+
+Add the layers first: a connection to a layer that is not in the network raises an error. You can also pass the layers
+themselves as :code:`source` and :code:`target`.
+
+Connections are kept in the dictionary attribute :code:`network.connections`, and can be accessed by the user; e.g., by
+:code:`network.connections['A', 'B']`. If you write the names out, they must be those of the layers the connection was
+built with (respectively, :code:`A` and :code:`B`): spikes arrive at the layer that has the name given as
+:code:`target`. A wrong name gives a warning, and so does a second connection for the same two layers, which replaces the
+first one. Both will be errors from BindsNET 0.5.0. There are no restrictions on the directionality
+of connections; layer "A" may connect to layer "B", and "B" back to "A", or "A" may connect directly back to itself.
+
+Features and shapes
+*******************
+
+A :code:`MulticompartmentConnection` passes the spikes through a list of *features*, in the order of the list: weights,
+biases, masks and others, all in :py:mod:`bindsnet.network.topology_features`. The :code:`MCC_` functions above build the
+usual lists for you. Build the list yourself to use other features. This connection multiplies the spikes by a weight
+first, and then adds a bias:
+
+.. code-block:: python
+
+    import torch
 
     from bindsnet.network.nodes import Input, LIFNodes
     from bindsnet.network.topology import MulticompartmentConnection
@@ -168,31 +222,48 @@ To create a simple all-to-all connection with a weight and bias:
 
     # Connect the two layers.
     connection = MulticompartmentConnection(
-        source=source_layer, target=target_layer,
-        pipeline=[weight, bias]
+        source=source_layer, target=target_layer, device="cpu",
+        pipeline=[weights, bias]
     )
 
+A bias of shape :code:`[100, 1000]` has one value per synapse: target neuron :code:`j` gets the sum of column :code:`j` at every
+time step, whether or not a spike arrived. For one value per target neuron, give the bias the shape :code:`[1000]`.
+
+How the weights lie between the two layers is set by the connection's :code:`topology`, an object of
+:py:mod:`bindsnet.network.shapes`. The default, :code:`Dense`, has one weight for every pair of neurons. A connection
+with a new geometry is a subclass of :py:class:`bindsnet.network.shapes.base.Topology`; a new computation on each synapse
+is a new feature.
+
 Feature values (e.g., weights, biases) can be represented as sparse tensors for memory efficiency.
-To enable sparse tensor support:
+To enable sparse tensor support, set the sparse=True parameter when initializing the feature.
 
-1. Set the sparse=True parameter when initializing the feature.
-2. If the value tensor does not include a batch dimension, explicitly specify the batch_size parameter.
+Example 1: One value shared by the whole batch, whatever the batch size. It is stored once:
 
-Example 1: Batch dimension included in the value tensor (first axis):
+.. code-block:: python
+
+    weights = Weight(name='weight_feature', value=torch.rand(100, 1000), sparse=True)
+    bias = Bias(name='bias_feature', value=torch.rand(100, 1000), sparse=True)
+
+
+Example 2: A different value for each sample, with the batch dimension first:
 
 .. code-block:: python
 
     weights = Weight(name='weight_feature', value=torch.rand(2, 100, 1000), sparse=True)  # Batch size = 2
     bias = Bias(name='bias_feature', value=torch.rand(2, 100, 1000), sparse=True)
 
+A sparse Probability feature draws separately for each sample, so give it the batch_size parameter.
 
-Example 2: Batch dimension specified via batch_size parameter (no batch axis in value):
+A learning rule changes only the values that are stored: a synapse that is missing at the start stays missing.
 
-.. code-block:: python
+.. _sparse_memory:
 
-    weights = Weight(name='weight_feature', value=torch.rand(100, 1000), sparse=True, batch_size=2)
-    bias = Bias(name='bias_feature', value=torch.rand(100, 1000), sparse=True, batch_size=2)
-
+Between layers with up to 2\ :sup:`28` pairs of neurons (16,384 by 16,384), a sparse weight saves memory before and after
+a run, but not during it: while the network runs, the connection keeps the full matrix, because that is several times
+faster. On a GPU, 12,000 by 12,000 neurons with 1% of the weights stored needed up to 597 MB, about as much as dense
+weights (558 MB), and the older :code:`SparseConnection` 116 MB; with :code:`PostPre` the older class needed as much, too.
+Between larger layers the matrix always stays sparse, and what would need the full one, such as a learning rate for
+every pair of neurons, raises an error.
 
 Note that subtraction and addition operations for sparse tensors are 90 times slower than those for dense tensors (tested on RTX 3060)
 
@@ -206,7 +277,7 @@ course of simulation in certain network components. To create a monitor to monit
 
     from bindsnet.network import Network
     from bindsnet.network.nodes import Input, LIFNodes
-    from bindsnet.network.topology import Connection
+    from bindsnet.network.topology import MCC_Connection
     from bindsnet.network.monitors import Monitor
 
     network = Network()
@@ -214,9 +285,7 @@ course of simulation in certain network components. To create a monitor to monit
     source_layer = Input(n=100)
     target_layer = LIFNodes(n=1000)
 
-    connection = Connection(
-        source=source_layer, target=target_layer
-    )
+    connection = MCC_Connection(source_layer, target_layer)
 
     # Create a monitor.
     monitor = Monitor(
@@ -225,11 +294,17 @@ course of simulation in certain network components. To create a monitor to monit
         time=500,  # Length of simulation (if known ahead of time).
     )
 
-The user must specify a :code:`Nodes` or :code:`AbstractConnection` object from which to record, attributes of that
+The user must specify a layer or a connection from which to record, attributes of that
 object to record (:code:`state_vars`), and, optionally, how many time steps the simulation(s) will last, in order to
 save time by pre-allocating memory. 
 
-Monitors are not officially supported for MulticompartmentConnection
+To record the weights of a connection, monitor its :code:`w`:
+
+.. code-block:: python
+
+    from bindsnet.network.monitors import Monitor
+
+    monitor = Monitor(obj=connection, state_vars=("w",), time=500)
 
 To add a monitor to the network (thereby enabling monitoring), use the :code:`add_monitor` function of the
 :py:class:`bindsnet.network.Network` class:
@@ -248,7 +323,11 @@ To add a monitor to the network (thereby enabling monitoring), use the :code:`ad
     network.add_monitor(monitor=monitor, name="B")
 
 The name given to the monitor is not important. It is simply used by the user to select from the monitor objects
-controlled by a :code:`Network` instance.
+controlled by a :code:`Network` instance. It can be left out, and the function returns the monitor:
+
+.. code-block:: python
+
+    monitor = network.add_monitor(Monitor(target_layer, state_vars=("s", "v"), time=500))  # named monitor_1
 
 One can get the contents of a monitor by calling :code:`network.monitors[<name>].get(<state_var>)`, where
 :code:`<state_var>` is a member of the iterable passed in for the :code:`state_vars` argument. This returns a tensor of
@@ -292,7 +371,7 @@ For example, spikes can be stored efficiently using a sparse monitor:
 Performance Considerations:
 
 
-While sparse tensors reduce memory usage when the percentage of non-zero values is below 4% (see table below),
+While sparse tensors reduce the memory for recorded spikes when the percentage of non-zero values is below 4% (see table below),
 there is a trade-off in computational speed. Benchmarks on an RTX 3070 GPU show:
 
 * Sparse runtime: 1.2 seconds
@@ -347,7 +426,7 @@ two-layer, input-output spiking neural network.
     import matplotlib.pyplot as plt
     from bindsnet.network import Network
     from bindsnet.network.nodes import Input, LIFNodes
-    from bindsnet.network.topology import Connection
+    from bindsnet.network.topology import MCC_Connection
     from bindsnet.network.monitors import Monitor
     from bindsnet.analysis.plotting import plot_spikes, plot_voltages
 
@@ -369,7 +448,7 @@ two-layer, input-output spiking neural network.
     )
 
     # Create connection between input and output layers.
-    forward_connection = Connection(
+    forward_connection = MCC_Connection(
         source=source_layer,
         target=target_layer,
         w=0.05 + 0.1 * torch.randn(source_layer.n, target_layer.n),  # Normal(0.05, 0.01) weights.
@@ -380,7 +459,7 @@ two-layer, input-output spiking neural network.
     )
 
     # Create recurrent connection in output layer.
-    recurrent_connection = Connection(
+    recurrent_connection = MCC_Connection(
         source=target_layer,
         target=target_layer,
         w=0.025 * (torch.eye(target_layer.n) - 1), # Small, inhibitory "competitive" weights.
@@ -431,6 +510,57 @@ This script will result in figures that looks something like this:
 Notice that, in the voltages plot, no voltage goes above -52mV, the default threshold of the :code:`LIFNodes` object.
 After hitting this point, neurons' voltage is reset to -64mV, which can also be seen in the figure.
 
+Long Runs and Large Inputs
+--------------------------
+
+An encoder makes the input of the whole run before it starts, one byte for each input and time step. That is little for a
+small image over 250 steps (0.2 MB), but 328 MB for an input of 2 x 128 x 128 over 10,000 steps, for each sample. A
+*stream* makes the same input one step at a time while the network runs, and keeps one step in memory. It goes into
+:code:`inputs` where the tensor goes:
+
+.. code-block:: python
+
+    import torch
+    from bindsnet.encoding import PoissonStream
+    from bindsnet.network import Network
+    from bindsnet.network.monitors import Monitor
+    from bindsnet.network.nodes import Input, LIFNodes
+    from bindsnet.network.topology import MulticompartmentConnection
+    from bindsnet.network.topology_features import Weight
+
+    network = Network()
+    source_layer = network.add_layer(Input(shape=(2, 128, 128)), name="A")
+    target_layer = network.add_layer(LIFNodes(n=100), name="B")
+    weight = Weight("weight", value=0.003 * torch.rand(source_layer.n, target_layer.n))
+    network.add_connection(
+        MulticompartmentConnection(source_layer, target_layer, "cpu", [weight])
+    )
+    monitor = network.add_monitor(Monitor(target_layer, state_vars=["s"]))
+
+    # Firing rates in Hz, of shape [batch_size, *shape of the layer].
+    rates = 20 * torch.rand(1, 2, 128, 128)
+
+    network.run(inputs={"A": PoissonStream(rates)}, time=10_000)
+    print(monitor.get("s").sum())
+
+There is one stream for each encoder: :code:`PoissonStream`, :code:`BernoulliStream`, :code:`RankOrderStream`,
+:code:`SingleStream` and :code:`RepeatStream`, all in :py:mod:`bindsnet.encoding.streams`. The first dimension of the data
+is always the batch, and each sample is encoded by itself. To read input from elsewhere, for example a file of events that
+is too large to load, write a subclass of :code:`Stream` whose method
+:code:`step(t)` returns the input of time step :code:`t`.
+
+For the input of this example, the Poisson encoder needed 1.6 GB of memory at its peak and the stream 0.3 MB, however long
+the run. The time is close: with Poisson and Bernoulli streams, whole runs of a small network took up to 6% longer than
+with the encoders, on a CPU and on an A100 GPU. The regular trains (:code:`true_poisson=False`) took up to 11% longer on the
+GPU; on the CPU they were as fast or faster, in a third of the time for this input.
+
+- Use a stream for long runs and large inputs, above all on a GPU, where memory is short.
+- Use an encoder for short runs, to look at the spikes or keep them, and to give a network the same spikes twice.
+- Every run starts the stream again. The random streams draw new spikes each time.
+- A stream draws its random numbers during the run, among those of the network. Two different networks can therefore get
+  different spikes from one seed. Give each stream a generator of its own to compare them on the same spikes:
+  :code:`PoissonStream(rates, generator=torch.Generator().manual_seed(0))`.
+
 Simulation Notes
 ----------------
 
@@ -463,7 +593,7 @@ It can be specified as the :code:`value_dtype` parameter of the Weight class.
             Weight(
                 'weight',
                 w,
-                value_dtype='float16',
+                value_dtype=torch.float16,
                 ...
             )
         ]
@@ -497,3 +627,22 @@ The data was obtained by running examples/benchmark/lowering_precision.py
 
 As you can see, reducing from float32 to float16 does not provide a significant advantage in terms of time or memory.
 The float16 option only reduces memory usage by 6%.
+
+
+Convolutions on newer GPUs
+--------------------------
+
+On NVIDIA GPUs from the Ampere generation on, for example an A100, PyTorch computes convolutions faster but less exactly
+by default: it rounds the inputs to about three decimal digits (TF32, 10 bits of mantissa). This also applies to the
+convolutional connections of BindsNET. Whether it matters depends on the GPU and on the sizes. In our tests most sizes
+gave the same error as in full precision, about 0.000001. But a small 3D convolution with outputs up to 4.4 was off by up
+to 0.0012 on an A100 and an L40S, and a 2D convolution with a 16 by 16 kernel and outputs up to 26 was off by up to 0.0026
+on the L40S only. The voltages of a network can therefore differ slightly between GPUs, and a small difference can move a
+spike. If you need full :code:`float32` precision, switch it off at the start of your program:
+
+.. code-block:: python
+
+    torch.backends.cudnn.allow_tf32 = False
+
+The setting holds for the whole program, so for all other PyTorch code in it too. BindsNET does not change it. Dense
+connections use matrix products, which PyTorch computes in full precision by default.

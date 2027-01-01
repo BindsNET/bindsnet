@@ -60,7 +60,7 @@ Output from the SNN is used to train the 1-layer linear neural network, which le
 
 
 ```SOM_LM-SNN.py``` ***Improving upon Diehl & Cook 2015***  
-(https://www.frontiersin.org/articles/10.3389/fncom.2015.00099/full), with two layers with lateral inhibition, unsupervised STDP, and a Self-Organizing Maps (SOM) property by Teuvo Kohonen (https://link.springer.com/article/10.1007/BF00317973). This example achieves better accuracy than Diehl & Cook, with additional of clustering the digits by shape similarity. 
+(https://www.frontiersin.org/articles/10.3389/fncom.2015.00099/full), with two layers with lateral inhibition, unsupervised STDP, and a Self-Organizing Maps (SOM) property by Teuvo Kohonen (https://link.springer.com/article/10.1007/BF00317973). It is the network of Hazan et al. (2018) (https://arxiv.org/abs/1807.09374), with synapses as conductances and an inhibition that grows with the distance and during the training, so that neurons near each other learn digits of similar shape. A digit with fewer than five spikes is shown again with a stronger input, about five times on average, so the training is slow. Accuracy: [REPRODUCING.md](../REPRODUCING.md). 
 
 |model parameters|default|description
 |-|:-:|-|

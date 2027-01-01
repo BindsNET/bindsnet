@@ -20,13 +20,33 @@ Covered:
 * ``rank_order`` encoding is vectorised.
 * Convolutional and local connections normalize every kernel in one operation
   instead of a Python loop over kernels.
+* Multicompartment ``MSTDP`` adds a batch's update to the weights in one ``addmm_``
+  call instead of two, so that they are rounded once.
+* A connection shape returns its output in the form of the target layer; before, it was
+  flattened and the connection gave it that form.
+* A local connection in 3D reads its kernels' inputs with one index instead of three
+  ``unfold``. So does a convolution in 1D and 3D, on a GPU, with one thread, and for
+  small results, unless ``unfold`` gives a view without a copy.
+* Neuron models fill in the reset voltage, the refractory counter and the trace with
+  ``torch.where`` on a GPU and for many neurons.
+* On a GPU the input of a layer is the output of its first connection plus zero; before,
+  that output was added to a tensor of zeros.
 """
 
+import itertools
+import os
+import pickle
+import subprocess
+import sys
 import warnings
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
+import bindsnet
 from bindsnet.encoding import rank_order
 from bindsnet.learning import (
     MSTDP,
@@ -44,9 +64,10 @@ from bindsnet.learning.learning import (
     _row_scale,
 )
 from bindsnet.models import DiehlAndCook2015
-from bindsnet.network import Network
+from bindsnet.network import Network, nodes
 from bindsnet.network.nodes import (
     AdaptiveLIFNodes,
+    CSRMNodes,
     CurrentLIFNodes,
     DiehlAndCookNodes,
     Input,
@@ -54,6 +75,7 @@ from bindsnet.network.nodes import (
     LIFNodes,
     SRM0Nodes,
 )
+from bindsnet.network.shapes import Conv, Dense, Local, Mean
 from bindsnet.network.topology import (
     Connection,
     Conv1dConnection,
@@ -63,9 +85,11 @@ from bindsnet.network.topology import (
     LocalConnection1D,
     LocalConnection2D,
     LocalConnection3D,
+    MCC_Conv1dConnection,
+    MCC_Conv3dConnection,
     MulticompartmentConnection,
 )
-from bindsnet.network.topology_features import Weight
+from bindsnet.network.topology_features import Bias, Mask, MeanField, Weight
 
 
 def _dense_net(rule, batch_size=1, n_in=40, n_out=25, dt=1.0, seed=0, **kwargs):
@@ -449,6 +473,29 @@ class TestRewardRuleCaching:
         assert torch.equal(
             _cached_decay(rule, "tc_plus"), torch.exp(-2.0 / torch.tensor(7.0))
         )
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    @pytest.mark.parametrize("rule", ["MSTDP", "MSTDPET"])
+    def test_decay_on_a_gpu_is_the_number_of_the_cpu(self, rule):
+        """The multicompartment rules take the factor that the older rules take, on every
+        device. ``exp`` on a GPU gives another last bit for a third of these constants.
+
+        Caught: the factor worked out on the GPU.
+        """
+        weight = Weight(
+            "w", torch.rand(3, 2), learning_rule=getattr(MCC_learning, rule)
+        )
+        layers = Input(n=3, traces=True), LIFNodes(n=2, traces=True)
+        conn = MulticompartmentConnection(*layers, "cpu", [weight]).to("cuda")
+        rule = weight.learning_rule
+        for conn.dt in (1.0, 0.1):
+            for tc in torch.arange(1.0, 201.0):
+                rule.tc_plus = rule.tc_minus = rule.tc_e_trace = tc
+                MCC_learning._update_decays(rule)
+                for name in ("plus", "minus", "e_trace"):
+                    factor = getattr(rule, f"_decay_{name}")
+                    assert factor.is_cuda
+                    assert torch.equal(factor.cpu(), torch.exp(-conn.dt / tc)), tc
 
     def test_reward_rates_defaults_reused_and_overrides_honoured(self):
         net, conn = _dense_net(MSTDP, 1)
@@ -969,3 +1016,812 @@ def test_input_passes_real_values_unchanged():
     inp.forward(x)
     assert inp.s.dtype == torch.float32
     assert torch.equal(inp.s, x)
+
+
+def _features(name, shape, batch):
+    """New features of a pipeline, the same ones for the same name."""
+    g = torch.Generator().manual_seed(7)
+
+    def value(*front):
+        return torch.rand((*front, *shape), generator=g) - 0.3
+
+    if name == "weight per sample":
+        return [Weight("w", value(batch))]
+    if name == "sparse":
+        return [Weight("w", value() * (value() > 0), sparse=True)]
+    if name == "number":
+        return [Weight("w", value()), Bias("b", torch.tensor(0.1))]
+    if name == "offset per sample":
+        return [Weight("w", value()), Bias("b", value(batch))]
+    mean = [MeanField()] if name.startswith("mean") else []
+    offset = [Bias("b", value())] if name.endswith("offset") else []
+    return [*mean, Weight("w", value()), *offset, Mask("m", value() > 0)]
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("window", [None, "outputs", "spikes"])
+@pytest.mark.parametrize(
+    "topology, name",
+    [
+        *((Dense, n) for n in ("weight", "offset", "number", "sparse")),
+        *((Dense, n) for n in ("weight per sample", "offset per sample")),
+        *((Dense, n) for n in ("mean", "mean and offset")),
+        *((Mean, n) for n in ("weight", "offset", "weight per sample")),
+        pytest.param(lambda: Mean(shared=True), "offset", id="one mean-offset"),
+    ],
+)
+def test_output_has_the_form_of_the_target_layer(topology, name, window, batch):
+    """For a layer of shape (3, 4), the output is what a flat layer of 12 gets, in that
+    form; ``activity`` is that of the newest step, flat.
+
+    Caught: a mean without its extra dimension; an offset left flat; ``activity`` in the
+    form of the layer, or of the first step of a window.
+    """
+    g, runs = torch.Generator().manual_seed(1), []
+    steps = torch.rand(4, batch, 7, generator=g) < 0.5
+    for form in ((3, 4), (12,)):
+        target = LIFNodes(shape=form) if window is None else CSRMNodes(shape=form)
+        layers = Input(n=7), target
+        for layer in layers:
+            layer.compute_decays(1.0)
+            layer.set_batch_size(batch)
+        conn = MulticompartmentConnection(
+            *layers, "cpu", [], traces=True, topology=topology()
+        )
+        for feature in _features(name, conn.topology.param_shape, batch):
+            conn.append_pipeline(feature)
+        conn.dt, conn._old_habits = 1.0, window == "spikes"
+        step = conn.compute if window is None else conn.compute_window
+        runs.append([(step(s), conn.activity) for s in steps])
+    for (out, activity), (flat, flat_activity) in zip(*runs, strict=True):
+        assert flat.any() and torch.equal(out, flat.unflatten(-1, (3, 4)))
+        newest = flat if window is None else flat[:, -1]
+        assert torch.equal(activity, flat_activity) and torch.equal(activity, newest)
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+def test_convolution_output_equals_the_flat_formula(batch):
+    """Before, the output of the convolution was flattened, the offset added to it flat,
+    and the sum given the form of the layer.
+
+    Caught: ``activity`` in the form of the layer; the offset added before the bias.
+    """
+    g = torch.Generator().manual_seed(1)
+    s = (torch.rand(batch, 2, 6, 5, generator=g) < 0.5).float()
+    w, extra = (torch.rand(3, 2, 3, 2, generator=g) for _ in range(2))
+    layers = Input(shape=(2, 6, 5)), LIFNodes(shape=(3, 4, 4))
+    features = [Weight("w", w.clone()), Bias("b", extra.clone())]
+    conn = MulticompartmentConnection(
+        *layers, "cpu", features, traces=True, topology=Conv((3, 2))
+    )
+    conn.dt = 1.0
+    flat = F.conv2d(s, w).flatten(1) + F.conv2d(torch.ones(1, 2, 6, 5), extra).flatten(
+        1
+    )
+    assert torch.equal(conn.compute(s), flat.view(batch, 3, 4, 4))
+    assert torch.equal(conn.activity, flat)
+
+
+class TestLocalWindows:
+    """What the kernels of ``Local`` read in 3D, against the inputs of every kernel picked
+    one location at a time."""
+
+    SIZE, KERNEL, STRIDE = (2, 7, 6, 5), (2, 3, 4), (3, 2, 1)
+    FILTERS = 3
+
+    def _picked(self, x):
+        """``[batch, channels, locations, kernel]``"""
+        x = x.view(-1, *self.SIZE)
+        sizes = zip(self.SIZE[1:], self.KERNEL, self.STRIDE)
+        starts = (range(0, n - k + 1, step) for n, k, step in sizes)
+        windows = (
+            x[(..., *(slice(a, a + k) for a, k in zip(at, self.KERNEL)))].flatten(-3)
+            for at in itertools.product(*starts)
+        )
+        return torch.stack(list(windows), 2)
+
+    def _shape(self):
+        source = Input(shape=self.SIZE)
+        locations = self._picked(torch.arange(source.n)).shape[2]
+        shape = Local(self.KERNEL, self.STRIDE, self.FILTERS)
+        shape.bind(source, LIFNodes(n=self.FILTERS * locations))
+        return shape
+
+    @pytest.mark.parametrize("threads", [1, 2])
+    @pytest.mark.parametrize("batch", [1, 4, 100])
+    def test_same_bits(self, batch, threads):
+        """On both ways to read, which the number of threads and of samples decides.
+
+        Caught: the last two sizes of the kernel exchanged in the index; the places of one
+        way moved by one.
+        """
+        before = torch.get_num_threads()
+        torch.set_num_threads(threads)
+        try:
+            self._compare(batch)
+        finally:
+            torch.set_num_threads(before)
+
+    def _compare(self, batch):
+        shape, g = self._shape(), torch.Generator().manual_seed(0)
+        pre = torch.rand(batch, shape.source.n, generator=g)
+        post = torch.rand(batch, shape.target.n, generator=g)
+        want = self._picked(pre).repeat(1, 1, self.FILTERS, 1) * post[:, None, :, None]
+        assert torch.equal(shape.corr(pre, post), want)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_index_follows_the_device(self):
+        """The same shape on the GPU, on the CPU and on the GPU again.
+
+        Caught: the index kept on the first device.
+        """
+        shape, g = self._shape(), torch.Generator().manual_seed(0)
+        pre = torch.rand(2, shape.source.n, generator=g)
+        post = torch.ones(2, shape.target.n)
+        for device in ("cuda", "cpu", "cuda"):
+            got = shape.corr(pre.to(device), post.to(device))
+            want = self._picked(pre).repeat(1, 1, self.FILTERS, 1)
+            assert got.device.type == device and torch.equal(got.cpu(), want)
+
+
+class TestMccMstdpBatched:
+    """Above batch size 1, MCC_learning.MSTDP adds both halves of its update to the
+    weights in one ``addmm_`` call (0.4.0). Both tests drive the rule with fixed random
+    spikes, so rounding cannot change what fires."""
+
+    N_IN, N_OUT, NU = 40, 12, 1e-3
+
+    def _learn(self, cls, w0, pre, post, rewards):
+        """Final weights of the old (``Connection``) or the multicompartment rule."""
+        net = Network(dt=1.0, batch_size=pre.size(1))
+        net.add_layer(Input(n=self.N_IN), "in")
+        net.add_layer(LIFNodes(n=self.N_OUT), "out")
+        source, target = net.layers["in"], net.layers["out"]
+        nu = (self.NU, self.NU)
+        if cls is Connection:
+            conn = Connection(source, target, w=w0.clone(), nu=nu, update_rule=MSTDP)
+        else:
+            feature = Weight(
+                "w",
+                w0.clone(),
+                range=[-100.0, 100.0],
+                nu=nu,
+                learning_rule=MCC_learning.MSTDP,
+            )
+            conn = MulticompartmentConnection(
+                source, target, device="cpu", pipeline=[feature]
+            )
+        net.add_connection(conn, "in", "out")
+        for t in range(len(pre)):
+            source.s, target.s = pre[t], post[t]
+            conn.update(learning=True, reward=rewards[t])
+        w = conn.w if cls is Connection else conn.pipeline[0].value
+        assert w.dtype == torch.float32
+        return w.detach().clone()
+
+    def _exact(self, w0, pre, post, rewards):
+        """Florian 2007, eqs. 3.9-3.12, from scratch in double precision, summed over
+        the batch: the reward of a step multiplies the eligibility of the step before.
+        """
+        decay = torch.exp(torch.tensor(-1.0 / 20.0, dtype=torch.float64))
+        batch = pre.size(1)
+        w = w0.double()
+        p_plus = torch.zeros(batch, self.N_IN, dtype=torch.float64)
+        p_minus = torch.zeros(batch, self.N_OUT, dtype=torch.float64)
+        eligibility = torch.zeros(self.N_IN, self.N_OUT, dtype=torch.float64)
+        for t in range(len(pre)):
+            s_pre, s_post = pre[t].double(), post[t].double()
+            w = w + self.NU * rewards[t] * eligibility
+            p_plus = p_plus * decay + s_pre
+            p_minus = p_minus * decay - s_post
+            eligibility = torch.einsum("bi,bj->ij", p_plus, s_post)
+            eligibility = eligibility + torch.einsum("bi,bj->ij", s_pre, p_minus)
+        return w
+
+    def _data(self, steps, batch):
+        g = torch.Generator().manual_seed(11)
+        w0 = torch.rand(self.N_IN, self.N_OUT, generator=g)
+        pre = torch.rand(steps, batch, self.N_IN, generator=g) < 0.3
+        post = torch.rand(steps, batch, self.N_OUT, generator=g) < 0.13
+        rewards = (2.0 * torch.rand(steps, generator=g) - 1.0).tolist()
+        return w0, pre, post, rewards
+
+    @pytest.mark.parametrize("batch", [1, 2, 5])
+    def test_matches_formula(self, batch):
+        """Both the one-sample path (two calls) and the batch path (one call).
+
+        Caught: the two factors of the second half stacked in the other order.
+        """
+        w0, *data = self._data(60, batch)
+        exact = self._exact(w0, *data)
+        assert (exact - w0).abs().max() > 1e-3
+        w = self._learn(MulticompartmentConnection, w0, *data)
+        assert torch.allclose(w.double(), exact, rtol=0.0, atol=2e-6)
+
+    def rounding_ratio(self):
+        """Error of the multicompartment rule against double precision, divided by the
+        old rule's (root mean square over the weights)."""
+        w0, *data = self._data(1000, 64)
+        exact = self._exact(w0, *data)
+        old, new = (
+            (self._learn(cls, w0, *data).double() - exact).pow(2).mean().sqrt().item()
+            for cls in (Connection, MulticompartmentConnection)
+        )
+        assert old > 0
+        return new / old
+
+    @pytest.mark.skipif(not torch.backends.mkl.is_available(), reason="needs MKL")
+    def test_rounds_like_the_old_rule(self):
+        """The rounding error is at most 1.2 times the old rule's (the limit set for the
+        100,000-step runs of December 2026; there: 1.54 with two calls, 1.03 with one).
+
+        Run in its own process, on the code path MKL picks by itself. On the path that
+        ``conftest.py`` pins for the goldens (``MKL_CBWR=COMPATIBLE``) one call can round
+        as badly as two: ratio 2.6 to 4.4 here, by number of threads.
+
+        Caught: the update added in two calls (ratio 1.46 here, against 1.04).
+        """
+        env = {k: v for k, v in os.environ.items() if k != "MKL_CBWR"}
+        roots = (Path(bindsnet.__file__).parents[1], Path(__file__).parent)
+        env["PYTHONPATH"] = os.pathsep.join(map(str, roots))
+        name = type(self).__name__
+        code = f"from {Path(__file__).stem} import {name} as T; print(T().rounding_ratio())"
+        run = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True
+        )
+        assert run.returncode == 0, run.stderr
+        ratio = float(run.stdout)
+        assert ratio <= 1.2, f"rounding error {ratio:.2f} times the old rule's"
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="needs a GPU"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("tc_c", [0.0, 5.0, float("inf"), "per target neuron"])
+@pytest.mark.parametrize("reward", ["number", "0-d", "0-d, there", "sample", "target"])
+def test_mcc_rmax_step_is_the_plain_formula(reward, tc_c, batch, device):
+    """The step of ``MCC_learning.Rmax`` puts the factor ``nu * reward`` into the sum and
+    works out the spikes minus their expected number in one call. Here against the plain
+    formula, up to rounding; ``test_same_as_the_old_rule`` in ``test_rule_rmax.py`` pins
+    the bits for one sample on a CPU.
+
+    Caught: the reward left out of the sum; the first sample counted for all; the
+    expected number of spikes added instead of subtracted; every neuron treated as one
+    with an infinite ``tc_c`` as soon as one has it.
+    """
+    g = torch.Generator().manual_seed(8)
+    if tc_c == "per target neuron":
+        tc_c = torch.tensor([0.0, 5.0, float("inf"), 5.0, 0.0, float("inf"), 2.0])
+    net = Network(dt=1.0, batch_size=batch)
+    net.add_layer(Input(n=12, traces=True, traces_additive=True), "in")
+    net.add_layer(SRM0Nodes(n=7), "out")
+    w = torch.rand(12, 7, generator=g)
+    rates, tc_e = (1e-2, 1e-2), 25.0
+    rule = dict(learning_rule=MCC_learning.Rmax, nu=rates, tc_c=tc_c, tc_e_trace=tc_e)
+    conn = MulticompartmentConnection(
+        net.layers["in"], net.layers["out"], "cpu", [Weight("w", w.clone(), **rule)]
+    )
+    net.add_connection(conn, "in", "out")
+    net.to(device)
+    given = {
+        "number": 0.7,
+        "0-d": torch.tensor(0.7),
+        "0-d, there": torch.tensor(0.7, device=device),
+        "sample": torch.rand(batch, 1, 1, generator=g).to(device),
+        "target": torch.rand(7, generator=g).to(device),
+    }[reward]
+    w, start = w.to(device), w.to(device)
+    trace = torch.zeros(batch, 12, 7, device=device)
+    for _ in range(20):
+        x = torch.rand(batch, 12, generator=g).to(device)
+        p = torch.rand(batch, 7, generator=g).to(device) * (torch.arange(7) > 0).to(
+            device
+        )
+        s = torch.rand(batch, 7, generator=g).to(device) < p
+        conn.source.x, conn.target.s_prob, conn.target.s = x, p, s
+        conn.compute(torch.zeros(batch, 12, dtype=torch.bool, device=device))
+        conn.update(learning=True, reward=given)
+
+        expected = p / (1.0 + torch.as_tensor(tc_c, device=device) * p)
+        expected[p == 0] = 0.0
+        post = s.float() - expected
+        trace = trace * (1 - 1.0 / tc_e) + x.unsqueeze(2) * post.unsqueeze(1)
+        w = w + (rates[0] * given * trace).sum(0)
+        assert torch.allclose(conn.pipeline[0].value, w, rtol=1e-6, atol=2e-7)
+    assert (w - start).abs().max() > 1e-3
+
+
+@pytest.fixture(params=["small", "large", "large, one thread"])
+def size(request, monkeypatch):
+    """Which way a dense step takes on a CPU: the one for large matrices or the other."""
+    n = torch.get_num_threads()
+    torch.set_num_threads(1 if "one" in request.param else 2)
+    least = float("inf") if request.param == "small" else 0
+    rule = MCC_learning.MCC_LearningRule
+    monkeypatch.setattr(rule, "_large_from", least, raising=False)
+    yield
+    torch.set_num_threads(n)
+
+
+@pytest.mark.parametrize("rates", ["numbers", "per weight"])
+@pytest.mark.parametrize(
+    "limits", ["numbers", "whole numbers", "per weight", "per target", "double"]
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+def test_mcc_weight_dependent_step_is_the_plain_formula(dtype, limits, rates, size):
+    """``MCC_learning.WeightDependentPostPre`` writes the three matrices of a large dense
+    connection into memory that it keeps. Here against the formula it had before, with new
+    matrices: the same bits, for one sample and for several, in turns.
+
+    Caught: one memory for both terms; the difference to a limit in double precision
+    rounded to the type of the weights; the sign of the term that raises a weight.
+    """
+    g = torch.Generator().manual_seed(4)
+    n_in, n_out = 30, 20
+    low, high = {
+        "numbers": (0.1, 0.7),
+        "whole numbers": (0, 1),
+        "per weight": [
+            torch.rand(n_in, n_out, generator=g) * 0.1 + x for x in (0, 0.8)
+        ],
+        "per target": [torch.rand(n_out, generator=g) * 0.1 + x for x in (0, 0.8)],
+        "double": [
+            torch.rand(n_in, n_out, generator=g, dtype=torch.float64) * 0.1 + x
+            for x in (0, 0.8)
+        ],
+    }[limits]
+    nu = [0.03, 0.05]
+    if rates == "per weight":
+        nu = [torch.rand(n_in, n_out, generator=g) * n for n in nu]
+    source, target = Input(n=n_in, traces=True), LIFNodes(n=n_out, traces=True)
+    w = (torch.rand(n_in, n_out, generator=g) * 0.4 + 0.2).to(dtype)
+    rule = dict(learning_rule=MCC_learning.WeightDependentPostPre, nu=nu)
+    weight = Weight("w", w.clone(), range=[low, high], value_dtype=dtype, **rule)
+    conn = MulticompartmentConnection(source, target, "cpu", [weight])
+    low, high = weight.range
+    start = w
+    for batch in (1, 1, 4, 4, 1, 3):
+        s_pre, x_pre = torch.rand(2, batch, n_in, generator=g)
+        s_post, x_post = torch.rand(2, batch, n_out, generator=g)
+        source.s, target.s, source.x, target.x = (
+            s_pre < 0.3,
+            s_post < 0.3,
+            x_pre,
+            x_post,
+        )
+        conn.update(learning=True)
+
+        s_pre, s_post = source.s.float(), target.s.float()
+        down, up = s_pre.t() @ x_post, x_pre.t() @ s_post
+        if rates == "numbers":
+            down, up = down * torch.tensor(nu[0]), up * torch.tensor(nu[1])
+        else:
+            down, up = down * nu[0], up * nu[1]
+        down, up = down * (w - low), up * (high - w)
+        w = w.clone().add_(up - down)
+        w = w.clamp_(low, high) if limits.endswith("numbers") else w
+        if not limits.endswith("numbers"):
+            w = w.clamp_(*(torch.as_tensor(x, dtype=dtype) for x in (low, high)))
+        assert torch.equal(weight.value, w)
+    assert (w - start).abs().max() > 0.05
+
+
+@pytest.mark.parametrize("mu", [1.0, 0.5, 2.0, 0.0])
+@pytest.mark.parametrize("rates", ["number", "per weight"])
+@pytest.mark.parametrize(
+    "limit", ["number", "whole number", "per weight", "per target", "double"]
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+def test_mcc_diehl_and_cook_step_is_the_plain_formula(dtype, limit, rates, mu, size):
+    """``MCC_learning.DiehlAndCook`` leaves out the weights of target neurons that did not
+    spike, or writes its matrices into memory that it keeps. Here against the formula it
+    had before: the same bits, for no, one, a few and many spikes, for one sample and for
+    several, in turns.
+
+    Caught: the limits or the rates of other target neurons; the sign of the room below the
+    limit; that room not cut at 0; the difference to a limit in double precision rounded to
+    the type of the weights.
+    """
+    g = torch.Generator().manual_seed(4)
+    n_in, n_out, x_tar = 30, 40, 0.2
+    high = {
+        "number": 0.7,
+        "whole number": 1,
+        "per weight": torch.rand(n_in, n_out, generator=g) * 0.1 + 0.8,
+        "per target": torch.rand(n_out, generator=g) * 0.1 + 0.8,
+        "double": torch.rand(n_in, n_out, generator=g, dtype=torch.float64) * 0.1 + 0.8,
+    }[limit]
+    nu = 0.05 if rates == "number" else torch.rand(n_in, n_out, generator=g) * 0.05
+    source, target = Input(n=n_in, traces=True), LIFNodes(n=n_out)
+    w = (torch.rand(n_in, n_out, generator=g) * 0.4 + 0.2).to(dtype)
+    rule = dict(learning_rule=MCC_learning.DiehlAndCook, nu=[0.0, nu])
+    weight = Weight("w", w.clone(), range=[0 * high, high], value_dtype=dtype, **rule)
+    conn = MulticompartmentConnection(source, target, "cpu", [weight])
+    # A weight above its limit, as it is before the clamp of the first step.
+    weight.value[:, ::3] += 0.5
+    w = weight.value.clone()
+    weight.learning_rule.x_tar, weight.learning_rule.mu = x_tar, mu
+    low, high = weight.range
+    start = w
+    for batch, spikes in (
+        *((1, 0), (1, 1), (1, 3), (1, 40), (1, 4), (1, 5), (1, 20)),
+        *((4, 0), (4, 1), (4, 10), (1, 2), (3, 40)),
+    ):
+        x_pre = torch.rand(batch, n_in, generator=g)
+        order = torch.rand(batch, n_out, generator=g).argsort(1)
+        source.x, target.s = x_pre, order < spikes
+        source.s = torch.zeros(batch, n_in, dtype=torch.bool)
+        conn.update(learning=True)
+
+        corr = (x_pre - x_tar).t() @ target.s.float()
+        factor = high - w
+        if mu != 1.0:
+            factor = factor.clamp(min=0.0) ** mu
+        eta = weight.learning_rule.nu[1]
+        w = w.clone().add_(eta * corr * factor).clamp_(low, high)
+        assert torch.equal(weight.value, w), (batch, spikes)
+    assert (w - start).abs().max() > 1e-3
+
+
+DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
+    ),
+]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("value", [5, -65.0, 0.1])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+@pytest.mark.parametrize("n", [7, 9216, 20001])
+def test_fill_is_masked_fill(n, dtype, value, device):
+    """``nodes._fill`` sets the reset voltage, the refractory counter and the trace with
+    ``torch.where`` on a GPU and for many neurons. Same bits as ``masked_fill_``, in place.
+
+    Caught: the value and the old numbers exchanged; the result left out of place.
+    """
+    g = torch.Generator().manual_seed(0)
+    x = torch.rand(3, n, generator=g).to(device, dtype)
+    x[0, :4] = torch.tensor([float("nan"), -0.0, float("inf"), -float("inf")])
+    where = (torch.rand(3, n, generator=g) < 0.1).to(device)
+    where[0, :4] = False
+    value, want = torch.tensor(value, device=device), x.clone()
+    want.masked_fill_(where, value)
+    place, whole = x.data_ptr(), {2: torch.int16, 4: torch.int32, 8: torch.int64}
+    nodes._fill(x, where, value)
+    assert x.data_ptr() == place and x.dtype == dtype
+    whole = whole[x.element_size()]
+    assert torch.equal(x.view(whole), want.view(whole))
+
+
+def test_fill_lets_gradients_through():
+    """Caught: ``torch.where(out=...)`` without the question for a gradient."""
+    x = torch.ones(1, 10000, requires_grad=True)
+    y = x * 2
+    where = torch.arange(10000)[None] < 10
+    nodes._fill(y, where, torch.tensor(3.0))
+    y.sum().backward()
+    assert torch.equal(x.grad, 2.0 * ~where)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize(
+    "size, kernel, geometry",
+    [
+        ((2, 30), 4, dict(stride=3)),
+        ((3, 17), 5, dict(padding=2, dilation=2)),
+        ((1, 6, 7, 8), 3, dict()),
+        ((2, 6, 7, 8), (3, 2, 1), dict(stride=(1, 2, 2), padding=(1, 0, 2))),
+        ((2, 7, 7, 7), 2, dict(dilation=(1, 2, 3), padding=1)),
+        # Here ``_unfold`` gives a view with gaps in memory, or one that overlaps.
+        ((1, 37), 1, dict(stride=2)),
+        ((2, 37), 1, dict(stride=2)),
+        ((1, 37), 1, dict(stride=3, dilation=2)),
+        ((1, 30), 4, dict(stride=1)),
+        ((1, 9, 5, 4), (3, 1, 1), dict(stride=(5, 1, 1), dilation=(3, 1, 1))),
+        ((1, 7, 7, 7), 1, dict(stride=2)),
+    ],
+)
+def test_convolution_reads_by_index_what_unfold_reads(
+    size, kernel, geometry, batch, device, monkeypatch
+):
+    """``Conv._columns`` in 1D and 3D: the same numbers in the same places in memory, so a
+    product with them has the same bits; and the choice between the two forms.
+
+    Caught: the channels left out of the places; the places of the input before padding;
+    the index for a large result with several threads; the index where ``_unfold`` gives a
+    view (a learned weight then changed in its last digits).
+    """
+    n = len(size) - 1
+    out = torch.nn.functional
+    out = {1: out.conv1d, 3: out.conv3d}[n](
+        torch.zeros(1, *size),
+        torch.zeros(
+            4, size[0], *((kernel,) * n if isinstance(kernel, int) else kernel)
+        ),
+        **geometry,
+    )
+    cls = {1: MCC_Conv1dConnection, 3: MCC_Conv3dConnection}[n]
+    layers = Input(shape=size), LIFNodes(shape=tuple(out.shape[1:]))
+    shape = cls(*layers, kernel_size=kernel, **geometry).topology
+    g = torch.Generator().manual_seed(0)
+    x = torch.rand(batch, *size, generator=g).to(device)
+    choose, by_index = Conv._by_index, {}
+    for yes in (False, True):
+        monkeypatch.setattr(Conv, "_by_index", staticmethod(lambda x, n, yes=yes: yes))
+        by_index[yes] = shape._columns(x)
+    assert torch.equal(by_index[True], by_index[False])
+    assert by_index[True].stride() == by_index[False].stride()
+    _, positions, reads = by_index[False].shape
+    packed = by_index[False].stride() == (positions * reads, reads, 1)
+    assert (shape._reads[1] is not None) == packed
+    assert packed == (size not in ((1, 37), (2, 37), (1, 30), (1, 9, 5, 4)))
+    assert "_reads" not in vars(pickle.loads(pickle.dumps(shape)))
+
+    if device == "cuda":
+        assert choose(x, 2**30)
+        return
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        assert choose(x, 2**17 - 1) and not choose(x, 2**17)
+        torch.set_num_threads(1)
+        assert choose(x, 2**30)
+    finally:
+        torch.set_num_threads(threads)
+
+
+@pytest.fixture
+def conv_1d():
+    """A 1D convolution that reads by index: 2 channels of 9 numbers, 3 filters."""
+    layers = Input(shape=(2, 9)), LIFNodes(shape=(3, 7))
+    return MCC_Conv1dConnection(*layers, kernel_size=3)
+
+
+def _corr_by_unfold(shape, x, post):
+    n = len(shape.kernel_size)
+    x = F.pad(x, [p for p in reversed(shape.padding) for _ in range(2)])
+    assert n != 2
+    out = torch.bmm(post.flatten(2), shape._unfold(x))
+    return out.view(-1, *shape.param_shape)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_index_of_a_convolution_follows_its_geometry(conv_1d, device):
+    """After a first use: another device, another dilation and padding, another source with
+    as many neurons, an input of a wrong size, and tensors without content.
+
+    Caught: the index kept whatever the device, the shape of the input or the geometry is.
+    """
+    shape, g = conv_1d.topology, torch.Generator().manual_seed(0)
+    x = torch.rand(2, 2, 9, generator=g).to(device)
+    post = torch.rand(2, 3, 7, generator=g).to(device)
+
+    def right():
+        return torch.equal(shape.corr(x, post), _corr_by_unfold(shape, x, post))
+
+    assert right() and shape._reads[1] is not None
+    with pytest.raises(RuntimeError, match="batch2 tensor to be"):
+        shape.corr(torch.rand(2, 2, 12, device=device), post)
+    assert right()
+    for other in ("cpu", device):
+        x, post = x.to(other), post.to(other)
+        assert right()
+    shape.dilation, whole, post = (2,), post, post[..., :5]
+    assert right()  # with an input of the same size as before
+    post = whole
+    shape.dilation, shape.padding = (2,), (1,)
+    assert right()
+    shape.dilation, shape.padding = (1,), (0,)
+    x = x.reshape(2, 3, 6)
+    shape.bind(Input(shape=(3, 6)), LIFNodes(shape=(3, 4)))
+    post = post[..., :4]
+    assert right()
+    conv_1d.to_empty(device=device)
+    assert right()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_columns_that_are_the_input_itself_stay_so(device):
+    """One channel and a kernel of 1 need no copy, and the product may round by where the
+    input lies in memory (seen on a CPU for inputs that do not start at a multiple of 64
+    bytes), so a copy by index is another result.
+
+    Caught: only the steps in memory compared, not whether there was a copy.
+    """
+    layers = Input(shape=(1, 37)), LIFNodes(shape=(25, 37))
+    shape = MCC_Conv1dConnection(*layers, kernel_size=1).topology
+    x = torch.rand(38, device=device)[1:].view(1, 1, 37)
+    for _ in range(3):
+        assert shape._columns(x).data_ptr() == x.data_ptr()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["conv", "local"])
+def test_a_gradient_takes_the_way_of_before(kind, conv_1d, device):
+    """The gradient of ``index_select`` adds in another order, which on a GPU also changes
+    from call to call, so an input with a gradient does not take it.
+
+    Caught: ``index_select`` for every input, in each of the two shapes.
+    """
+    g = torch.Generator().manual_seed(0)
+    if kind == "conv":
+        shape = conv_1d.topology
+        x, post = torch.rand(2, 2, 9, generator=g), torch.rand(2, 3, 7, generator=g)
+        x, post = x.to(device).requires_grad_(), post.to(device)
+        shape.corr(x.detach(), post)
+        out = shape._columns(x)
+    else:
+        size, target = (1, 12, 12, 12), LIFNodes(n=2 * 5**3)
+        shape = Local((4, 4, 4), (2, 2, 2), 2)
+        shape.bind(Input(shape=size), target)
+        x = torch.rand(8, *size, generator=g).to(device).requires_grad_()
+        out = shape._windows(x)
+    names, todo = set(), [out.grad_fn]
+    while todo:
+        fn = todo.pop()
+        names.add(type(fn).__name__)
+        todo += [f for f, _ in fn.next_functions if f is not None]
+    assert not any(name.startswith("IndexSelect") for name in names), names
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_fill_allows_and_refuses_what_masked_fill_does(device):
+    """Forward gradients, ``vmap``, whole numbers and a plain number work, and one value
+    for each neuron or a value too large for the type raises, for every size on every
+    device.
+
+    Caught: ``torch.where`` without the question for one number, for a tensor or for the
+    types, or without the way back to ``masked_fill_``.
+    """
+    for n in (10, 10000):
+        x = torch.rand(2, n, device=device)
+        where, five = x > 0.5, torch.tensor(5.0, device=device)
+        want = x.masked_fill(where, 5.0)
+
+        def filled(x):
+            x = x.clone()
+            nodes._fill(x, where[0], five)
+            return x
+
+        want = x.masked_fill(where[0], 5.0)
+        assert torch.equal(torch.func.vmap(filled)(x), want)
+        value, slope = torch.func.jvp(filled, (x,), (torch.ones_like(x),))
+        assert torch.equal(value, want)
+        assert torch.equal(slope, (~where[0]).float().expand(2, n))
+        whole = torch.zeros(2, n, dtype=torch.int32, device=device)
+        nodes._fill(whole, where, torch.tensor(5, device=device))
+        assert torch.equal(whole, 5 * where.int())
+        plain = x.clone()
+        nodes._fill(plain, where, 5.0)
+        assert torch.equal(plain, x.masked_fill(where, 5.0))
+        for y, big in ((x.half(), 10**5), (x.clone(), 1e300)):
+            dtype = torch.int64 if isinstance(big, int) else torch.float64
+            with pytest.raises(RuntimeError, match="without overflow"):
+                nodes._fill(y, where, torch.tensor(big, dtype=dtype, device=device))
+        for each in (torch.ones(n, device=device), torch.ones(1, device=device)):
+            with pytest.raises(RuntimeError, match="0-dimensional value"):
+                nodes._fill(x, where, each)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "case",
+    ["plain", "double", "sparse", "compressed", "turned", "wrong size", "number"],
+)
+def test_the_input_of_a_layer_is_zeros_plus_every_output(case, device):
+    """On a GPU ``Network._get_inputs`` takes the first output plus zero, where it added
+    that output to a tensor of zeros. The same bits, type and layout, and a tensor of its
+    own, whatever a connection returns.
+
+    Caught: the first output itself (its -0.0, and the memory of the connection); no
+    question for the type, the shape or the layout.
+    """
+    net, g = Network(dt=1.0, batch_size=3), torch.Generator().manual_seed(0)
+    net.add_layer(Input(shape=(4, 5)), "in")
+    net.add_layer(LIFNodes(shape=(6, 7)), "out")
+    net.to(device)
+    outs = [torch.rand(3, 6, 7, generator=g).to(device) - 0.5 for _ in range(2)]
+    outs[0][0, 0, :3] = torch.tensor([-0.0, float("nan"), float("inf")])
+    outs[0] = {
+        "plain": lambda x: x,
+        "double": lambda x: x.double() / 3,
+        "sparse": lambda x: x.to_sparse(),
+        "compressed": lambda x: (x + 1).to_sparse_csr(),
+        "turned": lambda x: x.transpose(1, 2).contiguous().transpose(1, 2),
+        "wrong size": lambda x: x[:1],
+        "number": lambda x: 0.5,
+    }[case](outs[0])
+    for used in (1, 2):
+        net.connections = {
+            ("in" if i == 0 else f"in{i}", "out"): SimpleNamespace(
+                source=net.layers["in"],
+                target=net.layers["out"],
+                compute=lambda s, i=i: outs[i],
+            )
+            for i in range(used)
+        }
+        want = torch.zeros(3, 6, 7, device=device)
+        for out in outs[:used]:
+            want += out
+        got = net._get_inputs()["out"]
+        assert got.dtype == want.dtype and got.stride() == want.stride()
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+        assert all(got is not out for out in outs)
+        if case != "number":
+            before = outs[0].to_dense().clone()
+            got.zero_()
+            assert torch.equal(outs[0].to_dense().nan_to_num(), before.nan_to_num())
+
+
+def test_stored_places_follow_the_value():
+    """``stored`` of a sparse weight is kept between calls. It is that of the value also
+    after an assignment, a copy into the value, a load, a copy of the network and a move.
+
+    Caught: kept as long as the number of stored weights is the same; kept for ever; the
+    index matrix not held, so that another one can take its address.
+    """
+
+    def right(f):
+        want = f.value._indices()[1:]
+        return all(torch.equal(a, b) for a, b in zip(f.stored, want, strict=True))
+
+    def matrix(seed):
+        # The same number of stored weights each time, in other places.
+        g = torch.Generator().manual_seed(seed)
+        w = torch.zeros(300)
+        w[torch.randperm(300, generator=g)[:40]] = 0.5
+        return w.view(20, 15)
+
+    def build(seed):
+        net = Network(dt=1.0)
+        net.add_layer(Input(n=20, traces=True), "in")
+        net.add_layer(LIFNodes(n=15, traces=True), "out")
+        rule = dict(learning_rule=MCC_learning.PostPre, nu=(1e-2, 1e-2))
+        f = Weight("w", matrix(seed), sparse=True, range=[0.0, 1.0], **rule)
+        layers = net.layers["in"], net.layers["out"]
+        net.add_connection(MulticompartmentConnection(*layers, "cpu", [f]), "in", "out")
+        return net, f
+
+    net, f = build(0)
+    assert right(f) and f.stored is f.stored
+    others = [matrix(seed)[None].to_sparse() for seed in range(1, 30)]
+    for other in others:  # memory that is given back is soon used again
+        f.value = None
+        f.value = other.clone()
+        assert right(f)
+    f.value.copy_(matrix(30)[None].to_sparse())
+    assert right(f)
+    other, g = build(31)
+    assert right(g)
+    other.load_state_dict(net.state_dict())
+    assert right(g) and torch.equal(g.value.to_dense(), f.value.to_dense())
+    twin = pickle.loads(pickle.dumps(net)).connections["in", "out"].pipeline[0]
+    assert twin._places is None and right(twin)
+    # Two index matrices with one start in memory and as many entries.
+    rows, size = torch.arange(80).view(2, 40).remainder(15), (1, 20, 15)
+    rows = torch.stack([torch.zeros_like(rows[0]), *rows])
+    for part in (rows[:, :20], rows[:, ::2]):
+        f.value = torch.sparse_coo_tensor(part, torch.ones(20), size)
+        assert f.value._indices().data_ptr() == rows.data_ptr() and right(f)
+    if torch.cuda.is_available():
+        net.to("cuda")
+        assert right(f) and f.stored[0].is_cuda
+        # Without entries both index matrices lie at the address 0.
+        empty = torch.zeros(1, 20, 15).to_sparse()
+        for device in ("cpu", "cuda"):
+            f.value = empty.to(device)
+            assert f.stored[0].device.type == device

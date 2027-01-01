@@ -14,6 +14,14 @@ from .encoders import (
     RepeatEncoder,
     SingleEncoder,
 )
+from .streams import (
+    BernoulliStream,
+    PoissonStream,
+    RankOrderStream,
+    RepeatStream,
+    SingleStream,
+    Stream,
+)
 
 __all__ = [
     "encodings",
@@ -34,4 +42,11 @@ __all__ = [
     "BernoulliEncoder",
     "PoissonEncoder",
     "RankOrderEncoder",
+    "streams",
+    "Stream",
+    "SingleStream",
+    "RepeatStream",
+    "BernoulliStream",
+    "PoissonStream",
+    "RankOrderStream",
 ]

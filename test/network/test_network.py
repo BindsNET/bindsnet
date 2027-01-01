@@ -1,8 +1,12 @@
+import inspect
 import os
 
 import pytest
+import torch
 
-from bindsnet.network import Network, load
+from bindsnet.conversion import nodes as conversion_nodes
+from bindsnet.conversion.nodes import PassThroughNodes
+from bindsnet.network import Network, load, nodes
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input, LIFNodes
 from bindsnet.network.topology import Connection
@@ -144,3 +148,96 @@ class TestNetwork:
         # Safe path refuses this file rather than mis-loading it.
         with pytest.raises(Exception):
             load(file_path, weights_only=True)
+
+
+@pytest.mark.parametrize("what", ["reset", "clamp", "unclamp"])
+@pytest.mark.parametrize("cls", [Input, PassThroughNodes])
+def test_the_callers_input_is_left_alone(cls, what):
+    """These layers use their input as their spikes, without a copy, and for ``Input`` it
+    is the caller's tensor. A reset, a clamp and an unclamp must not write into it.
+
+    Caught: ``reset_state_variables`` zeroing ``s`` in place (it erased the last step of
+    the caller's input); ``clamp`` and ``unclamp`` writing into ``s``.
+    """
+    net = Network(dt=1.0)
+    net.add_layer(cls(n=4), "in")
+    net.add_monitor(Monitor(net.layers["in"], ["s"], time=6), "in")
+    x = torch.rand(6, 1, 4, generator=torch.Generator().manual_seed(0)) < 0.5
+    before = x.clone()
+    mask = torch.tensor([True, False, False, False])
+    net.run(
+        inputs={"in": x}, time=6, **({} if what == "reset" else {what: {"in": mask}})
+    )
+    recorded = net.monitors["in"].get("s").clone()
+    if what == "reset":
+        net.layers["in"].reset_state_variables()
+        assert not net.layers["in"].s.any()
+    assert torch.equal(x, before)
+    # The layer itself still follows the clamp (PassThroughNodes never applied one).
+    if what != "reset" and cls is Input:
+        assert (recorded[:, 0, 0] == (what == "clamp")).all()
+        assert torch.equal(recorded[..., 1:], before[..., 1:])
+
+
+LAYERS = [
+    cls
+    for module in (nodes, conversion_nodes)
+    for _, cls in inspect.getmembers(module, inspect.isclass)
+    if issubclass(cls, nodes.Nodes)
+    and cls is not nodes.Nodes
+    and cls.__module__ == module.__name__
+]
+
+
+@pytest.mark.parametrize("cls", LAYERS)
+def test_no_layer_changes_its_input(cls):
+    """Input that goes straight to a layer, with no connection in between, is the
+    caller's own tensor. A run must not write into it.
+
+    Caught: no copy in ``Network.run`` (LIFNodes, BoostedLIFNodes, IzhikevichNodes and
+    McCullochPitts wrote into it).
+    """
+    net = Network(dt=1.0)
+    net.add_layer(cls(n=4), "a")
+    window = (net.layers["a"].res_window_size,) if cls is nodes.CSRMNodes else ()
+    x = 40 * torch.rand(12, 1, *window, 4, generator=torch.Generator().manual_seed(0))
+    before = x.clone()
+    net.add_monitor(Monitor(net.layers["a"], ["s"], time=12), "a")
+    net.run(inputs={"a": x}, time=12)
+    assert net.monitors["a"].get("s").any()  # refractory and recurrent code has run
+    assert torch.equal(x, before)
+    if hasattr(net.layers["a"], "v"):
+        net.run(inputs={"a": x}, time=12, injects_v={"a": torch.ones(4)})
+        assert torch.equal(x, before)
+
+
+@pytest.mark.parametrize("shared", ["two layers", "every step"])
+@pytest.mark.parametrize(
+    "cls", [nodes.LIFNodes, nodes.BoostedLIFNodes, nodes.IzhikevichNodes]
+)
+def test_one_input_tensor_used_twice_in_a_run(cls, shared):
+    """One tensor given to two layers, or one frame expanded over all steps, gives the
+    spikes that separate copies give.
+
+    Caught: no copy in ``Network.run`` (the first use changed the input of the next).
+    """
+    g = torch.Generator().manual_seed(0)
+    if shared == "two layers":
+        x = 40 * torch.rand(30, 1, 6, generator=g)
+        given, separate = {"a": x, "b": x}, {"a": x.clone(), "b": x.clone()}
+    else:
+        frame = 40 * torch.rand(1, 6, generator=g)
+        given = {"a": frame.expand(30, 1, 6)}
+        separate = {"a": given["a"].contiguous().clone()}
+    spikes = []
+    for inputs in (given, separate):
+        torch.manual_seed(0)  # Izhikevich draws its parameters
+        net = Network(dt=1.0)
+        for name in inputs:
+            net.add_layer(cls(n=6), name)
+            if name == "b" and cls is not nodes.IzhikevichNodes:
+                net.layers["b"].refrac.zero_()  # not refractory when "a" is
+            net.add_monitor(Monitor(net.layers[name], ["s"], time=30), name)
+        net.run(inputs=inputs, time=30)
+        spikes.append(torch.stack([m.get("s") for m in net.monitors.values()]))
+    assert spikes[0].any() and torch.equal(*spikes)

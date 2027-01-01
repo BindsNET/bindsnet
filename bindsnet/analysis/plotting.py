@@ -192,7 +192,7 @@ def plot_weights(
     """
     Plot a connection weight matrix.
 
-    :param weights: Weight matrix of ``Connection`` object.
+    :param weights: Weight matrix of a connection, ``connection.w``.
     :param wmin: Minimum allowed weight value.
     :param wmax: Maximum allowed weight value.
     :param im: Used for re-drawing the weights plot.
@@ -272,9 +272,9 @@ def plot_conv2d_weights(
 ) -> AxesImage:
     # language=rst
     """
-    Plot a connection weight matrix of a Conv2dConnection.
+    Plot the weights of a two-dimensional convolution.
 
-    :param weights: Weight matrix of Conv2dConnection object.
+    :param weights: The ``w`` of an ``MCC_Conv2dConnection`` (or ``Conv2dConnection``).
     :param wmin: Minimum allowed weight value.
     :param wmax: Maximum allowed weight value.
     :param im: Used for re-drawing the weights plot.
@@ -336,15 +336,16 @@ def plot_locally_connected_weights(
 ) -> AxesImage:
     # language=rst
     """
-    Plot a connection weight matrix of a :code:`Connection` with `locally connected
+    Plot the weights of a dense connection with `locally connected
     structure <http://yann.lecun.com/exdb/publis/pdf/gregor-nips-11.pdf>`_.
 
-    :param weights: Weight matrix of Conv2dConnection object.
+    :param weights: The ``w`` of an ``MCC_LocalConnection`` (or ``LocalConnection``).
     :param n_filters: No. of convolution kernels in use.
     :param kernel_size: Side length(s) of 2D convolution kernels.
     :param conv_size: Side length(s) of 2D convolution population.
     :param locations: Indices of input receptive fields for convolution population
-        neurons.
+        neurons: ``connection.topology.locations`` (``connection.locations`` on a
+        ``LocalConnection``).
     :param input_sqrt: Side length(s) of 2D input data.
     :param wmin: Minimum allowed weight value.
     :param wmax: Maximum allowed weight value.
@@ -414,9 +415,11 @@ def plot_local_connection_2d_weights(
 ) -> AxesImage:
     # language=rst
     """
-    Plot a connection weight matrix of a :code:`Connection` with `locally connected
+    Plot the weights of a dense connection with `locally connected
     structure <http://yann.lecun.com/exdb/publis/pdf/gregor-nips-11.pdf>`_.
-    :param lc: An object of the class LocalConnection2D
+
+    :param lc: A ``LocalConnection2D``, or the connection that ``MCC_LocalConnection2D``
+        returns.
     :param input_channel: The input channel to plot its corresponding weights, default is the first channel
     :param output_channel: If not None, will only plot the weights corresponding to this output channel (filter)
     :param lines: Indicates whether or not draw horizontal and vertical lines separating input regions.
@@ -425,26 +428,23 @@ def plot_local_connection_2d_weights(
     :return: ``ims, axes``: Used for re-drawing the plots.
     """
 
-    n_sqrt = int(np.ceil(np.sqrt(lc.n_filters)))
-    sel_slice = lc.w.view(
-        lc.in_channels,
-        lc.n_filters,
-        lc.conv_size[0],
-        lc.conv_size[1],
-        lc.kernel_size[0],
-        lc.kernel_size[1],
-    ).cpu()
+    # The sizes are attributes of the older class, or of the shape of the new one.
+    sizes = getattr(lc, "topology", lc)
+    n_filters, kernel_size = sizes.n_filters, sizes.kernel_size
+    conv_size = sizes.conv_size
+    n_sqrt = int(np.ceil(np.sqrt(n_filters)))
+    sel_slice = lc.w.view(sizes.in_channels, n_filters, *conv_size, *kernel_size).cpu()
     input_size = _pair(int(np.sqrt(lc.source.n)))
     if output_channel is None:
         sel_slice = sel_slice[input_channel, ...]
         reshaped = reshape_local_connection_2d_weights(
-            sel_slice, lc.n_filters, lc.kernel_size, lc.conv_size, input_size
+            sel_slice, n_filters, kernel_size, conv_size, input_size
         )
     else:
         sel_slice = sel_slice[input_channel, output_channel, ...]
         sel_slice = sel_slice.unsqueeze(0)
         reshaped = reshape_local_connection_2d_weights(
-            sel_slice, 1, lc.kernel_size, lc.conv_size, input_size
+            sel_slice, 1, kernel_size, conv_size, input_size
         )
     if im == None:
         fig, ax = plt.subplots(figsize=figsize)
@@ -457,16 +457,16 @@ def plot_local_connection_2d_weights(
 
         if lines and output_channel is None:
             for i in range(
-                n_sqrt * lc.kernel_size[0],
-                n_sqrt * lc.conv_size[0] * lc.kernel_size[0],
-                n_sqrt * lc.kernel_size[0],
+                n_sqrt * kernel_size[0],
+                n_sqrt * conv_size[0] * kernel_size[0],
+                n_sqrt * kernel_size[0],
             ):
                 ax.axhline(i - 0.5, color=color, linestyle="--")
 
             for i in range(
-                n_sqrt * lc.kernel_size[1],
-                n_sqrt * lc.conv_size[1] * lc.kernel_size[1],
-                n_sqrt * lc.kernel_size[1],
+                n_sqrt * kernel_size[1],
+                n_sqrt * conv_size[1] * kernel_size[1],
+                n_sqrt * kernel_size[1],
             ):
                 ax.axvline(i - 0.5, color=color, linestyle="--")
 

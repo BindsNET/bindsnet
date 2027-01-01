@@ -18,7 +18,7 @@ from bindsnet.network.nodes import (
     LIFNodes,
     Nodes,
 )
-from bindsnet.network.topology import Connection
+from bindsnet.network.topology import MCC_Connection
 from bindsnet.pipeline import EnvironmentPipeline
 from bindsnet.pipeline.action import *
 
@@ -73,13 +73,13 @@ layers = {"X": inpt, "M": middle, "R": readout}
 
 # Set the connections between layers with the values set by the ANN
 # Input -> hidden.
-inpt_middle = Connection(
+inpt_middle = MCC_Connection(
     source=layers["X"],
     target=layers["M"],
     w=torch.transpose(dqn_network.fc1.weight, 0, 1) * layer1scale,
 )
 # hidden -> readout.
-middle_out = Connection(
+middle_out = MCC_Connection(
     source=layers["M"],
     target=layers["R"],
     w=torch.transpose(dqn_network.fc2.weight, 0, 1) * layer2scale,

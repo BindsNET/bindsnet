@@ -55,7 +55,12 @@ for b in (1, 16):
     net = DiehlAndCook2015(
         n_inpt=784, n_neurons=400, batch_size=b, inpt_shape=(1, 28, 28), device=dev
     )
-    inp = poisson(torch.rand(b, 1, 28, 28) * 128, time=T, spike_dtype=torch.uint8)
+    inp = poisson(
+        torch.rand(b, 1, 28, 28) * 128,
+        time=T,
+        spike_dtype=torch.uint8,
+        true_poisson=False,
+    )
     rows.append((f"DiehlAndCook2015 784->400 batch={b}",) + timeit(net, {"X": inp}))
 
 for b in (1, 16):
@@ -76,7 +81,9 @@ for b in (1, 16):
         "in",
         "out",
     )
-    inp = poisson(torch.rand(b, 784) * 128, time=T, spike_dtype=torch.uint8)
+    inp = poisson(
+        torch.rand(b, 784) * 128, time=T, spike_dtype=torch.uint8, true_poisson=False
+    )
     rows.append((f"Connection+PostPre 784->1000 batch={b}",) + timeit(net, {"in": inp}))
 
 torch.manual_seed(0)
@@ -98,7 +105,9 @@ net.add_connection(
     "in",
     "out",
 )
-inp = poisson(torch.rand(1, 1, 28, 28) * 128, time=T, spike_dtype=torch.uint8)
+inp = poisson(
+    torch.rand(1, 1, 28, 28) * 128, time=T, spike_dtype=torch.uint8, true_poisson=False
+)
 rows.append(("LocalConnection2D+PostPre 28x28 k8 s4 f16",) + timeit(net, {"in": inp}))
 
 torch.manual_seed(0)
@@ -112,7 +121,9 @@ net.add_connection(
     "in",
     "out",
 )
-inp = poisson(torch.rand(1, 784) * 128, time=T, spike_dtype=torch.uint8)
+inp = poisson(
+    torch.rand(1, 784) * 128, time=T, spike_dtype=torch.uint8, true_poisson=False
+)
 rows.append(("Connection+MSTDP 784->500",) + timeit(net, {"in": inp}, reward=1.0))
 
 print(f"device={dev}  timesteps={T}  reps={args.reps}")

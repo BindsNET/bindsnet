@@ -7,6 +7,8 @@ BindsNET is a spiking neural network simulation library geared towards the devel
 This package is used as part of ongoing research on applying SNNs, machine learning (ML) and reinforcement learning (RL) problems in the [Biologically Inspired Neural & Dynamical Systems (BINDS) lab](http://binds.cs.umass.edu/) and the Allen Discovery Center at Tufts University.
 
 
+New code builds connections with the functions `MCC_Connection`, `MCC_Conv2dConnection` and the others in `bindsnet.network.topology`, with the learning rules of `bindsnet.learning.MCC_learning`; the [user guide](https://bindsnet-docs.readthedocs.io) shows how, and how to change code that uses the older classes such as `Connection`, which are deprecated and will be removed in 0.5.0.
+
 Check out the [BindsNET examples](https://github.com/BindsNET/bindsnet/tree/master/examples) for a collection of experiments, functions for the analysis of results, plots of experiment outcomes, and more. Documentation for the package can be found [here](https://bindsnet-docs.readthedocs.io).
 
 [![PyPI](https://img.shields.io/pypi/v/bindsnet.svg?cacheSeconds=3600)](https://pypi.org/project/bindsnet/)
@@ -177,10 +179,11 @@ The concept DOI below always resolves to the latest version:
 
 > BindsNET contributors. *BindsNET*. Zenodo. https://doi.org/10.5281/zenodo.20695115
 
-(For the exact release used, cite its version DOI; e.g. v0.3.4 is
-[10.5281/zenodo.20695116](https://doi.org/10.5281/zenodo.20695116). That archive is the
-GitHub tag `0.3.4`; the PyPI package `bindsnet==0.3.4` was built later and also
-contains the changes listed in `CHANGELOG.md` under 0.3.4 (PyPI).) A machine-readable
+(For the exact release used, cite its version DOI; e.g. v0.3.5 is
+[10.5281/zenodo.23783558](https://doi.org/10.5281/zenodo.23783558). The archive of v0.3.4,
+[10.5281/zenodo.20695116](https://doi.org/10.5281/zenodo.20695116), is the GitHub tag
+`0.3.4`; the PyPI package `bindsnet==0.3.4` was built later and also contains the changes
+listed in `CHANGELOG.md` under 0.3.4 (PyPI).) A machine-readable
 citation is provided in [`CITATION.cff`](https://github.com/BindsNET/bindsnet/blob/master/CITATION.cff).
 
 ## Contributors

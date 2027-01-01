@@ -24,6 +24,7 @@ import bindsnet.learning.reward as reward
 import bindsnet.models as models
 import bindsnet.network.monitors as monitors
 import bindsnet.network.nodes as nodes
+import bindsnet.network.shapes as shapes
 import bindsnet.network.topology as topology
 import bindsnet.network.topology_features as tf
 from bindsnet.network import Network
@@ -53,6 +54,12 @@ CONNECTION_CLASSES = {
 RULE_CLASSES = _public_classes(learning, learning.LearningRule)
 MCC_RULE_CLASSES = _public_classes(mcc_learning, mcc_learning.MCC_LearningRule)
 MODEL_CLASSES = _public_classes(models, Network)
+SHAPE_CLASSES = _public_classes(shapes, shapes.Topology)
+MCC_FUNCTIONS = {
+    name: f
+    for name, f in inspect.getmembers(topology, inspect.isfunction)
+    if name.startswith("MCC_")
+}
 
 
 def _spikes(shape, batch=BATCH, seed=0):
@@ -179,7 +186,9 @@ def _build(conn_name, rule=None, batch=BATCH, spec=None, **extra):
     src_shape, tgt_shape, kwargs = spec
     kwargs = {**kwargs, **extra}
     cls = CONNECTION_CLASSES[conn_name]
-    additive = rule is learning.Rmax
+    additive = "Rmax" in (
+        getattr(r, "__name__", "") for r in (rule, extra.get("learning_rule"))
+    )
     src = nodes.Input(shape=src_shape, traces=True, traces_additive=additive)
     if additive:  # Rmax needs stochastic SRM0 targets (Vasilaki et al. 2009).
         tgt = nodes.SRM0Nodes(shape=tgt_shape, traces=True, traces_additive=True)
@@ -293,7 +302,7 @@ def test_rule_on_connection(rule_name, conn_name):
 def test_mcc_rule_on_multicompartment_connection(rule_name):
     """Each MCC rule runs on a MulticompartmentConnection Weight and moves it.
 
-    Caught: both ``addmm_`` updates removed from ``MCC_learning.Hebbian._connection_update``.
+    Caught: both ``self.add`` lines removed from ``MCC_learning.Hebbian.update``.
     """
     rule = MCC_RULE_CLASSES[rule_name]
     batch = BATCH
@@ -310,6 +319,88 @@ def test_mcc_rule_on_multicompartment_connection(rule_name):
         assert torch.equal(w1, w0)
     else:
         assert not torch.equal(w1, w0), "weights did not change"
+
+
+# --------------------------------------------------------------------------- #
+# Shapes of a MulticompartmentConnection, through the MCC_ functions          #
+# --------------------------------------------------------------------------- #
+
+# function -> (its shape class, source shape, target shape, keyword arguments).
+MCC_SPECS = {
+    "MCC_Connection": ("Dense", (20,), (10,), {}),
+    "MCC_SparseConnection": ("Dense", (20,), (10,), {}),
+    "MCC_MeanFieldConnection": ("Mean", (20,), (10,), {}),
+    "MCC_Conv1dConnection": ("Conv", (2, 12), (3, 10), {"kernel_size": 3}),
+    "MCC_Conv2dConnection": ("Conv", (2, 8, 8), (3, 6, 6), {"kernel_size": 3}),
+    "MCC_Conv3dConnection": ("Conv", (1, 6, 6, 6), (2, 4, 4, 4), {"kernel_size": 3}),
+    "MCC_LocalConnection": ("Dense", *CONNECTION_SPECS["LocalConnection"]),
+    "MCC_LocalConnection1D": ("Local", *CONNECTION_SPECS["LocalConnection1D"]),
+    "MCC_LocalConnection2D": ("Local", *CONNECTION_SPECS["LocalConnection2D"]),
+    "MCC_LocalConnection3D": ("Local", *CONNECTION_SPECS["LocalConnection3D"]),
+    "MCC_MaxPool1dConnection": (
+        "MaxPool",
+        (2, 8),
+        (2, 4),
+        {"kernel_size": 2, "stride": 2},
+    ),
+    "MCC_MaxPool2dConnection": ("MaxPool", (2, 8, 8), (2, 7, 7), {"kernel_size": 2}),
+    "MCC_MaxPool3dConnection": (
+        "MaxPool",
+        (2, 4, 4, 4),
+        (2, 3, 3, 3),
+        {"kernel_size": 2},
+    ),
+}
+
+
+def test_every_shape_and_mcc_function_has_a_spec():
+    """A new shape class or ``MCC_`` function must get an entry in MCC_SPECS.
+
+    Caught: deleting the ``"MCC_MeanFieldConnection"`` entry from MCC_SPECS.
+    """
+    assert set(MCC_FUNCTIONS) == set(MCC_SPECS)
+    assert set(SHAPE_CLASSES) == {spec[0] for spec in MCC_SPECS.values()}
+
+
+@pytest.mark.parametrize("name", sorted(MCC_SPECS))
+@pytest.mark.parametrize("rule_name", sorted(MCC_RULE_CLASSES))
+def test_mcc_rule_on_every_shape(rule_name, name):
+    """Each multicompartment rule runs on each shape and moves its weights, or the shape
+    refuses it when the connection is built. The max-pool functions do not take a rule.
+
+    Caught: ``learns = False`` removed from ``Mean``; the ``w.add_`` of the sparse branch
+    removed from ``Dense.add_corr_``; ``**kwargs`` accepted by ``MCC_MaxPool2dConnection``.
+    """
+    shape_name, src_shape, tgt_shape, kwargs = MCC_SPECS[name]
+    torch.manual_seed(0)
+    net = Network(dt=1.0, batch_size=BATCH)
+    rule = MCC_RULE_CLASSES[rule_name]
+    srm0 = rule_name == "Rmax"
+    src = nodes.Input(shape=src_shape, traces=True, traces_additive=srm0)
+    if srm0:
+        tgt = nodes.SRM0Nodes(shape=tgt_shape, traces=True, traces_additive=True)
+    else:
+        tgt = nodes.LIFNodes(shape=tgt_shape, traces=True, thresh=-60.0)
+    net.add_layer(src, name="in")
+    net.add_layer(tgt, name="out")
+    if shape_name == "MaxPool":
+        with pytest.raises(TypeError, match="unexpected keyword argument"):
+            MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
+        return
+    kwargs = {"nu": (1e-2, 1e-2), "wmin": 0.0, "wmax": 1.0, **kwargs}
+    if rule_name != "NoOp" and not SHAPE_CLASSES[shape_name].learns:
+        with pytest.raises(ValueError, match="no learning rule works"):
+            MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
+        return
+    conn = MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
+    assert type(conn.topology) is SHAPE_CLASSES[shape_name]
+    net.add_connection(conn, source="in", target="out")
+    w0 = _weights(conn).clone()
+    net.run(inputs={"in": _spikes(src_shape)}, time=STEPS, reward=1.0)
+    _check_layers(net)
+    w1 = _weights(conn)
+    assert w1.shape == w0.shape and torch.isfinite(w1).all()
+    assert torch.equal(w1, w0) == (rule_name == "NoOp")
 
 
 # --------------------------------------------------------------------------- #
@@ -903,9 +994,9 @@ def test_fixed_bug_stays_fixed(bug_id):
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("rule", ["default", "DiehlAndCook"])
 def test_sparse_dc2015_learns_like_dense(rule, batch):
-    """Sparse weights hold one copy per sample, and every copy gets the batch's
-    shared update, so sparse and dense DiehlAndCook2015 learn the same weights (no
-    normalisation; with it, sparse sums in another order).
+    """Sparse weights are stored once and get the batch's shared update, so sparse and
+    dense DiehlAndCook2015 learn the same weights (no normalisation; with it, sparse
+    sums in another order).
 
     Caught: dropping the in-place copy_ in MCC_LearningRule.update (the sparse
     clamp) leaves the sparse weights at their initial values; per-sample sparse
@@ -923,14 +1014,11 @@ def test_sparse_dc2015_learns_like_dense(rule, batch):
         w = _weights(net.connections[("X", "Ae")])
         w = w.to_dense() if w.is_sparse else w
         learned.append(w.reshape(-1, 16, 8))
-    dense, copies = learned[0][0], learned[1]
-    assert copies.shape[0] == batch
-    for copy in copies:
-        assert torch.allclose(
-            copy, dense, rtol=1e-6, atol=1e-7
-        )  # batch summation order
+    dense, sparse = learned
+    assert sparse.shape == dense.shape == (1, 16, 8)  # one copy, whatever the batch
+    assert torch.allclose(sparse, dense, rtol=1e-6, atol=1e-7)  # batch summation order
     if batch == 1:
-        assert torch.equal(copies[0], dense)
+        assert torch.equal(sparse, dense)
 
 
 def test_mean_field_feature_keeps_samples_apart():

@@ -1,20 +1,33 @@
 # Learning rules and their sources
 
-Every weight-changing rule in `bindsnet.learning` is validated step by step against
+The learning rules are in `bindsnet.learning.MCC_learning`. They work on a
+`MulticompartmentConnection`, which the functions `MCC_Connection`, `MCC_Conv2dConnection`
+and the others in `bindsnet.network.topology` return. The older connection classes have rules
+of the same names in `bindsnet.learning`; both are deprecated and will be removed in 0.5.0. See
+"Moving from the older connection classes" in the
+[user guide](../../docs/source/guide/guide_moving.rst).
+
+Every weight-changing rule is validated step by step against
 the equations of the paper it implements. The equations are written out with their
 numbers in [`docs/source/models_spec.rst`](../../docs/source/models_spec.rst)
 ("Learning rules") and pinned by the tests in the last column, which drive the rule
 with the spike trains the network actually produces and compare the weights on every
 step against a from-scratch transcription of the paper.
 
-| Rule (`bindsnet.learning`) | Multicompartment twin (`bindsnet.learning.MCC_learning`) | Paper | Test |
+| Rule (`bindsnet.learning.MCC_learning`) | For the older classes (`bindsnet.learning`) | Paper | Test |
 |---|---|---|---|
 | `PostPre` | `PostPre` | Morrison, Diesmann & Gerstner (2008), *Biol. Cybern.* 98:459, eqs. 11-14: additive pair STDP with traces | `test/network/test_learning_rule_specs.py` |
-| `WeightDependentPostPre` | - | same, soft-bounded: F+ = nu_post (w_max - w), F- = nu_pre (w - w_min) | same |
+| `WeightDependentPostPre` | `WeightDependentPostPre` | same, soft-bounded: F+ = nu_post (w_max - w), F- = nu_pre (w - w_min) | same |
 | `Hebbian` | `Hebbian` | BindsNET's own definition: both trace terms potentiate | same |
 | `DiehlAndCook` | `DiehlAndCook` | Diehl & Cook (2015), *Front. Comput. Neurosci.* 9:99, Sect. 2.3: post-spike-only rule dw = eta (x_pre - x_tar)(w_max - w)^mu | same |
 | `MSTDP`, `MSTDPET` | `MSTDP`, `MSTDPET` | Florian (2007), *Neural Comput.* 19:1468, eqs. 3.9-3.12 and 2.7-2.8 | `test/network/test_mstdp_florian.py` |
-| `Rmax` | - | Vasilaki et al. (2009), *PLoS Comput. Biol.* 5:e1000586, eqs. 7, 8, 13 | `test/network/test_learning_rule_specs.py` |
+| `Rmax` | `Rmax` | Vasilaki et al. (2009), *PLoS Comput. Biol.* 5:e1000586, eqs. 7, 8, 13 | `test/network/test_learning_rule_specs.py` |
+
+The rules of `MCC_learning` are compared step by step, on every connection shape, with a
+loop over all synapses in double precision (`test/network/shape_reference.py`):
+`test_shape_dense.py`, `test_shape_conv.py` and `test_shape_local.py`,
+`test_rule_weight_dependent.py`, `test_rule_rmax.py`, and `test_learning_rates.py` for one
+rate per weight.
 
 ## Things that are easy to get wrong
 
@@ -25,38 +38,84 @@ step against a from-scratch transcription of the paper.
 - **`PostPre` is not the Diehl & Cook rule.** `PostPre` is standard pair STDP: pre
   spikes depress by the post trace, post spikes potentiate by the pre trace. The
   `DiehlAndCook2015` model uses it by default because that is what the published
-  BindsNET replication used. The paper's own rule is `DiehlAndCook` (below).
+  BindsNET replication used. The paper's main rule is `DiehlAndCook` (below). `PostPre`
+  comes close to another rule the paper tests (eqs. 5 and 6), without its weight
+  dependence and target trace.
 - **`Rmax` `tc_c`.** `tc_c = 0` is the strict policy-gradient rule; `tc_c = inf` is
   naive Hebbian (Vasilaki et al. eq. 8).
+- **`Rmax` needs `tc_trace` of the source equal to `tc_decay` of the target.** The paper
+  uses one kernel for the voltage and for the learning rule. The defaults are 20 for the
+  trace and 10 for the voltage of `SRM0Nodes`; in a test network this made the weight
+  changes 1.5 to 1.9 times as large. This holds for the old rule and the new one; only
+  `MCC_learning.Rmax` warns of it, when the rule is built.
+- **The two `Rmax` rules read the source trace at different times.** `Network.run` delivers
+  a spike to the next layer one step after it was fired. `MCC_learning.Rmax` reads the
+  trace of the spikes that were delivered, so with equal time constants its changes are
+  those of the paper's equation. The old `Rmax` reads the trace that already holds this
+  step's spikes. Its changes correlated with the paper's by 0.94 to 0.997 at `dt = 1`, and
+  by 0.993 to 0.999 at `dt = 0.1`. With `one_step=True` and the source layer added before
+  the target, a spike is delivered at once, and the two rules are equal.
 - **Traces.** `traces_additive=False` (default) resets the trace to `trace_scale` on
   each spike (Morrison's saturating trace with A = 1); `traces_additive=True` adds
   `trace_scale` per spike (the accumulating trace, which is what Diehl & Cook use).
 - **Clamped spikes count.** Spikes forced with `network.run(clamp=...)` enter the
   spike trace and the learning rules like any other spike; `unclamp` removes a
   spike before the trace sees it.
+- **Bounds hold after a learning step.** `norm` and `weight_decay` do not look at them:
+  the normalization that ends a run may leave weights outside `wmin`/`wmax` until the
+  next learning step, and without a learning rule a weight decays below `wmin`.
 - **No `dt` factor in pair STDP.** `PostPre`, `WeightDependentPostPre`, `Hebbian`
   and `DiehlAndCook` are per-spike increments; the same spike pair changes the
   weight by the same amount at any simulation step. (`MSTDPET` does carry the
   paper's `dt` factor, eq. 2.7.)
 
-- **Reward-rule traces are cleared by a reset but not saved.** Since 0.3.5,
+- **The two `MSTDP` rules differ in the last digits.** `MCC_learning.MSTDP` computes
+  the formula of `MSTDP` in other steps, so its weights are rounded differently. For
+  weights between 0 and 1, the largest error of either rule is about 5e-6 after 10,000
+  steps. In a long run a spike can then move, and from there the two runs part. In test
+  runs of up to 100,000 steps on random input this did not happen before step 3,036
+  with one sample, 212 with 16 and 64 with 64. `MSTDP` parts from a double-precision
+  run in the same way, so neither rule is the exact one. In those runs the rounding
+  error of `MCC_learning.MSTDP` was at most 1.15 times that of `MSTDP` (medians over 20
+  seeds); `test/network/test_perf_equivalence.py` keeps it below 1.2 times. There are
+  two exceptions, both on a CPU. With fewer than about 16 target neurons and more than
+  one sample it is larger: 1.2 times for 4 samples, 1.8 for 16 and 3.5 for 64 (10 target
+  neurons, mean of 5 seeds; 1.6e-6 instead of 4.5e-7 after 1,000 steps). With
+  `MKL_CBWR=COMPATIBLE`, a setting for equal results on all x86 processors, it was up to
+  5 times larger at batch 64. Do not expect equal
+  spikes from the two in a long run; compare averages over seeds.
+- **`enforce_polarity` gives each source neuron one sign.** It keeps every source neuron
+  excitatory or inhibitory (Dale's principle). The sign is that of the sum of the
+  neuron's starting weights; a sum of 0 counts as excitatory. Starting weights of the
+  other sign become 0, and no weight crosses 0 while learning. On a convolution the sign
+  is per input channel. With random weights of both signs, each neuron therefore loses
+  the weights on its smaller side. A bool tensor in place of `True` (`True` for
+  excitatory) sets the signs by hand. (Multicompartment features only.)
+- **Learning on a sparse weight changes only stored weights.** On a
+  `MulticompartmentConnection`, a synapse that is missing at the start stays missing.
+  The old `SparseConnection` fills in missing synapses while it learns.
+- **Reward-rule traces are cleared by a reset; the old rules do not save them.** Since 0.3.5,
   `reset_state_variables()` clears the state `MSTDP` (`p_plus`, `p_minus`,
   `eligibility`), `MSTDPET` (the same plus `eligibility_trace`) and `Rmax`
   (`eligibility_trace`) carry across time steps, so a trial after a reset equals a
-  fresh network (`test/regression/test_invariants.py`). These tensors are still not
-  in `state_dict()`: a network reloaded in the middle of a trial restarts them from
-  zero. The CSRM spike windows (`Connection.s_w`, `MulticompartmentConnection.out_w`)
+  fresh network (`test/regression/test_invariants.py`). On the old connections these
+  tensors are not in `state_dict()`: a network reloaded in the middle of a trial restarts
+  them from zero. The rules of a `MulticompartmentConnection` save them, so such a
+  network continues exactly (`test/network/test_shape_dense.py`). The CSRM spike windows (`Connection.s_w`, `MulticompartmentConnection.out_w`)
   and `MulticompartmentConnection` feature values (for example `DiehlAndCook2015`'s
   weights) are saved since 0.3.5.
 
 ## Using the Diehl & Cook (2015) rule
 
 ```python
-from bindsnet.learning import DiehlAndCook
-from bindsnet.network.topology import Connection
+from bindsnet.learning.MCC_learning import DiehlAndCook
+from bindsnet.network.nodes import DiehlAndCookNodes, Input
+from bindsnet.network.topology import MCC_Connection
 
-conn = Connection(source, target, nu=(0.0, 1e-2), update_rule=DiehlAndCook,
-                  wmin=0.0, wmax=1.0, x_tar=0.4, mu=1.0)
+source = Input(n=784, traces=True, traces_additive=True)
+target = DiehlAndCookNodes(n=100, traces=True)
+conn = MCC_Connection(source, target, nu=(0.0, 1e-2), update_rule=DiehlAndCook,
+                      wmin=0.0, wmax=1.0, x_tar=0.4, mu=1.0)
 ```
 
 `source` must record traces; use `traces_additive=True` on the source layer for the
@@ -81,3 +140,93 @@ unchanged.
 
 For any multicompartment `Weight` feature, extra keyword arguments (`x_tar`, `mu`,
 `tc_plus`, ...) are forwarded to its learning rule.
+
+## Learning rates: one per weight, and changing them during training
+
+These work for every rule on a `MulticompartmentConnection`. `nu` is one number or a
+pair `(pre, post)`, and each of the two may be a tensor with one rate per weight. Use 1
+for a dimension that shares its rates: on a dense connection `[source, target]`,
+`[source, 1]` or `[1, target]`. Rates are tied to the weights, not to the neurons: on a
+convolution they have the form of the kernels.
+
+```python
+import torch
+
+from bindsnet.learning.MCC_learning import PostPre
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology_features import Weight
+
+source = Input(n=100, traces=True)
+target = LIFNodes(n=10, traces=True)
+w = torch.rand(source.n, target.n)
+nu = (1e-4, torch.linspace(0, 1e-2, target.n).view(1, -1))  # one post rate per target
+weight = Weight("w", w, range=[0, 1], learning_rule=PostPre, nu=nu)
+```
+
+`scale_learning_rates` multiplies the rates, from the next learning step on. To lower them
+a little after every sample:
+
+```python
+for sample in samples:
+    network.run({"X": sample}, time=250)
+    network.reset_state_variables()
+    network.scale_learning_rates(0.99)  # or (0.99, 1.0): only the pre-synaptic rate
+```
+
+- This is a tool for training. It is not a claim about what synapses do.
+- After `n` calls the rate is `0.99 ** n` times the first: about 0.37 after 100 samples
+  and 0.00004 after 1,000. Choose the factor for the number of samples.
+- `network.scale_learning_rates` changes every learning rule on a
+  `MulticompartmentConnection`. For one connection, use
+  `conn.update_rule.scale_learning_rates(0.99)`. Connections of the older classes, such as
+  `Connection`, are not changed, and a warning names those that learn.
+- `reset_state_variables()` does not bring the first rates back. To set a rate, assign
+  it: `conn.update_rule.nu = (1e-4, 1e-2)`.
+- `state_dict()` holds the rates once `scale_learning_rates` has changed them, so a network
+  that loads it goes on with them. A file without rates brings back those from before the
+  first `scale_learning_rates`. Rates that were only assigned are not in the file.
+
+## A rule of your own on a `MulticompartmentConnection`
+
+Write the rule once and it works on every connection shape that learns. Subclass `MCC_LearningRule`
+and define `update`:
+
+```python
+import torch
+
+from bindsnet.learning.MCC_learning import MCC_LearningRule
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MulticompartmentConnection
+from bindsnet.network.topology_features import Weight
+
+class SignedPostPre(MCC_LearningRule):
+    """dw = nu_post x_pre s_post - nu_pre s_pre x_post, off while the reward is 0."""
+
+    def update(self, reward=1.0, **kwargs):
+        c = self.connection
+        if reward:
+            self.add(c.pre("s"), c.post("x"), self.nu[0], -1.0)
+            self.add(c.pre("x"), c.post("s"), self.nu[1], 1.0)
+        super().update(**kwargs)  # the decay and the limits
+
+source = Input(n=100, traces=True)
+target = LIFNodes(n=10, traces=True)
+weight = Weight("w", torch.rand(100, 10), range=[0, 1], learning_rule=SignedPostPre,
+                nu=(1e-4, 1e-2))
+connection = MulticompartmentConnection(source, target, "cpu", [weight])
+```
+
+- `c.pre(name)` and `c.post(name)` give a variable of the source or target layer (`"s"`
+  for spikes, `"x"` for the trace) in the form the shape needs.
+  `c.delivered_trace()` is the source trace without the spikes that have not reached the
+  target yet; for it, set `keep_delivered_trace = True` on the connection.
+- `self.add(pre, post, rate, sign)` adds `sign * rate * pre * post` at every weight,
+  reduced over the batch. Give it `self.nu[0]` or `self.nu[1]` as `rate`, and your rule
+  works with one rate per weight and with `scale_learning_rates`. If your rule writes into
+  `self.feature.entries` itself, multiply by `self.learning_rate(i)`, which has their
+  form.
+- Name what your rule carries from step to step in the class attribute `state`: tensors
+  and numbers. They are then set to 0 by a reset, moved with the network and saved in
+  `state_dict()`. Give a number its start as a class attribute (`strength = 0.0`).
+- `network.run(..., reward=0.5)` reaches `update` as a keyword argument, as does any
+  other keyword.

@@ -4,10 +4,10 @@ import torch
 
 from bindsnet.encoding import bernoulli
 from bindsnet.environment import GymEnvironment
-from bindsnet.learning import MSTDP
+from bindsnet.learning.MCC_learning import MSTDP
 from bindsnet.network import Network
 from bindsnet.network.nodes import Input, LIFNodes
-from bindsnet.network.topology import Connection
+from bindsnet.network.topology import MCC_Connection
 from bindsnet.pipeline import EnvironmentPipeline
 from bindsnet.pipeline.action import select_softmax
 
@@ -20,8 +20,8 @@ middle = LIFNodes(n=100, traces=True)
 out = LIFNodes(n=4, refrac=0, traces=True)
 
 # Connections between layers.
-inpt_middle = Connection(source=inpt, target=middle, wmin=0, wmax=1e-1)
-middle_out = Connection(
+inpt_middle = MCC_Connection(source=inpt, target=middle, wmin=0, wmax=1e-1)
+middle_out = MCC_Connection(
     source=middle,
     target=out,
     wmin=0,

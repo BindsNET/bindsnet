@@ -4,11 +4,13 @@ Operation-count tests: a slower hot path shows up as more tensor operations.
 Each workload is one call on a small, seeded, fixed-shape object: one
 ``update()`` of every learning rule (``bindsnet.learning`` on a dense
 ``Connection`` and ``bindsnet.learning.MCC_learning`` on a
-``MulticompartmentConnection``) at batch 1 and 4, one ``Network.run`` step of
-``DiehlAndCook2015`` (784 inputs, 100 neurons) at batch 1 and 16, and one
-``LIFNodes.forward`` at batch 1 and 4. A ``TorchDispatchMode`` counts every ATen
-kernel the call dispatches, per operation name. The counts do not depend on the
-CPU, the thread count or the clock, so they are exact on any machine.
+``MulticompartmentConnection``) at batch 1 and 4, one ``compute()`` and ``update()`` of
+multicompartment convolutions, local connections and max-pool connections in 1D to 3D
+at batch 1 and 4, one ``Network.run`` step of ``DiehlAndCook2015`` (784 inputs, 100
+neurons) at batch 1 and 16, and one ``LIFNodes.forward`` at batch 1 and 4. A
+``TorchDispatchMode`` counts every ATen kernel the call dispatches, per operation name.
+The counts do not depend on the CPU, the thread count or the clock, so they are exact on
+any machine.
 
 The stored counts are in ``op_counts.json``. A test fails when a workload's
 total count grows. A drop passes and is reported as a warning with the numbers
@@ -22,6 +24,7 @@ differently), so the tests skip when torch's major.minor differs from the file.
 
 import importlib
 import inspect
+import itertools
 import json
 import os
 import warnings
@@ -36,6 +39,7 @@ import bindsnet.learning.learning as learning
 import bindsnet.learning.MCC_learning as mcc_learning
 from bindsnet.network import Network
 from bindsnet.network.nodes import Input, LIFNodes, SRM0Nodes
+from bindsnet.network.shapes import Conv, Local, MaxPool
 from bindsnet.network.topology import Connection, MulticompartmentConnection
 from bindsnet.network.topology_features import Weight
 
@@ -88,7 +92,7 @@ def _rule_workload(rule, batch, mcc):
     """A fresh in->out network after a seeded warm-up; returns the update call."""
     torch.manual_seed(0)
     gen = torch.Generator().manual_seed(1)
-    additive = rule is learning.Rmax
+    additive = rule.__name__ == "Rmax"
     src = Input(n=N_SRC, traces=True, traces_additive=additive)
     if additive:  # Rmax needs stochastic SRM0 targets (Vasilaki et al. 2009).
         tgt = SRM0Nodes(n=N_TGT, traces=True, traces_additive=True)
@@ -120,6 +124,58 @@ def _rule_workload(rule, batch, mcc):
     src.s = _pattern(batch, N_SRC, 0)
     tgt.s = _pattern(batch, N_TGT, 1)
     return lambda: conn.update(mask=None, learning=True, reward=1.0)
+
+
+def _shape_workload(shape, dims, rule, batch):
+    """One step of a convolution that pads, or of a local connection, with two input
+    channels."""
+    gen = torch.Generator().manual_seed(1)
+    src = Input(shape=(2, *(6,) * dims), traces=True)
+    if shape == "conv":
+        topology, out = Conv(3, padding=1), 6
+        w = torch.rand(3, 2, *(3,) * dims, generator=gen)
+    else:
+        topology, out = Local(2, 2, 3), 3
+        w = torch.rand(2, 3 * 3**dims, 2**dims, generator=gen)
+    tgt = LIFNodes(shape=(3, *(out,) * dims), traces=True, thresh=-60.0)
+    weight = Weight("w", w, range=(0.0, 1.0), learning_rule=rule, nu=(1e-2, 1e-2))
+    conn = MulticompartmentConnection(
+        src, tgt, device="cpu", pipeline=[weight], topology=topology
+    )
+    net = Network(dt=1.0, batch_size=batch)
+    net.add_layer(src, name="in")
+    net.add_layer(tgt, name="out")
+    net.add_connection(conn, source="in", target="out")
+    x = torch.rand(WARMUP, batch, *src.shape, generator=gen) < 0.5
+    net.run(inputs={"in": x}, time=WARMUP, reward=1.0)
+
+    def step():
+        conn.compute(src.s)
+        conn.update(mask=None, learning=True, reward=1.0)
+
+    return step
+
+
+def _pool_workload(dims, decay, batch):
+    """One step of a max-pool connection with two channels."""
+    gen = torch.Generator().manual_seed(1)
+    src = Input(shape=(2, *(6,) * dims))
+    tgt = LIFNodes(shape=(2, *(3,) * dims))
+    conn = MulticompartmentConnection(
+        src, tgt, device="cpu", topology=MaxPool(2, 2, decay=decay)
+    )
+    net = Network(dt=1.0, batch_size=batch)
+    net.add_layer(src, name="in")
+    net.add_layer(tgt, name="out")
+    net.add_connection(conn, source="in", target="out")
+    x = torch.rand(WARMUP, batch, *src.shape, generator=gen) < 0.5
+    net.run(inputs={"in": x}, time=WARMUP)
+
+    def step():
+        conn.compute(src.s)
+        conn.update(mask=None, learning=True)
+
+    return step
 
 
 def _dc2015_workload(batch):
@@ -188,6 +244,19 @@ def workloads():
     for name, cls in sorted(MCC_RULES.items()):
         for b in RULE_BATCHES:
             out[f"mcc.{name}.b{b}"] = lambda c=cls, b=b: _rule_workload(c, b, True)
+    for shape, dims in itertools.product(("conv", "local"), (1, 2, 3)):
+        for name in ("PostPre", "MSTDP", "MSTDPET"):
+            for b in RULE_BATCHES:
+                out[f"{shape}{dims}d.{name}.b{b}"] = (
+                    lambda s=shape, d=dims, c=MCC_RULES[name], b=b: _shape_workload(
+                        s, d, c, b
+                    )
+                )
+        for name, decay in (("none", None), ("decay", 0.1)):
+            for b in RULE_BATCHES:
+                out[f"pool{dims}d.{name}.b{b}"] = (
+                    lambda d=dims, q=decay, b=b: _pool_workload(d, q, b)
+                )
     for b in DC_BATCHES:
         out[f"run.DiehlAndCook2015_784x100.b{b}"] = lambda b=b: _dc2015_workload(b)
     for b in LIF_BATCHES:

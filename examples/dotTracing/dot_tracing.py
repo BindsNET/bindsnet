@@ -11,15 +11,15 @@ from bindsnet.encoding import poisson
 from bindsnet.environment.dot_simulator import DotSimulator
 
 # from bindsnet.pipeline import EnvironmentPipeline
-# from bindsnet.learning import MSTDP
-from bindsnet.learning import MSTDPET, PostPre
+# from bindsnet.learning.MCC_learning import MSTDP
+from bindsnet.learning.MCC_learning import MSTDPET, PostPre
 from bindsnet.network import Network
 
 # from bindsnet.pipeline.action import select_softmax
 # from bindsnet.network.nodes import AbstractInput
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import Input, LIFNodes
-from bindsnet.network.topology import Connection
+from bindsnet.network.topology import MCC_Connection
 
 # Handle arguments for dot tracing params.
 parser = argparse.ArgumentParser()
@@ -213,10 +213,10 @@ def main():
     out = LIFNodes(n=moveChoices, refrac=0, traces=True)
 
     # Connections from input layer to hidden layer
-    inpt_middle = Connection(source=inpt, target=middle, wmin=0, wmax=1)
+    inpt_middle = MCC_Connection(source=inpt, target=middle, wmin=0, wmax=1)
 
     # Connections from hidden layer to output layer
-    middle_out = Connection(
+    middle_out = MCC_Connection(
         source=middle,
         target=out,
         wmin=0,  # minimum weight value
@@ -227,7 +227,7 @@ def main():
     )
 
     # Recurrent connection, retaining data within the hidden layer
-    recurrent = Connection(
+    recurrent = MCC_Connection(
         source=middle,
         target=middle,
         wmin=0,  # minimum weight value

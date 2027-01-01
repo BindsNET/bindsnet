@@ -9,10 +9,10 @@ from tqdm import tqdm
 import bindsnet.datasets
 from bindsnet.analysis.pipeline_analysis import MatplotlibAnalyzer, TensorboardAnalyzer
 from bindsnet.encoding import NullEncoder, PoissonEncoder
-from bindsnet.learning import PostPre
+from bindsnet.learning.MCC_learning import PostPre
 from bindsnet.network import Network
 from bindsnet.network.nodes import Input, LIFNodes
-from bindsnet.network.topology import Connection, Conv2dConnection
+from bindsnet.network.topology import MCC_Conv2dConnection
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
@@ -81,7 +81,7 @@ conv_layer = LIFNodes(
     traces=True,
 )
 
-conv_conn = Conv2dConnection(
+conv_conn = MCC_Conv2dConnection(
     input_layer,
     conv_layer,
     kernel_size=kernel_size,

@@ -36,16 +36,20 @@ them:
 
 This is the standard behaviour of `torch.load`, and it applies to saved models
 across the PyTorch ecosystem rather than being specific to BindsNET. We do not
-treat it as a vulnerability in BindsNET, because there is no way to load a
-saved network object without it. We do treat it as something you need to be
-told about clearly, which is what this section and the warnings in those
-functions' documentation are for.
+treat it as a vulnerability in BindsNET, because `Network.save` stores the whole
+network object, and `torch.load` reads such a file only with
+`weights_only=False`, or when every class and function it needs has been allowed
+by name. We do treat it as something you need to be told about clearly, which is
+what this section and the warnings in those functions' documentation are for.
 
 `bindsnet.network.load` accepts `weights_only=True`, which asks PyTorch to
-refuse to execute code while loading. It cannot read files written by
+refuse to execute code while loading. On its own it cannot read files written by
 `Network.save`, because those store the whole network object rather than a
 plain tensor state dictionary, so it is only useful for files you know contain
-plain tensors.
+plain tensors. It does read them if you allow their classes and functions by
+name (`torch.serialization.safe_globals`), but that list includes Python's
+`getattr`, and we have not checked that this is safe. Do not use it to open a
+file you do not trust.
 
 If you need to share a trained network with people who cannot verify where it
 came from, share the weights as a tensor state dictionary rather than a pickled

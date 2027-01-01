@@ -26,8 +26,9 @@ the library provides.
   `loc1d_mnist.py`, `loc2d_mnist.py`, `loc3d_mnist.py`, `SOM_LM-SNNs.py`).
 - **Preprocessing → spikes:** `transforms.ToTensor()` then scaling by `--intensity`
   (default 128 in `eth_mnist.py`), then rate coding via
-  `bindsnet.encoding.PoissonEncoder(time, dt)` — pixel intensities become Poisson
-  spike trains over `time` ms at step `dt`.
+  `bindsnet.encoding.PoissonEncoder(time, dt)` — pixel intensities become the rates (Hz)
+  of Poisson spike trains over `time` ms at step `dt`. Before 0.4.0 the trains were more
+  regular than a Poisson process (`true_poisson=False` in `bindsnet.encoding.poisson`).
 
 ### Atari — Breakout (and Space Invaders)
 - **Loader:** `bindsnet.environment.GymEnvironment("BreakoutDeterministic-v4")`
