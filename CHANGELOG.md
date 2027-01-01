@@ -61,6 +61,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
 - `SHD`, a loader for the Spiking Heidelberg Digits (Cramer et al. 2020): about 10,000
   recordings of spoken digits, already turned into spikes. It needs `h5py`, which is not
   installed with BindsNET.
+- `MCC_learning.InhibitorySTDP`: a rule for inhibitory synapses (Vogels et al. 2011, eq.
+  1), on a `MulticompartmentConnection`. The inhibition grows where a target neuron spikes
+  above `target_rate`, in Hz, and weakens where it spikes below. The average rate settles
+  near `target_rate`, not at it: 14% below in our test of the paper's network. An example
+  is in `bindsnet/learning/README.md`.
 
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close

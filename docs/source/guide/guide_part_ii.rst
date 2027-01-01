@@ -67,7 +67,8 @@ by default there is none.
 
 The rules are :code:`PostPre`, :code:`WeightDependentPostPre`, :code:`Hebbian`, :code:`DiehlAndCook`, :code:`MSTDP`
 (reward-modulated STDP), :code:`MSTDPET` (reward-modulated STDP with eligibility traces), :code:`Rmax` (a reward rule for
-stochastic neurons), and :code:`NoOp` (no learning). The papers and equations are in :doc:`../models_spec`. Each of the
+stochastic neurons), :code:`InhibitorySTDP` (for negative weights: inhibition that matches excitation and holds the
+firing rate near a chosen value), and :code:`NoOp` (no learning). The papers and equations are in :doc:`../models_spec`. Each of the
 two rates in :code:`nu` may be a tensor with one rate per weight, and :code:`network.scale_learning_rates(0.99)` lowers the
 rates of all these rules during training. To write your own rule, subclass :code:`MCC_LearningRule` in that module; the
 end of :code:`bindsnet/learning/README.md` shows how.

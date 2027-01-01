@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "bindsnet.datasets.SHD, a loader for the Spiking Heidelberg Digits",
+  "reason": "MCC_learning.InhibitorySTDP, the rule of Vogels et al. 2011 for inhibitory synapses",
   "date": "2026-12-31",
-  "commit": "d6f2d3f",
+  "commit": "b2c917b",
   "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
@@ -201,6 +201,11 @@
    "date": "2026-12-31",
    "commit": "d6f2d3f",
    "reason": "bindsnet.datasets.SHD, a loader for the Spiking Heidelberg Digits"
+  },
+  {
+   "date": "2026-12-31",
+   "commit": "b2c917b",
+   "reason": "MCC_learning.InhibitorySTDP, the rule of Vogels et al. 2011 for inhibitory synapses"
   }
  ],
  "surface": {
@@ -378,6 +383,8 @@
   "bindsnet.learning.MCC_learning.DiehlAndCook.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.Hebbian": "(connection, *args, **kwargs)",
   "bindsnet.learning.MCC_learning.Hebbian.update": "(self, **kwargs)",
+  "bindsnet.learning.MCC_learning.InhibitorySTDP": "(connection, *args, target_rate, **kwargs)",
+  "bindsnet.learning.MCC_learning.InhibitorySTDP.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule": "(connection, feature_value=None, range=None, nu=None, reduction=None, decay=0.0, enforce_polarity=False, feature=None, signal=None, signal_var='s', **kwargs)",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.add": "(self, pre, post, rate, sign, slot='')",
   "bindsnet.learning.MCC_learning.MCC_LearningRule.learning_rate": "(self, i)",

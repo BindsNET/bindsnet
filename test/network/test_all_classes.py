@@ -176,6 +176,10 @@ CONNECTION_SPECS = {
 DEFAULT_SPEC = ((20,), (10,), {})
 # Max-pooling connections (run with decay=0.5; without decay see FIXED_BUGS).
 MAXPOOL = {"MaxPool1dConnection", "MaxPool2dConnection", "MaxPoo3dConnection"}
+# Rules that need traces that add up.
+ADDITIVE = {"Rmax", "InhibitorySTDP"}
+# Options that a multicompartment rule cannot do without, and its range of weights.
+MCC_RULE_NEEDS = {"InhibitorySTDP": ({"target_rate": 5.0}, (-1.0, 0.0))}
 
 
 def _build(conn_name, rule=None, batch=BATCH, spec=None, **extra):
@@ -186,20 +190,20 @@ def _build(conn_name, rule=None, batch=BATCH, spec=None, **extra):
     src_shape, tgt_shape, kwargs = spec
     kwargs = {**kwargs, **extra}
     cls = CONNECTION_CLASSES[conn_name]
-    additive = "Rmax" in (
-        getattr(r, "__name__", "") for r in (rule, extra.get("learning_rule"))
-    )
-    src = nodes.Input(shape=src_shape, traces=True, traces_additive=additive)
-    if additive:  # Rmax needs stochastic SRM0 targets (Vasilaki et al. 2009).
-        tgt = nodes.SRM0Nodes(shape=tgt_shape, traces=True, traces_additive=True)
+    names = {getattr(r, "__name__", "") for r in (rule, extra.get("learning_rule"))}
+    trace = {"traces": True, "traces_additive": bool(names & ADDITIVE)}
+    src = nodes.Input(shape=src_shape, **trace)
+    if "Rmax" in names:  # It needs stochastic SRM0 targets (Vasilaki et al. 2009).
+        tgt = nodes.SRM0Nodes(shape=tgt_shape, **trace)
     else:
-        tgt = nodes.LIFNodes(shape=tgt_shape, traces=True, thresh=-60.0)
+        tgt = nodes.LIFNodes(shape=tgt_shape, thresh=-60.0, **trace)
     net = Network(dt=1.0, batch_size=batch)
     net.add_layer(src, name="in")
     net.add_layer(tgt, name="out")
     if cls is topology.MulticompartmentConnection:
-        w = torch.rand(src.n, tgt.n)
-        weight = tf.Weight(name="w", value=w, range=(0.0, 1.0), **kwargs)
+        low, high = kwargs.pop("range", (0.0, 1.0))
+        w = low + (high - low) * torch.rand(src.n, tgt.n)
+        weight = tf.Weight(name="w", value=w, range=(low, high), **kwargs)
         conn = cls(source=src, target=tgt, device="cpu", pipeline=[weight])
     else:
         if rule is not None:
@@ -306,8 +310,14 @@ def test_mcc_rule_on_multicompartment_connection(rule_name):
     """
     rule = MCC_RULE_CLASSES[rule_name]
     batch = BATCH
+    options, limits = MCC_RULE_NEEDS.get(rule_name, ({}, (0.0, 1.0)))
     net, conn, src_shape = _build(
-        "MulticompartmentConnection", batch=batch, learning_rule=rule, nu=(1e-2, 1e-2)
+        "MulticompartmentConnection",
+        batch=batch,
+        learning_rule=rule,
+        nu=(1e-2, 1e-2),
+        range=limits,
+        **options,
     )
     w0 = _weights(conn).clone()
     net.run(inputs={"in": _spikes(src_shape, batch)}, time=STEPS, reward=1.0)
@@ -375,25 +385,29 @@ def test_mcc_rule_on_every_shape(rule_name, name):
     torch.manual_seed(0)
     net = Network(dt=1.0, batch_size=BATCH)
     rule = MCC_RULE_CLASSES[rule_name]
-    srm0 = rule_name == "Rmax"
-    src = nodes.Input(shape=src_shape, traces=True, traces_additive=srm0)
-    if srm0:
-        tgt = nodes.SRM0Nodes(shape=tgt_shape, traces=True, traces_additive=True)
+    trace = {"traces": True, "traces_additive": rule_name in ADDITIVE}
+    src = nodes.Input(shape=src_shape, **trace)
+    if rule_name == "Rmax":
+        tgt = nodes.SRM0Nodes(shape=tgt_shape, **trace)
     else:
-        tgt = nodes.LIFNodes(shape=tgt_shape, traces=True, thresh=-60.0)
+        tgt = nodes.LIFNodes(shape=tgt_shape, thresh=-60.0, **trace)
     net.add_layer(src, name="in")
     net.add_layer(tgt, name="out")
     if shape_name == "MaxPool":
         with pytest.raises(TypeError, match="unexpected keyword argument"):
             MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
         return
-    kwargs = {"nu": (1e-2, 1e-2), "wmin": 0.0, "wmax": 1.0, **kwargs}
+    options, (low, high) = MCC_RULE_NEEDS.get(rule_name, ({}, (0.0, 1.0)))
+    kwargs = {"nu": (1e-2, 1e-2), "wmin": low, "wmax": high, **options, **kwargs}
     if rule_name != "NoOp" and not SHAPE_CLASSES[shape_name].learns:
         with pytest.raises(ValueError, match="no learning rule works"):
             MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
         return
     conn = MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
     assert type(conn.topology) is SHAPE_CLASSES[shape_name]
+    if shape_name == "Local" and high <= 0:
+        # Its own weights are drawn from 0 to 1 and cut to the limits: all of them 0.
+        _weights(conn).fill_(low / 2)
     net.add_connection(conn, source="in", target="out")
     w0 = _weights(conn).clone()
     net.run(inputs={"in": _spikes(src_shape)}, time=STEPS, reward=1.0)

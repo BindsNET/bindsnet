@@ -88,24 +88,30 @@ def _pattern(batch, n, offset):
     return (idx + offset) % 3 == 0
 
 
+# Options that a multicompartment rule cannot do without, and its range of weights.
+MCC_RULE_NEEDS = {"InhibitorySTDP": ({"target_rate": 5.0}, (-1.0, 0.0))}
+
+
 def _rule_workload(rule, batch, mcc):
     """A fresh in->out network after a seeded warm-up; returns the update call."""
     torch.manual_seed(0)
     gen = torch.Generator().manual_seed(1)
-    additive = rule.__name__ == "Rmax"
+    options, (low, high) = MCC_RULE_NEEDS.get(rule.__name__, ({}, (0.0, 1.0)))
+    additive = rule.__name__ in ("Rmax", "InhibitorySTDP")
     src = Input(n=N_SRC, traces=True, traces_additive=additive)
-    if additive:  # Rmax needs stochastic SRM0 targets (Vasilaki et al. 2009).
+    if rule.__name__ == "Rmax":  # needs stochastic SRM0 targets (Vasilaki et al. 2009).
         tgt = SRM0Nodes(n=N_TGT, traces=True, traces_additive=True)
     else:
-        tgt = LIFNodes(n=N_TGT, traces=True, thresh=-60.0)
-    w = torch.rand(N_SRC, N_TGT, generator=gen)
+        tgt = LIFNodes(n=N_TGT, traces=True, traces_additive=additive, thresh=-60.0)
+    w = low + (high - low) * torch.rand(N_SRC, N_TGT, generator=gen)
     if mcc:
         weight = Weight(
             name="w",
             value=w,
-            range=(0.0, 1.0),
+            range=(low, high),
             learning_rule=rule,
             nu=(1e-2, 1e-2),
+            **options,
         )
         conn = MulticompartmentConnection(
             source=src, target=tgt, device="cpu", pipeline=[weight]

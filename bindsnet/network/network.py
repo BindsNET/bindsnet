@@ -1038,15 +1038,21 @@ class Network(torch.nn.Module):
         """
         from bindsnet.learning.learning import NoOp  # here: a circular import
 
-        left_out = []
+        rules, left_out = [], []
         for name, connection in self.connections.items():
             if isinstance(connection, AbstractMulticompartmentConnection):
-                for feature in connection.pipeline:
-                    rule = getattr(feature, "learning_rule", None)
-                    if rule is not None:  # a sub-feature has none
-                        rule.scale_learning_rates(factor)
+                of_features = (
+                    getattr(f, "learning_rule", None) for f in connection.pipeline
+                )
+                rules += [
+                    r for r in of_features if r is not None
+                ]  # a sub-feature: None
             elif not isinstance(connection.update_rule, NoOp):
                 left_out.append(name)
+        for rule in rules:
+            rule._read_factor(factor)  # a refusal comes before any rate has changed
+        for rule in rules:
+            rule.scale_learning_rates(factor)
         if left_out:
             warnings.warn(
                 f"scale_learning_rates does not change the rates of {left_out}: only a "

@@ -5,10 +5,12 @@ import numpy as np
 import pytest
 import torch
 from test_all_classes import (
+    ADDITIVE,
     BATCH,
     FEATURE_PIPELINES,
     MCC_FUNCTIONS,
     MCC_RULE_CLASSES,
+    MCC_RULE_NEEDS,
     MCC_SPECS,
     NODE_CLASSES,
     REWARD_CLASSES,
@@ -100,15 +102,16 @@ def test_every_rule_on_every_shape(rule, name, options):
         torch.manual_seed(0)
         np.random.seed(0)  # the starting weights of MCC_LocalConnection
         net = Network(dt=1.0, batch_size=BATCH)
-        srm0 = rule == "Rmax"
-        src = nodes.Input(shape=src_shape, traces=True, traces_additive=srm0)
-        if srm0:
-            tgt = nodes.SRM0Nodes(shape=tgt_shape, traces=True, traces_additive=True)
+        trace = dict(traces=True, traces_additive=rule in ADDITIVE)
+        src = nodes.Input(shape=src_shape, **trace)
+        if rule == "Rmax":
+            tgt = nodes.SRM0Nodes(shape=tgt_shape, **trace)
         else:
-            tgt = nodes.LIFNodes(shape=tgt_shape, traces=True, thresh=-60.0)
+            tgt = nodes.LIFNodes(shape=tgt_shape, thresh=-60.0, **trace)
         net.add_layer(src, name="in")
         net.add_layer(tgt, name="out")
-        kwargs = {"nu": (1e-2, 1e-2), "wmin": 0.0, "wmax": 1.0, **kwargs}
+        needs, (low, high) = MCC_RULE_NEEDS.get(rule, ({}, (0.0, 1.0)))
+        kwargs = {"nu": (1e-2, 1e-2), "wmin": low, "wmax": high, **needs, **kwargs}
         cls = MCC_RULE_CLASSES[rule]
         conn = MCC_FUNCTIONS[name](src, tgt, update_rule=cls, **kwargs)
         for option, value in options.items():

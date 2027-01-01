@@ -21,6 +21,7 @@ step against a from-scratch transcription of the paper.
 | `Hebbian` | `Hebbian` | BindsNET's own definition: both trace terms potentiate | same |
 | `DiehlAndCook` | `DiehlAndCook` | Diehl & Cook (2015), *Front. Comput. Neurosci.* 9:99, Sect. 2.3: post-spike-only rule dw = eta (x_pre - x_tar)(w_max - w)^mu | same |
 | `MSTDP`, `MSTDPET` | `MSTDP`, `MSTDPET` | Florian (2007), *Neural Comput.* 19:1468, eqs. 3.9-3.12 and 2.7-2.8 | `test/network/test_mstdp_florian.py` |
+| `InhibitorySTDP` | none | Vogels et al. (2011), *Science* 334:1569, eq. 1; spike by spike as in Agnes, Luppi & Vogels (2020), *J. Neurosci.* 40:9634, eqs. 15-17 | `test/network/test_rule_inhibitory.py` |
 | `Rmax` | `Rmax` | Vasilaki et al. (2009), *PLoS Comput. Biol.* 5:e1000586, eqs. 7, 8, 13 | `test/network/test_learning_rule_specs.py` |
 
 The rules of `MCC_learning` are compared step by step, on every connection shape, with a
@@ -141,6 +142,60 @@ unchanged.
 For any multicompartment `Weight` feature, extra keyword arguments (`x_tar`, `mu`,
 `tc_plus`, ...) are forwarded to its learning rule.
 
+## Inhibition that matches excitation: `InhibitorySTDP`
+
+The rule makes inhibition stronger where a target neuron fires above `target_rate` and
+weaker where it fires below. So inhibition comes to match excitation input by input, and
+the rate stays near a chosen value:
+
+```python
+import torch
+
+from bindsnet.learning.MCC_learning import InhibitorySTDP
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MCC_Connection
+
+inhibitory = Input(n=400, traces=True, traces_additive=True)
+target = LIFNodes(n=10, traces=True, traces_additive=True)
+connection = MCC_Connection(inhibitory, target, w=torch.zeros(400, 10), wmin=-10.0,
+                            wmax=0.0, nu=1e-3, update_rule=InhibitorySTDP,
+                            target_rate=5.0)
+```
+
+**The average rate is near `target_rate`, not at it.** The rule holds the rate around the
+inhibitory spikes. In a test with the paper's network (one neuron, target 6.25 Hz) the
+average settled 14% below the target when inhibition followed the signals of excitation, as
+in the authors' own program, and 52% above it when it followed other signals. If you need an
+exact average, measure the settled rate, multiply `target_rate` by wanted / measured, and
+measure again when the input changes.
+
+**When to use it:** when inhibition shares the signals of excitation and should match it
+input by input, or when the rate should stay steady while the input changes. Inhibition has
+to arrive within about 20 ms of excitation. **When not:** to set an exact rate, or to gain
+accuracy: in the network of Diehl & Cook on MNIST it was 2.7 points worse than tuned fixed
+inhibition after 20,000 digits.
+
+- Inhibitory weights are negative in BindsNET, and the papers' `w` is their size. So the
+  range has to end at 0 or below. A range that allows positive weights is refused.
+- With `enforce_polarity=True` a neuron whose weights start at 0 counts as excitatory and
+  would stay at 0, so that is refused. Start below 0, or give the signs:
+  `enforce_polarity=torch.zeros(400, 1, dtype=torch.bool)`.
+- Both layers need traces that add up (`traces_additive=True`), each with one time
+  constant. The default is 20 ms, as in Agnes et al.
+- `nu` is one learning rate for the spikes of both sides. For one rate per weight give the
+  same tensor twice, `nu=(rates, rates)`, and scale both sides by one factor.
+- Two rates, `norm` or `weight_decay` would each make the neurons settle at another rate,
+  so the rule refuses them.
+- You give the rate in Hz, not the papers' constant alpha. With `alpha = 2 tau rate`, as in
+  the papers, neurons would settle at 4.88 Hz in place of 5 for steps of 1 ms, because a
+  trace here already holds the spikes of its own step. The rule works out the alpha that
+  belongs to the step; `connection.update_rule.alpha` shows it.
+- The rate is exact for spikes that are independent. With inputs that share no signal,
+  neurons settle a little above it: an inhibitory spike holds back the target spikes that would follow it. In a
+  test network with a target of 5 Hz this was 7% with 100 inhibitory neurons, 2% with 400
+  and 1% with 1,600. A neuron that fires below the target without any inhibition stays
+  there: this rule cannot excite.
+
 ## Learning rates: one per weight, and changing them during training
 
 These work for every rule on a `MulticompartmentConnection`. `nu` is one number or a
@@ -170,7 +225,8 @@ a little after every sample:
 for sample in samples:
     network.run({"X": sample}, time=250)
     network.reset_state_variables()
-    network.scale_learning_rates(0.99)  # or (0.99, 1.0): only the pre-synaptic rate
+    network.scale_learning_rates(0.99)  # or (0.99, 1.0): only the pre-synaptic rate, for
+    # rules with two; InhibitorySTDP has one
 ```
 
 - This is a tool for training. It is not a claim about what synapses do.

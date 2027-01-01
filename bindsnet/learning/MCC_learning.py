@@ -397,17 +397,20 @@ class MCC_LearningRule(ABC):
 
         :param factor: One number, or a pair for the pre- and the post-synaptic rate.
         """
+        factor, nu = self._read_factor(factor), self._nu
+        if self._nu_given is None:
+            self._nu_given = nu
+        self._nu = nu * factor.to(nu.device).view(2, *[1] * (nu.dim() - 1))
+
+    def _read_factor(self, factor) -> torch.Tensor:
+        # Two numbers. ``Network.scale_learning_rates`` asks all rules before it starts.
         factor = torch.as_tensor(factor, dtype=torch.float)
         if factor.shape not in ((), (1,), (2,)) or not factor.isfinite().all():
             raise ValueError(
                 "scale_learning_rates takes one number, or a pair (pre, post), not "
                 f"{factor.tolist()}"
             )
-        nu = self._nu
-        if self._nu_given is None:
-            self._nu_given = nu
-        factor = factor.expand(2).to(nu.device)
-        self._nu = nu * factor.view(2, *[1] * (nu.dim() - 1))
+        return factor.expand(2)
 
     ### What a rule can use ###
 
@@ -735,7 +738,7 @@ class MCC_LearningRule(ABC):
         state = dict(state)
         if getattr(state.get("update"), "__name__", None) == "_connection_update":
             del state["update"]
-        for name in ("_decay_key", "_nu_used", "_checked_ends", "_kept_for"):
+        for name in ("_decay_key", "_nu_used", "_checked_ends", "_kept_for", "_alpha"):
             state.pop(name, None)  # a change count means nothing in a copy
         if "nu" in state:  # of 0.3.5
             state["_nu"] = state.pop("nu")
@@ -1029,6 +1032,162 @@ class Hebbian(MCC_LearningRule):
         finally:
             if positive is not None:
                 self.feature.entries.mul_(positive * 2.0 - 1.0)
+        super().update(**kwargs)
+
+
+class InhibitorySTDP(MCC_LearningRule):
+    # language=rst
+    """
+    STDP of inhibitory synapses, which matches inhibition to excitation and holds the
+    firing rate near a chosen value: `Vogels et al. (2011)
+    <https://doi.org/10.1126/science.1211095>`_, eq. 1. Spike by spike it is eq. 17 of
+    `Agnes, Luppi & Vogels (2020)
+    <https://doi.org/10.1523/JNEUROSCI.0276-20.2020>`_:
+
+    .. math::
+
+        \\dot w = \\eta\\,\\big[x_\\text{pre}\\,S_\\text{post} + x_\\text{post}\\,S_\\text{pre} -
+        \\alpha\\,S_\\text{pre}\\big]
+
+    with :math:`S` the spikes and :math:`x` the additive traces. Spikes of the two sides
+    that are close in time, in either order, strengthen the inhibition; every source spike
+    weakens it by :math:`\\alpha`. The two are equal when the target neuron fires at
+    ``target_rate`` around the source spikes. That is its average rate only if its spikes
+    and those of the source are not related in time. If excitation and inhibition follow
+    the same signals, the average settles below it: by 14% in the network of the paper.
+
+    In the papers :math:`w` is the size of an inhibitory weight. Here inhibitory weights
+    are negative: stronger inhibition is a more negative weight, and the feature's
+    ``range`` has to end at 0 or below it.
+
+    The papers have :math:`\\alpha = 2\\,\\tau\\,\\rho_0`, in continuous time. In steps of
+    ``dt``, where a trace already holds the spikes of its own step, that would settle at a
+    lower rate: 4.88 Hz in place of 5 for steps of 1 ms. The rule therefore works out the
+    :math:`\\alpha` that belongs to ``target_rate``, see :attr:`alpha`.
+    """
+
+    _alpha = None
+
+    def __init__(
+        self,
+        connection: AbstractMulticompartmentConnection,
+        *args,
+        target_rate: float,
+        **kwargs,
+    ) -> None:
+        # language=rst
+        """
+        Constructor for ``InhibitorySTDP`` learning rule. See ``MCC_LearningRule`` for the
+        arguments of every rule. ``nu`` is one learning rate for the spikes of both sides,
+        because with two the neurons would settle at another rate: a number, or for one
+        rate per weight the same tensor twice, ``(rates, rates)``. ``norm`` and
+        ``weight_decay`` are refused, because they move the settled rate too.
+
+        :param connection: A ``MulticompartmentConnection`` between layers that record
+            additive spike traces, each with one time constant.
+        :param target_rate: The firing rate of the target neurons around the source
+            spikes, in Hz, at which the weights stop changing. The average rate can
+            differ, see above. Agnes et al. use 5 Hz.
+        """
+        super().__init__(connection, *args, **kwargs)
+        self.target_rate = target_rate
+        self._check()
+
+    def _check(self) -> None:
+        for name, layer in (("source", self.source), ("target", self.target)):
+            if not (layer.traces and layer.traces_additive):
+                raise ValueError(
+                    f"InhibitorySTDP needs spike traces that add up: build the {name} "
+                    "layer with traces=True, traces_additive=True"
+                )
+            for option in ("tc_trace", "trace_scale"):
+                x = getattr(layer, option)
+                if x.min() != x.max() or not 0 < x.max() < math.inf:
+                    raise ValueError(
+                        f"InhibitorySTDP needs one finite {option} above 0 for all "
+                        f"neurons of the {name} layer: the target rate follows from it"
+                    )
+        rate = self.target_rate
+        if not isinstance(rate, Number) or not 0 < rate < math.inf:
+            raise ValueError(
+                f"target_rate takes a rate in Hz above 0, not {rate!r:.60}"
+            )
+        if not (torch.as_tensor(self.max) <= 0).all():
+            raise ValueError(
+                "InhibitorySTDP is for negative weights: give a range that ends at 0, "
+                "range=[-w_max, 0]"
+            )
+        positive = getattr(self.feature, "positive", None)
+        if positive is not None and positive.any():
+            raise ValueError(
+                "InhibitorySTDP is for negative weights, and enforce_polarity holds some "
+                "source neurons at 0 or above. A neuron whose weights start at 0 counts "
+                "as excitatory: start below 0, or give the signs, "
+                "enforce_polarity=torch.zeros(source.n, 1, dtype=torch.bool)"
+            )
+        for option, used in (
+            ("norm", getattr(self.feature, "norm", None) is not None),
+            ("decay", self.decay != 1.0),
+        ):
+            if used:
+                raise ValueError(
+                    f"InhibitorySTDP and {option} pull the weights to different places: "
+                    f"the neurons would not come to target_rate. Leave out {option}"
+                )
+
+    def _read_rates(self, nu) -> torch.Tensor:
+        return self._one_for_both(super()._read_rates(nu), "nu")
+
+    def _read_factor(self, factor) -> torch.Tensor:
+        return self._one_for_both(super()._read_factor(factor), "scale_learning_rates")
+
+    @staticmethod
+    def _one_for_both(pair: torch.Tensor, name: str) -> torch.Tensor:
+        if not torch.equal(pair[0], pair[1]):
+            raise ValueError(
+                "InhibitorySTDP has one learning rate for the spikes of both sides: give "
+                f"{name} one number, or a pair of equal ones"
+            )
+        return pair
+
+    @property
+    def alpha(self) -> float:
+        # language=rst
+        """
+        By how much a source spike weakens the inhibition, in units of the learning rate:
+        ``target_rate * dt * (m_pre + m_post)``, with ``dt`` in seconds and ``m =
+        trace_scale / (1 - exp(-dt / tc_trace))`` for the trace of each side. For equal
+        traces of size 1 that is ``2 * target_rate * dt / (1 - exp(-dt / tc_trace))``,
+        which is 0.205 for 5 Hz, steps of 1 ms and 20 ms.
+        """
+        # Every step asks, so the constants are read past ``Module.__getattr__``.
+        source, target, kept = self.source, self.target, self._alpha
+        a, b = source._buffers, target._buffers
+        traces = a["trace_scale"], a["trace_decay"], b["trace_scale"], b["trace_decay"]
+        constants = (self.max, *traces)
+        key = self.dt, self.target_rate, source.traces_additive, target.traces_additive
+        if (
+            kept is None
+            or kept[0] != key
+            or not all(map(unchanged, constants, kept[1], kept[2]))
+        ):
+            self._check()
+            m = [(traces[i] / (1 - traces[i + 1])).max().item() for i in (0, 2)]
+            alpha = self.target_rate * self.dt / 1000 * sum(m)
+            counts = [change_count(x) for x in constants]
+            self._alpha = kept = key, constants, counts, alpha
+        return kept[3]
+
+    def update(self, **kwargs) -> None:
+        # language=rst
+        """
+        ``w -= nu * (x_pre s_post + s_pre (x_post - alpha))``.
+        """
+        c, rate = self.connection, self.nu[0]
+        alpha = self.alpha
+        if self._on(0, rate):
+            self.add(c.pre("s"), c.post("x") - alpha, rate, -1.0)
+            self.add(c.pre("x"), c.post("s"), rate, -1.0)
         super().update(**kwargs)
 
 

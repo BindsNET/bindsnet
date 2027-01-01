@@ -278,6 +278,27 @@ every connection shape that learns (for the older classes,
 ``DiehlAndCook2015(learning_rule=MCC_learning.DiehlAndCook, ...)``
 switches the model to it. Validated in ``test/network/test_learning_rule_specs.py``.
 
+Inhibitory STDP (``InhibitorySTDP``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+For the negative weights of inhibitory synapses, on a ``MulticompartmentConnection``: Vogels,
+Sprekeler, Zenke, Clopath & Gerstner (2011), *Science* 334:1569, eq. (1), spike by spike as
+eqs. (15)-(17) of Agnes, Luppi & Vogels (2020), *J. Neurosci.* 40:9634,
+
+.. math::
+
+   \Delta |w| = \eta\,\big[x_\text{pre}\,s_\text{post} + s_\text{pre}\,(x_\text{post} - \alpha)\big].
+
+It strengthens inhibition until each target neuron fires at ``target_rate`` around the
+inhibitory spikes. Its average rate lies below that if excitation and inhibition follow the same
+signals, by 14% in the network of Vogels et al. In steps of
+``dt`` a trace already holds the spikes of its own step, so
+:math:`\alpha = 2\,\rho_0\,\delta t / (1 - e^{-\delta t/\tau})` for the target rate
+:math:`\rho_0`, in place of the papers' :math:`2\,\rho_0\,\tau`. For 5 Hz, 20 ms and steps of
+1 ms that is 0.2050 in place of 0.2. Neither Agnes et al. nor the main text of Vogels et al.
+says how a source and a target spike in the same step count (the supplement of Vogels et al.
+was not checked); here each finds the other in its trace, so the pair counts twice, as it does
+in ``PostPre``. Validated in ``test/network/test_rule_inhibitory.py``.
+
 Reward-modulated STDP (``MSTDP``, ``MSTDPET``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Three-factor rules: a STDP-like eligibility signal is gated by a scalar **reward**.
