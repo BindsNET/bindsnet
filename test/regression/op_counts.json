@@ -3,8 +3,8 @@
   "torch": "2.14.1+cu130",
   "python": "3.11.18",
   "date": "2026-12-31",
-  "commit": "b2c917bec31f1485f8b9fbdb95bf835b5322a13c",
-  "reason": "The new rule InhibitorySTDP is counted. The other counts did not change with it; those that fell since 2026-12-23 are the new limits."
+  "commit": "079040f70a3125c8df09647f909e9ec75a8d58b6",
+  "reason": "The new rule BTSP is counted; no other count changed"
  },
  "excluded": {},
  "totals": {
@@ -44,6 +44,8 @@
   "local3d.MSTDPET.b4": 43,
   "local3d.PostPre.b1": 37,
   "local3d.PostPre.b4": 37,
+  "mcc.BTSP.b1": 39,
+  "mcc.BTSP.b4": 39,
   "mcc.DiehlAndCook.b1": 10,
   "mcc.DiehlAndCook.b4": 10,
   "mcc.Hebbian.b1": 11,
@@ -618,6 +620,60 @@
    "aten::sum.dim_IntList": 4,
    "aten::unbind.int": 1,
    "aten::view": 18
+  },
+  "mcc.BTSP.b1": {
+   "aten::_local_scalar_dense": 3,
+   "aten::_to_copy": 2,
+   "aten::abs": 1,
+   "aten::add_.Tensor": 2,
+   "aten::addmm_": 2,
+   "aten::all": 1,
+   "aten::any": 2,
+   "aten::bitwise_and.Tensor": 1,
+   "aten::clamp_": 2,
+   "aten::clone": 1,
+   "aten::div.Tensor": 1,
+   "aten::eq.Tensor": 1,
+   "aten::expand": 1,
+   "aten::ge.Scalar": 1,
+   "aten::index_put_": 1,
+   "aten::le.Tensor": 1,
+   "aten::lift_fresh": 1,
+   "aten::lt.Scalar": 1,
+   "aten::mul.Tensor": 4,
+   "aten::mul_.Tensor": 3,
+   "aten::ne.Scalar": 1,
+   "aten::select.int": 2,
+   "aten::sum.dim_IntList": 1,
+   "aten::t": 2,
+   "aten::view": 1
+  },
+  "mcc.BTSP.b4": {
+   "aten::_local_scalar_dense": 3,
+   "aten::_to_copy": 2,
+   "aten::abs": 1,
+   "aten::add_.Tensor": 2,
+   "aten::addmm_": 2,
+   "aten::all": 1,
+   "aten::any": 2,
+   "aten::bitwise_and.Tensor": 1,
+   "aten::clamp_": 2,
+   "aten::clone": 1,
+   "aten::div.Tensor": 1,
+   "aten::eq.Tensor": 1,
+   "aten::expand": 1,
+   "aten::ge.Scalar": 1,
+   "aten::index_put_": 1,
+   "aten::le.Tensor": 1,
+   "aten::lift_fresh": 1,
+   "aten::lt.Scalar": 1,
+   "aten::mul.Tensor": 4,
+   "aten::mul_.Tensor": 3,
+   "aten::ne.Scalar": 1,
+   "aten::select.int": 2,
+   "aten::sum.dim_IntList": 1,
+   "aten::t": 2,
+   "aten::view": 1
   },
   "mcc.DiehlAndCook.b1": {
    "aten::_to_copy": 1,
@@ -1660,6 +1716,13 @@
    "date": "2026-12-31",
    "commit": "b2c917bec31f1485f8b9fbdb95bf835b5322a13c",
    "reason": "The new rule InhibitorySTDP is counted. The other counts did not change with it; those that fell since 2026-12-23 are the new limits."
+  },
+  {
+   "torch": "2.14.1+cu130",
+   "python": "3.11.18",
+   "date": "2026-12-31",
+   "commit": "079040f70a3125c8df09647f909e9ec75a8d58b6",
+   "reason": "The new rule BTSP is counted; no other count changed"
   }
  ]
 }

@@ -11,6 +11,7 @@ from test_all_classes import (
     MCC_FUNCTIONS,
     MCC_RULE_CLASSES,
     MCC_RULE_NEEDS,
+    MCC_RULES_WITH_SIGNAL,
     MCC_SPECS,
     NODE_CLASSES,
     REWARD_CLASSES,
@@ -34,6 +35,7 @@ CASES = [
     pytest.param(rule, name, options, id="-".join([rule, name, *options]))
     for rule in sorted(MCC_RULE_CLASSES)
     for name in LEARNING_SHAPES
+    if rule != "BTSP" or MCC_SPECS[name][0] != "Conv"  # it refuses them
     for options in (({}, {"zero_lag": True}) if rule in ("MSTDP", "MSTDPET") else ({},))
 ]
 OLD_SHAPES = ("Connection", "Conv2dConnection", "LocalConnection2D")
@@ -112,6 +114,8 @@ def test_every_rule_on_every_shape(rule, name, options):
         net.add_layer(tgt, name="out")
         needs, (low, high) = MCC_RULE_NEEDS.get(rule, ({}, (0.0, 1.0)))
         kwargs = {"nu": (1e-2, 1e-2), "wmin": low, "wmax": high, **needs, **kwargs}
+        if rule in MCC_RULES_WITH_SIGNAL:
+            kwargs["signal"] = tgt
         cls = MCC_RULE_CLASSES[rule]
         conn = MCC_FUNCTIONS[name](src, tgt, update_rule=cls, **kwargs)
         for option, value in options.items():

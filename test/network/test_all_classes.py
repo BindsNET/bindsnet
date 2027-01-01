@@ -180,6 +180,8 @@ MAXPOOL = {"MaxPool1dConnection", "MaxPool2dConnection", "MaxPoo3dConnection"}
 ADDITIVE = {"Rmax", "InhibitorySTDP"}
 # Options that a multicompartment rule cannot do without, and its range of weights.
 MCC_RULE_NEEDS = {"InhibitorySTDP": ({"target_rate": 5.0}, (-1.0, 0.0))}
+# Rules that read a layer at every step. Here it is the target layer.
+MCC_RULES_WITH_SIGNAL = {"BTSP"}
 
 
 def _build(conn_name, rule=None, batch=BATCH, spec=None, **extra):
@@ -200,6 +202,8 @@ def _build(conn_name, rule=None, batch=BATCH, spec=None, **extra):
     net = Network(dt=1.0, batch_size=batch)
     net.add_layer(src, name="in")
     net.add_layer(tgt, name="out")
+    if names & MCC_RULES_WITH_SIGNAL:
+        kwargs["signal"] = tgt
     if cls is topology.MulticompartmentConnection:
         low, high = kwargs.pop("range", (0.0, 1.0))
         w = low + (high - low) * torch.rand(src.n, tgt.n)
@@ -399,6 +403,12 @@ def test_mcc_rule_on_every_shape(rule_name, name):
         return
     options, (low, high) = MCC_RULE_NEEDS.get(rule_name, ({}, (0.0, 1.0)))
     kwargs = {"nu": (1e-2, 1e-2), "wmin": low, "wmax": high, **options, **kwargs}
+    if rule_name in MCC_RULES_WITH_SIGNAL:
+        kwargs["signal"] = tgt
+    if rule_name == "BTSP" and shape_name == "Conv":
+        with pytest.raises(ValueError, match="target neurons may share a weight"):
+            MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)
+        return
     if rule_name != "NoOp" and not SHAPE_CLASSES[shape_name].learns:
         with pytest.raises(ValueError, match="no learning rule works"):
             MCC_FUNCTIONS[name](src, tgt, update_rule=rule, **kwargs)

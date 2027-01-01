@@ -71,6 +71,11 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   addition of BindsNET, inspired by Harnack et al. (2015) and Miehl & Gjorgjieva (2022). The
   rate first falls too low and needs minutes to settle, and at 10 Hz and above the rates
   can begin to swing: see `bindsnet/learning/README.md`.
+- `MCC_learning.BTSP`: behavioral time scale plasticity (Madar et al. 2025), on a
+  `MulticompartmentConnection`. One plateau in a target neuron, given by a layer with
+  `signal=<layer>`, strengthens the inputs that were active seconds before or after it,
+  and the total weight of the neuron stays the same. An example is in
+  `bindsnet/learning/README.md`.
 
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close

@@ -34,6 +34,7 @@ Covered:
 """
 
 import itertools
+import math
 import os
 import pickle
 import subprocess
@@ -1827,3 +1828,52 @@ def test_stored_places_follow_the_value():
         for device in ("cpu", "cuda"):
             f.value = empty.to(device)
             assert f.stored[0].device.type == device
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("rates", ["numbers", "per weight"])
+@pytest.mark.parametrize("batch", [1, 16])
+def test_btsp_step_is_the_plain_formula(batch, rates, device):
+    """The step of ``MCC_learning.BTSP`` adds both parts of the growth to the weights in
+    place, looks for plateaus first, and does nothing to the weights before there is one.
+    Here against the plain formula: one outer product per sample at every step, their sum,
+    and one scaling.
+
+    Caught: the two rates exchanged; a pair in the same step counted on both sides; the
+    growth averaged over the samples.
+    """
+    g = torch.Generator().manual_seed(8)
+    net = Network(dt=1.0, batch_size=batch)
+    for name, n in (("in", 40), ("out", 25), ("plateau", 25)):
+        net.add_layer(Input(n=n), name)
+    layers = [net.layers[name] for name in ("in", "out", "plateau")]
+    w = torch.rand(40, 25, generator=g)
+    nu = [torch.tensor(0.2), torch.tensor(0.1)]
+    if rates == "per weight":
+        nu = [0.2 * torch.rand(40, 25, generator=g) for _ in range(2)]
+    rule = dict(learning_rule=MCC_learning.BTSP, nu=nu, signal=layers[2])
+    constants = dict(gain_after=1.3, tc_pre=50.0, tc_plateau=30.0)
+    feature = Weight("w", w.clone(), **rule, **constants)
+    conn = MulticompartmentConnection(*layers[:2], "cpu", [feature])
+    net.add_connection(conn, "in", "out")
+    net.to(device)
+    start = w = w.to(device)
+    nu = [n.to(device) for n in nu]
+    p_pre = torch.zeros(batch, 40, device=device)
+    p_plateau = torch.zeros(batch, 25, device=device)
+    for t in range(60):
+        s = (torch.rand(batch, 40, generator=g) < 0.1).float().to(device)
+        plateau = (torch.rand(batch, 25, generator=g) < 0.03 * (t % 2)).float()
+        plateau = plateau.to(device)
+        conn.source.s, layers[2].s = s, plateau
+        conn.update(learning=True)
+
+        p_pre = p_pre * math.exp(-1 / 50.0) + s
+        p_plateau = p_plateau * math.exp(-1 / 30.0)
+        before = torch.bmm(p_pre.unsqueeze(2), plateau.unsqueeze(1)).sum(0)
+        after = torch.bmm(s.unsqueeze(2), 1.3 * p_plateau.unsqueeze(1)).sum(0)
+        p_plateau = p_plateau + plateau
+        w = w + nu[1] * before + nu[0] * after
+        w = w * (start.sum(0) / w.sum(0))
+        torch.testing.assert_close(feature.value.data, w, rtol=3e-6, atol=1e-7)
+    assert (w - start).abs().max() > 0.1

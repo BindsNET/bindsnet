@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "InhibitorySTDP(rate_control=...), an optional slow control of the average rate",
+  "reason": "MCC_learning.BTSP, behavioral time scale plasticity as in Madar et al. 2025",
   "date": "2026-12-31",
-  "commit": "da755dc",
+  "commit": "079040f",
   "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
@@ -211,6 +211,11 @@
    "date": "2026-12-31",
    "commit": "da755dc",
    "reason": "InhibitorySTDP(rate_control=...), an optional slow control of the average rate"
+  },
+  {
+   "date": "2026-12-31",
+   "commit": "079040f",
+   "reason": "MCC_learning.BTSP, behavioral time scale plasticity as in Madar et al. 2025"
   }
  ],
  "surface": {
@@ -384,6 +389,10 @@
   "bindsnet.evaluation.evaluation.proportion_weighting": "(spikes, assignments, proportions, n_labels)",
   "bindsnet.evaluation.evaluation.top_percent": "(spikes, assignments, n_labels, percent, count_neurons=False)",
   "bindsnet.evaluation.evaluation.update_ngram_scores": "(spikes, labels, n_labels, n, ngram_scores)",
+  "bindsnet.learning.MCC_learning.BTSP": "(connection, *args, gain_after=1.1, tc_pre=1310.0, tc_plateau=690.0, **kwargs)",
+  "bindsnet.learning.MCC_learning.BTSP.load_state_tensors": "(self, tensors)",
+  "bindsnet.learning.MCC_learning.BTSP.reset_state_variables": "(self)",
+  "bindsnet.learning.MCC_learning.BTSP.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.DiehlAndCook": "(connection, *args, x_tar=0.0, mu=1.0, **kwargs)",
   "bindsnet.learning.MCC_learning.DiehlAndCook.update": "(self, **kwargs)",
   "bindsnet.learning.MCC_learning.Hebbian": "(connection, *args, **kwargs)",

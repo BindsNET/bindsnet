@@ -207,7 +207,8 @@ class MCC_LearningRule(ABC):
         :param signal: A layer that takes the place of the reward, with one neuron, or
             with one per target neuron. The rule reads it at every step, after all layers
             have made that step. Add it to the network as well. For ``MSTDP``,
-            ``MSTDPET``, ``Rmax`` and rules of your own, see :meth:`read_signal`.
+            ``MSTDPET``, ``Rmax`` and rules of your own, see :meth:`read_signal`. ``BTSP``
+            takes its plateaus from it.
         :param signal_var: The variable of ``signal`` to read: ``"s"``, its spikes, or the
             numbers that an ``Input`` layer is given; ``"x"``, its trace; or ``"v"``, its
             voltage.
@@ -230,7 +231,9 @@ class MCC_LearningRule(ABC):
         self.feature = feature
 
         # Learning rate(s).
-        self.nu = [0.2, 0.1] if nu is None else nu
+        if nu is None and self._default_nu is None:
+            raise ValueError(f"{type(self).__name__} needs a learning rate: give it nu")
+        self.nu = self._default_nu if nu is None else nu
 
         if not self.nu.any() and not isinstance(self, NoOp):
             warnings.warn(
@@ -300,6 +303,8 @@ class MCC_LearningRule(ABC):
 
     # Bounds of a rule that was built without a feature and without a range.
     _default_range = (-1, +1)
+    # The learning rates when ``nu`` is left out. None: it has to be given.
+    _default_nu = (0.2, 0.1)
 
     ### Learning rates ###
 
@@ -1263,6 +1268,235 @@ class InhibitorySTDP(MCC_LearningRule):
         As for every rule. A control that was not saved starts afresh.
         """
         self.average_rate = self.alpha_factor = None
+        super().load_state_tensors(tensors)
+
+
+class BTSP(MCC_LearningRule):
+    # language=rst
+    """
+    Behavioral time scale plasticity: one plateau potential in a target neuron strengthens
+    the inputs that were active seconds before or after it, and the total weight that the
+    connection gives that neuron stays the same. `Madar, Jiang, Dong & Sheffield (2025)
+    <https://doi.org/10.1038/s41593-025-01894-6>`_, eqs. 11 and 16 to 18; discovered by
+    Bittner et al. (2017).
+
+    .. math::
+
+        \\Delta w = A\\,P_\\text{pre}\\,S_\\text{plateau} +
+        A\\,b\\,P_\\text{plateau}\\,S_\\text{pre}, \\qquad
+        w \\leftarrow (w + \\Delta w)\\,\\frac{\\sum w(t_0)}{\\sum (w + \\Delta w)}
+
+    The sums run over the weights of one target neuron on this connection, and both traces
+    :math:`P` belong to the rule, so the layers need none. :math:`A` is the learning rate
+    ``nu``, which has to be given: in the paper it is 0.24 of the largest starting weight.
+    :math:`b` is ``gain_after``.
+
+    The plateaus come from another layer, ``signal``, with one neuron per target neuron:
+    an ``Input`` layer for plateaus that you give, or any layer whose spikes start them.
+    **One step above 0 is one plateau.** A plateau of 300 ms is one event, so give it one
+    step, not 300. Its size counts: a 2 adds twice what a 1 adds. An input spike and a
+    plateau in the same step are one pair, with the input first: they add :math:`A`.
+
+    With several samples the growth of all is added up (or put together by your own
+    ``reduction``) before the weights are scaled once.
+
+    The traces last for seconds, and with ``network.learning = False`` they stand still:
+    the rule sees neither spikes nor plateaus nor the time that goes by. Call
+    ``reset_state_variables()`` before learning goes on.
+
+    The paper has eq. 15 for one pair of spikes, which disagrees with these equations: for
+    an input before the plateau its exponent has the wrong sign, and for one after it
+    :math:`b` is missing.
+    """
+
+    _default_nu = None
+
+    # The input trace; the plateau trace, times ``gain_after``, None until there is a
+    # plateau; and what the weights of each target neuron add up to, None before the first
+    # step.
+    state = ("p_pre", "p_plateau", "total")
+    p_pre = p_plateau = total = None
+    _takes_reward = True  # a signal, which ``Updating`` cannot give in time
+    _last = None  # the plateaus of the last step, see _look_for_long_plateau
+    _warned = False
+
+    def __init__(
+        self,
+        connection: AbstractMulticompartmentConnection,
+        *args,
+        gain_after: float = 1.1,
+        tc_pre: float = 1310.0,
+        tc_plateau: float = 690.0,
+        **kwargs,
+    ) -> None:
+        # language=rst
+        """
+        Constructor for ``BTSP`` learning rule. See ``MCC_LearningRule`` for the arguments
+        of every rule. The defaults here are the values of the paper (its Fig. 3).
+
+        :param connection: A ``MulticompartmentConnection`` with weights of 0 or more, and
+            no lower limit above 0. On a convolution, where target neurons share weights,
+            the rule has no meaning.
+        :param signal: The layer that gives the plateaus.
+        :param gain_after: How many times more an input after a plateau adds than one
+            before it: :math:`b` in the paper.
+        :param tc_pre: Time constant of the input trace, in ms: how long before a plateau
+            an input still counts.
+        :param tc_plateau: Time constant of the plateau trace, in ms: how long after a
+            plateau an input still counts.
+        """
+        super().__init__(connection, *args, **kwargs)
+        self.gain_after = gain_after
+        self.tc_pre = _read_constant("tc_pre", tc_pre).item()
+        self.tc_plateau = _read_constant("tc_plateau", tc_plateau).item()
+        if not 0 <= gain_after < math.inf:
+            raise ValueError("gain_after takes a finite number of 0 or more")
+        shape = connection.topology
+        if shape.target_form is None:
+            raise ValueError(
+                "BTSP keeps the total weight of each target neuron, and on a "
+                f"{type(shape).__name__} connection target neurons may share a weight"
+            )
+        self._refuse_other_scaling()
+
+    def _refuse_other_scaling(self) -> None:
+        # ``norm``, ``decay`` and the range can be set at any time.
+        for option, used in (
+            ("norm", getattr(self.feature, "norm", None) is not None),
+            ("decay", self.decay != 1.0),
+        ):
+            if used:
+                raise ValueError(
+                    "BTSP keeps the total weight of each target neuron as it was at the "
+                    f"start: leave out {option}"
+                )
+        low = self.min
+        if (low > 0).any() if isinstance(low, torch.Tensor) else low > 0:
+            raise ValueError(
+                "BTSP scales the weights down to keep their total: a lower limit above 0 "
+                "would not hold"
+            )
+
+    def _read_rates(self, nu) -> torch.Tensor:
+        nu = super()._read_rates(nu)
+        if (nu < 0).any():
+            raise ValueError("BTSP only strengthens: nu takes rates of 0 or more")
+        return nu
+
+    def _read_factor(self, factor) -> torch.Tensor:
+        factor = super()._read_factor(factor)
+        if (factor < 0).any():
+            raise ValueError("BTSP only strengthens: no factor below 0 for its rates")
+        return factor
+
+    def update(self, **kwargs) -> None:
+        # language=rst
+        """
+        ``w += nu[1] * p_pre * plateau + nu[0] * gain_after * p_plateau * s_pre``, then the
+        weights of each target neuron are scaled to their total before the first step.
+        """
+        s_pre, plateau = self.connection.pre("s"), self.read_signal()
+        now = bool(plateau.any())
+        if now or self.total is None:  # not at every step, which would make a GPU wait
+            self._refuse_other_scaling()
+        if now and not ((plateau >= 0) & plateau.isfinite()).all():
+            raise ValueError(
+                f"BTSP takes finite numbers of 0 or more as plateaus, and the signal layer "
+                f"holds {plateau.min().item():g} to {plateau.max().item():g}"
+            )
+        if self.total is None:
+            self._read_total(**kwargs)
+        elif now:
+            self._refuse_negative(self.feature.entries)  # set by hand since then
+        if self.p_pre is not None and self.p_pre.size(0) != s_pre.size(0):
+            self.p_pre = self.p_plateau = None  # another batch size
+        if self.p_pre is None:
+            with torch.inference_mode(False):  # it may outlive that mode
+                self.p_pre = torch.zeros_like(s_pre)
+        self.p_pre.mul_(math.exp(-self.dt / self.tc_pre)).add_(s_pre)
+        if self.p_plateau is None:
+            if not now:
+                return  # nothing can grow yet
+            with torch.inference_mode(False):  # it may outlive that mode
+                self.p_plateau = torch.zeros_like(self.connection.post("s"))
+        else:
+            self.p_plateau.mul_(math.exp(-self.dt / self.tc_plateau))
+            self.add(s_pre, self.p_plateau, self.nu[0], 1.0)
+        last, self._last = self._last, None
+        if now:
+            plateau = plateau.expand_as(self.p_plateau)
+            if not self._warned:
+                self._last = plateau.clone()  # a layer may write into its spikes
+                self._look_for_long_plateau(last)
+            self.add(self.p_pre, plateau, self.nu[1], 1.0)
+            self.p_plateau.add_(plateau, alpha=self.gain_after)
+        super().update(**kwargs)
+
+        # The bounds came first: they hold the synapses that do not exist.
+        f, w = self.feature, self.feature.entries
+        total = self._sum(w)
+        total[total <= self.total * (2 / torch.finfo(total.dtype).max)] = 1.0
+        factor = self.total / total
+        w.mul_(factor if f.stored is None else factor[self._place()])
+        if f.bounds[1] is not None:
+            w.clamp_(max=f.bounds[1])  # a factor of 1 may be rounded up
+        f._held = w, change_count(w)
+
+    def _place(self) -> torch.Tensor:
+        # Of each stored entry of a sparse value: which target neuron, of which copy.
+        value = self.feature.value
+        place = self.feature.stored[1]
+        return place if len(value) == 1 else value._indices()[0] * self.target.n + place
+
+    def _sum(self, w: torch.Tensor) -> torch.Tensor:
+        # Of the weights of each target neuron.
+        value, form = self.feature.value, self.connection.topology.target_form
+        if value.is_sparse:
+            total = w.new_zeros(len(value) * self.target.n)
+            return total.index_add_(0, self._place(), w)
+        others = [i - len(form) for i, size in enumerate(form) if size == 1]
+        return w.sum(others, keepdim=True)
+
+    def _read_total(self, **kwargs) -> None:
+        super().update(**kwargs)  # the bounds
+        w = self.feature.entries
+        self._refuse_negative(w)
+        total = self._sum(w)
+        if not total.any():
+            raise ValueError(
+                "BTSP keeps the total weight of each target neuron, and all weights are "
+                "0: nothing could be learned"
+            )
+        self.total = total
+
+    def _refuse_negative(self, w: torch.Tensor) -> None:
+        if (w < 0).any():
+            raise ValueError(
+                "BTSP takes weights of 0 or more: it scales them by their total"
+            )
+
+    def _look_for_long_plateau(self, last: Optional[torch.Tensor]) -> None:
+        now = self._last
+        if last is None or last.shape != now.shape or last.device != now.device:
+            return
+        if ((last != 0) & (now != 0)).any():
+            self._warned = True
+            warnings.warn(
+                "BTSP: the signal layer is above 0 in two steps in a row for the same "
+                "target neuron. Every step counts as a plateau of its own; give a long "
+                "plateau one step"
+            )
+
+    def reset_state_variables(self) -> None:
+        # language=rst
+        """
+        Clear the two traces. The total weight of each target neuron stays what it is. To
+        take it anew, after you changed the weights by hand, set ``total`` to None.
+        """
+        self.p_pre = self.p_plateau = self._last = None
+
+    def load_state_tensors(self, tensors: dict) -> None:
+        self.total = None
         super().load_state_tensors(tensors)
 
 

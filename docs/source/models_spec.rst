@@ -352,6 +352,33 @@ pre-synaptic trace of the spikes that have reached neuron :math:`i`, where :math
 connection shape in ``test/network/test_rule_rmax.py``. With ``tc_c = inf`` the second
 term is 0, also where :math:`p_i = 0`.
 
+Behavioral time scale plasticity (``BTSP``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+One plateau potential in a target neuron strengthens the inputs that were active in the
+seconds before and after it: Madar, Jiang, Dong & Sheffield (2025), *Nat. Neurosci.* 28:848,
+eqs. (11) and (16)-(18); discovered by Bittner et al. (2017), *Science* 357:1033. On a
+``MulticompartmentConnection``:
+
+.. math::
+
+   \Delta w = A\,P_\text{pre}\,S_\text{plateau} + A\,b\,P_\text{plateau}\,S_\text{pre},
+   \qquad w \leftarrow (w + \Delta w)\,\frac{\sum w(t_0)}{\sum (w + \Delta w)},
+
+with the sums over the weights of one target neuron on this connection. The plateaus
+:math:`S_\text{plateau}` are the spikes of another layer, ``signal=layer``: one step above 0
+is one plateau, and its size counts. The traces :math:`P` add 1 per spike and fall with
+``tc_pre`` = 1,310 ms and ``tc_plateau`` = 690 ms. :math:`A` is ``nu``, which has to be given,
+and :math:`b` is ``gain_after`` = 1.1. The defaults are the paper's. While learning is off the
+traces stand still, so call ``reset_state_variables()`` after a pause.
+
+Three points where the paper leaves a choice or disagrees with itself. Its eq. (15), for one
+pair of spikes, has the wrong sign in the exponent for an input before the plateau and lacks the
+factor :math:`b` for one after it, so eqs. (16)-(18) count. A trace falls by
+:math:`e^{-\delta t/\tau}` per step. The paper takes :math:`1 - \delta t/\tau`, which at 1 ms
+gives 0.12% less growth for an input 4 s before the plateau and 0.21% less for one 2 s after
+it. An input spike and a plateau in the same step are one pair, with the input first.
+Validated in ``test/network/test_rule_btsp.py``.
+
 Spike clamps and traces
 ~~~~~~~~~~~~~~~~~~~~~~~
 ``network.run(..., clamp={layer: mask}, unclamp={layer: mask})`` forces or suppresses

@@ -103,6 +103,8 @@ def _rule_workload(rule, batch, mcc):
         tgt = SRM0Nodes(n=N_TGT, traces=True, traces_additive=True)
     else:
         tgt = LIFNodes(n=N_TGT, traces=True, traces_additive=additive, thresh=-60.0)
+    if rule.__name__ == "BTSP":  # it reads a layer at every step
+        options = {"signal": tgt}
     w = low + (high - low) * torch.rand(N_SRC, N_TGT, generator=gen)
     if mcc:
         weight = Weight(

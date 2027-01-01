@@ -23,6 +23,7 @@ step against a from-scratch transcription of the paper.
 | `MSTDP`, `MSTDPET` | `MSTDP`, `MSTDPET` | Florian (2007), *Neural Comput.* 19:1468, eqs. 3.9-3.12 and 2.7-2.8 | `test/network/test_mstdp_florian.py` |
 | `InhibitorySTDP` | none | Vogels et al. (2011), *Science* 334:1569, eq. 1; spike by spike as in Agnes, Luppi & Vogels (2020), *J. Neurosci.* 40:9634, eqs. 15-17 | `test/network/test_rule_inhibitory.py` |
 | `Rmax` | `Rmax` | Vasilaki et al. (2009), *PLoS Comput. Biol.* 5:e1000586, eqs. 7, 8, 13 | `test/network/test_learning_rule_specs.py` |
+| `BTSP` | none | Madar et al. (2025), *Nat. Neurosci.* 28:848, eqs. 11 and 16-18: one plateau strengthens the inputs of the seconds around it | `test/network/test_rule_btsp.py` |
 
 The rules of `MCC_learning` are compared step by step, on every connection shape, with a
 loop over all synapses in double precision (`test/network/shape_reference.py`):
@@ -326,6 +327,64 @@ network.run({"X": spikes, "reward": rewards}, time=500)
   gives a warning: the rule goes on with what that layer held last.
 - `connection.update_rule.signal = layer` changes the layer later, and `None` brings back
   the reward.
+
+## Plateaus: `BTSP`
+
+In behavioral time scale plasticity one event in a target neuron, a plateau potential,
+strengthens the inputs that were active in the seconds before and after it. The total
+weight that the connection gives that neuron stays the same, so its other weights shrink.
+Here a plateau comes at
+2 s. The first input fires 1 s before it, the second 1 s after it, the third never:
+
+```python
+import torch
+
+from bindsnet.learning.MCC_learning import BTSP
+from bindsnet.network import Network
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MCC_Connection
+
+network = Network()
+source = network.add_layer(Input(n=3), "X")
+target = network.add_layer(LIFNodes(n=1), "Y")
+plateau = network.add_layer(Input(n=1), "plateau")
+connection = MCC_Connection(source, target, w=torch.ones(3, 1), nu=0.24,
+                            update_rule=BTSP, signal=plateau)
+network.add_connection(connection)
+
+spikes, plateaus = torch.zeros(3001, 1, 3), torch.zeros(3001, 1, 1)
+spikes[1000, 0, 0] = spikes[3000, 0, 1] = 1.0
+plateaus[2000] = 1.0
+network.run({"X": spikes, "plateau": plateaus}, time=3001)
+print(connection.w[:, 0])  # 1.0502, 1.0053, 0.9445
+```
+
+- **One step above 0 is one plateau.** A plateau of 300 ms is one event: give it one step,
+  not 300. The rule warns once when a plateau stays on for two steps in a row. The size of
+  the step counts too: a 2 adds twice what a 1 adds. A number below 0 is an error.
+- The layer of plateaus has one neuron per target neuron, or one for all. It may be an
+  `Input` layer or any layer whose spikes start a plateau.
+- `nu` is the growth of one pair without a delay, and has no default. In the paper it is
+  0.24 of the largest starting weight. `gain_after=1.1` (the paper's b), `tc_pre=1310.0` and
+  `tc_plateau=690.0` are the paper's values.
+- An input spike and a plateau in the same step are one pair, with the input first.
+- The total is that of the weights before the first step. It stays through
+  `reset_state_variables()` and is part of the `state_dict()`. To take it anew after you
+  changed the weights by hand: `connection.update_rule.total = None`.
+- **After a pause in learning, call `reset_state_variables()`.** With `network.learning =
+  False` the traces stand still, whatever happens and however long it takes. An input from
+  before the pause would count as if no time had passed.
+- Synapses that do not exist belong to the weight: `mask=` of `Weight`, or `sparse=True`.
+  `network.run(masks=...)` takes them away after the total was read, and the other weights
+  then grow to fill it.
+- A target neuron whose weights all start at 0 has a total of 0, so it learns nothing. If
+  that holds for all of them, the first step is an error.
+- Weights have to be 0 or more. `norm`, `weight_decay`, a `wmin` above 0 and convolutions
+  are refused: the first two change the total, the scaling would go below `wmin`, and on a
+  convolution target neurons share their weights.
+- With several samples the growth of all is added up, then the weights are scaled once.
+- Equation 15 of the paper, for one pair of spikes, disagrees with the equations used
+  here: one exponent has the wrong sign in print, and the factor b is missing.
 
 ## A rule of your own on a `MulticompartmentConnection`
 
