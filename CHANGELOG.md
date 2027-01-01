@@ -112,6 +112,9 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   500,000 steps).
 - A new batch size keeps the precision (such as `.half()`) of the layer.
 - `McCullochPitts` forgets its last input at a reset.
+- `logreg_predict` answers for every fitted classifier of scikit-learn, such as a pipeline
+  that scales the spike counts. Before, one without `coef_` of its own answered -1 for every
+  example. Labels above 16,777,216 are no longer rounded.
 
 ## [0.4.0] - 2027-01-06
 

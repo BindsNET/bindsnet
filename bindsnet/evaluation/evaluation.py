@@ -2,7 +2,9 @@ from itertools import product
 from typing import Dict, Iterator, Optional, Tuple
 
 import torch
+from sklearn.exceptions import NotFittedError
 from sklearn.linear_model import LogisticRegression
+from sklearn.utils.validation import check_is_fitted
 
 
 def assign_labels(
@@ -78,9 +80,10 @@ def logreg_fit(
     """
     (Re)fit logistic regression model to spike data summed over time.
 
-    :param spikes: Summed (over time) spikes of shape ``(n_examples, time, n_neurons)``.
-    :param labels: Vector of shape ``(n_samples,)`` with data labels corresponding to
-        spiking activity.
+    :param spikes: Summed (over time) spikes of shape ``(n_examples, n_neurons)``,
+        on the CPU.
+    :param labels: Vector of shape ``(n_samples,)`` with whole numbers as labels,
+        corresponding to spiking activity.
     :param logreg: Logistic regression model from previous fits.
     :return: (Re)fitted logistic regression model.
     """
@@ -94,16 +97,21 @@ def logreg_predict(spikes: torch.Tensor, logreg: LogisticRegression) -> torch.Te
     """
     Predicts classes according to spike data summed over time.
 
-    :param spikes: Summed (over time) spikes of shape ``(n_examples, time, n_neurons)``.
-    :param logreg: Logistic regression model from previous fits.
-    :return: Predictions per example.
+    :param spikes: Summed (over time) spikes of shape ``(n_examples, n_neurons)``,
+        on the CPU.
+    :param logreg: Logistic regression model from previous fits, or another classifier of
+        scikit-learn, such as a pipeline that scales the spike counts first.
+    :return: Predictions per example; ``-1`` for all if the model was not fitted yet.
     """
-    # Make class label predictions.
-    if not hasattr(logreg, "coef_") or logreg.coef_ is None:
-        return -1 * torch.ones(spikes.size(0)).long()
+    try:
+        check_is_fitted(logreg)
+    except NotFittedError:
+        return torch.full((len(spikes),), -1)
+    if getattr(logreg, "coef_", 0) is None:
+        return torch.full((len(spikes),), -1)
 
-    predictions = logreg.predict(spikes)
-    return torch.Tensor(predictions).long()
+    # Make class label predictions.
+    return torch.as_tensor(logreg.predict(spikes)).long()
 
 
 def all_activity(
