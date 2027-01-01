@@ -47,9 +47,9 @@ OLD_CASES = [
 ]
 
 
-def _run(net, spikes, reward=1.0):
+def _run(net, spikes, reward=1.0, **trial):
     torch.manual_seed(1)  # some layers and features draw numbers
-    net.run(inputs={"in": spikes}, time=len(spikes), reward=reward)
+    net.run(inputs={"in": spikes}, time=len(spikes), reward=reward, **trial)
 
 
 def _assert_same(a, b):
@@ -202,16 +202,23 @@ def test_a_reward_function_and_a_monitor(name):
 
     Caught: the run done in that mode.
     """
-    nets = [_small_net(reward_fn=REWARD_CLASSES[name])[0] for _ in range(2)]
+    reward_fns, trial = [REWARD_CLASSES[name]] * 2, {}
+    outcomes = [
+        {"accumulated_reward": torch.tensor(r), "steps": 10} for r in (30.0, 20.0)
+    ]
+    if name == "StimulusRPE":  # it needs to know the stimuli
+        reward_fns, trial = [make(n_stimuli=2) for make in reward_fns], {"stimulus": 1}
+        outcomes = [{"reward": r, **trial} for r in (30.0, 20.0)]
+    nets = [_small_net(reward_fn=reward_fn)[0] for reward_fn in reward_fns]
     spikes = _spikes((20,))
     for net in nets:
         net.add_monitor(Monitor(net.layers["out"], ["s", "v"]), name="m")
         with torch.inference_mode(net is nets[0]):
-            _run(net, spikes[:5])
-            net.reward_fn.update(accumulated_reward=torch.tensor(30.0), steps=10)
-        _run(net, spikes[5:])
-        net.reward_fn.update(accumulated_reward=torch.tensor(20.0), steps=10)
-        _run(net, spikes)
+            _run(net, spikes[:5], **trial)
+            net.reward_fn.update(**outcomes[0])
+        _run(net, spikes[5:], **trial)
+        net.reward_fn.update(**outcomes[1])
+        _run(net, spikes, **trial)
     _assert_same(*nets)
     for var in ("s", "v"):
         a, b = (net.monitors["m"].get(var) for net in nets)

@@ -169,3 +169,13 @@ parameters|default|description
 --fcycle |100| number of episodes per save file
 --gpu |True| Utilize cuda
 --herrs |0| number of distraction dots
+
+## Reward example
+
+reward/expected_reward.py trains five neurons on two input patterns with a reward that comes at the end of each trial (`MSTDPET`), as in Figure 3 of Fremaux, Sprekeler & Gerstner (2010, https://doi.org/10.1523/JNEUROSCI.6249-09.2010). `--expected each` keeps one expected reward per pattern (`StimulusRPE`), `--expected shared` one for both. A run of 10,000 trials takes about an hour on one core.
+
+|mean reward of the last 100 trials|BindsNET, 20 seeds|paper, 20 runs|
+|-|:-:|:-:|
+|one expected reward for each pattern|0.73 ± 0.05|0.72 ± 0.04|
+|one for both|0.36 ± 0.10|0.38 ± 0.12|
+|before learning|0.46 ± 0.09|0.42 (read off the figure)|

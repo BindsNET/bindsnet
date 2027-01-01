@@ -1,8 +1,8 @@
 {
  "meta": {
-  "reason": "MCC_learning.BTSP, behavioral time scale plasticity as in Madar et al. 2025",
+  "reason": "reward.StimulusRPE, an expected reward for every stimulus as in Fremaux et al. 2010; Network takes a reward object",
   "date": "2026-12-31",
-  "commit": "079040f",
+  "commit": "39594b7",
   "python": "3.11.18",
   "torch": "2.14.1+cu130"
  },
@@ -216,6 +216,11 @@
    "date": "2026-12-31",
    "commit": "079040f",
    "reason": "MCC_learning.BTSP, behavioral time scale plasticity as in Madar et al. 2025"
+  },
+  {
+   "date": "2026-12-31",
+   "commit": "39594b7",
+   "reason": "reward.StimulusRPE, an expected reward for every stimulus as in Fremaux et al. 2010; Network takes a reward object"
   }
  ],
  "surface": {
@@ -443,6 +448,9 @@
   "bindsnet.learning.reward.MovingAvgRPE": "(**kwargs)",
   "bindsnet.learning.reward.MovingAvgRPE.compute": "(self, **kwargs)",
   "bindsnet.learning.reward.MovingAvgRPE.update": "(self, **kwargs)",
+  "bindsnet.learning.reward.StimulusRPE": "(n_stimuli, tau_r=5.0, warm_up=0)",
+  "bindsnet.learning.reward.StimulusRPE.compute": "(self, **kwargs)",
+  "bindsnet.learning.reward.StimulusRPE.update": "(self, **kwargs)",
   "bindsnet.models.models.DiehlAndCook2015": "(n_inpt, device='cpu', batch_size=None, sparse=False, n_neurons=100, exc=22.5, inh=17.5, dt=1.0, nu=(0.0001, 0.01), reduction=None, wmin=0.0, wmax=1.0, w_dtype=torch.float32, norm=78.4, theta_plus=0.05, tc_theta_decay=10000000.0, inpt_shape=None, inh_thresh=-40.0, exc_thresh=-52.0, learning_rule=None, learning_rule_kwargs=None, conductance=False)",
   "bindsnet.models.models.DiehlAndCook2015v2": "(n_inpt, n_neurons=100, inh=17.5, dt=1.0, nu=(0.0001, 0.01), reduction=None, wmin=0.0, wmax=1.0, norm=78.4, theta_plus=0.05, tc_theta_decay=10000000.0, inpt_shape=None, exc_thresh=-52.0, learning_rule=None, learning_rule_kwargs=None, conductance=False)",
   "bindsnet.models.models.IncreasingInhibitionNetwork": "(n_input, n_neurons=100, start_inhib=0.0, max_inhib=-17.5, dt=1.0, nu=(0.0001, 0.01), reduction=None, wmin=0.0, wmax=1.0, norm=78.4, theta_plus=0.05, tc_theta_decay=10000000.0, inpt_shape=None, exc_thresh=-52.0, learning_rule=None, learning_rule_kwargs=None, conductance=False)",

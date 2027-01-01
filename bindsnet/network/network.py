@@ -191,7 +191,7 @@ class Network(torch.nn.Module):
         dt: float = 1.0,
         batch_size: int = 1,
         learning: bool = True,
-        reward_fn: Optional[Type[AbstractReward]] = None,
+        reward_fn: Optional[Union[Type[AbstractReward], AbstractReward]] = None,
     ) -> None:
         # language=rst
         """
@@ -201,7 +201,8 @@ class Network(torch.nn.Module):
         :param batch_size: Mini-batch size.
         :param learning: Whether to allow connection updates. True by default.
         :param reward_fn: Optional class allowing for modification of reward in case of
-            reward-modulated learning.
+            reward-modulated learning, or an object of such a class, built with your own
+            options.
         """
         super().__init__()
 
@@ -214,10 +215,10 @@ class Network(torch.nn.Module):
 
         self.train(learning)
 
-        if reward_fn is not None:
-            self.reward_fn = reward_fn()
+        if reward_fn is None or isinstance(reward_fn, AbstractReward):
+            self.reward_fn = reward_fn
         else:
-            self.reward_fn = None
+            self.reward_fn = reward_fn()
 
     def add_layer(self, layer: Nodes, name: Optional[str] = None) -> Nodes:
         # language=rst

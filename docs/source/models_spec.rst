@@ -338,6 +338,38 @@ and ``signal_var``, ``"s"``, ``"x"`` or ``"v"``. The value of the layer at a ste
 :math:`r(t+\delta t)`. An example is in ``bindsnet/learning/README.md``; tested in
 ``test/network/test_signal.py``.
 
+A reward that arrives late and fades
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Izhikevich (2007), *Cereb. Cortex* 17:2443-2452, eqs. (1)-(3): :math:`\dot c = -c/\tau_c +
+\text{STDP}`, :math:`\dot w = c\,d` and :math:`\dot d = -d/\tau_d + \text{reward}`. This is
+``MSTDPET`` with ``tc_e_trace`` = 1,000 ms as :math:`\tau_c`, and as its ``signal`` the trace
+:math:`d` of an ``Input`` layer: ``Input(n=1, traces=True, traces_additive=True,
+tc_trace=200.0, trace_scale=0.5)`` and ``signal_var="x"``. A reward is an input of 1 to that
+layer. The weakening peak of the paper's STDP is 1.5 times the strengthening one (Fig. 1b):
+``network.run(..., a_plus=1.0, a_minus=-1.5)``. Its weights lie between 0 and 4 mV.
+Differences:
+
+* Scale: ``MSTDPET`` divides the trace by ``tc_e_trace`` and counts in ms, and the paper
+  counts in seconds. So with ``nu = 1`` the weights change ``1000 / tc_e_trace`` times as much
+  as in the paper: the same at 1,000 ms, and twice as much at 500 ms.
+* A pair of spikes counts from the step after it, as in Florian's equations.
+* ``MSTDPET`` counts every pair of spikes. The paper does not say which pairs it counts, nor
+  the time constants of its STDP.
+* The constant background of dopamine in the paper, 0.01 uM per second, is an input of
+  0.00002 at every step of 1 ms. Without it nothing changes before the first reward. The
+  trace starts at 0 and not at the level of the background, 0.002 uM.
+
+Validated in ``test/network/test_reward_layer.py``.
+
+Expected reward for every stimulus (``StimulusRPE``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Fremaux, Sprekeler & Gerstner (2010), *J. Neurosci.* 30:13326-13337, eq. (12). The reward
+prediction error of a trial with stimulus :math:`m` is :math:`R - E_m`, with the average from
+before the trial, and then :math:`E_m \leftarrow E_m + (R - E_m)/\tau_R`, with :math:`\tau_R` = 5
+trials of that stimulus. Give the object to ``Network(reward_fn=...)``. The paper does not say
+where :math:`E_m` starts; here it is 0, and ``warm_up`` keeps the error at 0 for the first
+trials of each stimulus. Validated in ``test/network/test_reward_per_stimulus.py``.
+
 Rmax (``Rmax``)
 ~~~~~~~~~~~~~~~
 Reward-maximizing rule for stochastic ``SRM0Nodes``: Vasilaki, Fremaux, Urbanczik,

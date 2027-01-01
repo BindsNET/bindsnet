@@ -31,7 +31,7 @@ The :code:`learning` argument acts to enable or disable updates to adaptive para
 synapse weights or adaptive voltage thresholds. See :ref:`guide_part_ii` for more details.
 
 The :code:`reward_fn` argument takes in class that specifies how a scalar reward signal will be computed and fed to the
-network and its components. Typically, the output of this callable class will be used in certain "reward-modulated", or
+network and its components, or an object of such a class that you built with your own options. Typically, the output of this callable class will be used in certain "reward-modulated", or
 "three-factor" learning rules. See :ref:`guide_part_ii` for more details.
 
 Adding Network Components

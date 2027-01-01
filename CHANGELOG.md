@@ -76,6 +76,10 @@ see the [GitHub releases / tags](https://github.com/BindsNET/bindsnet/releases).
   `signal=<layer>`, strengthens the inputs that were active seconds before or after it,
   and the total weight of the neuron stays the same. An example is in
   `bindsnet/learning/README.md`.
+- `StimulusRPE` (in `bindsnet.learning.reward`): the reward minus the reward expected for
+  that stimulus, with one running average per stimulus (Fremaux et al. 2010).
+  `Network(reward_fn=...)` takes an object, such as `StimulusRPE(n_stimuli=2)`, as well as
+  a class. `examples/reward/expected_reward.py` repeats a figure of the paper.
 
 ### Changed
 - For developers: `poetry.lock` holds filelock 4.7.0 and soupsieve 4.1.6, which close

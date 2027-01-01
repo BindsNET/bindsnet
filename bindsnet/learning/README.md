@@ -329,6 +329,69 @@ network.run({"X": spikes, "reward": rewards}, time=500)
 - `connection.update_rule.signal = layer` changes the layer later, and `None` brings back
   the reward.
 
+## What reward is expected: one average per stimulus
+
+A rule that learns from a reward should learn from what is better or worse than expected.
+With one average over all trials (`MovingAvgRPE`), `MSTDP` and `MSTDPET` punish a stimulus
+that always brings less than the others, whatever the network does. `StimulusRPE` keeps an
+average for every stimulus, as in Fremaux et al. (2010). By the same paper `Rmax` learns
+with one average too. Here the reward is known only when the trial is over, so it comes in
+a run of one more step:
+
+```python
+import torch
+
+from bindsnet.learning.MCC_learning import MSTDPET
+from bindsnet.learning.reward import StimulusRPE
+from bindsnet.network import Network
+from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.topology import MCC_Connection
+
+network = Network(reward_fn=StimulusRPE(n_stimuli=2, tau_r=5.0))
+source = network.add_layer(Input(n=50, traces=True), "X")
+target = network.add_layer(LIFNodes(n=5, traces=True), "Y")
+connection = MCC_Connection(source, target, w=torch.rand(50, 5), nu=1e-2,
+                            update_rule=MSTDPET, tc_e_trace=500.0)
+network.add_connection(connection)
+
+patterns = (torch.rand(2, 200, 1, 50) < 0.05).float()
+silence = torch.zeros(1, 1, 50)
+for trial in range(20):
+    label = trial % 2
+    network.run({"X": patterns[label]}, time=200, reward=None, stimulus=label)
+    reward = 1.0 if label == 0 else 0.2  # what your task gives for this trial
+    network.run({"X": silence}, time=1, reward=reward, stimulus=label)
+    network.reward_fn.update(reward=reward, stimulus=label)
+    network.reset_state_variables()
+print(network.reward_fn.expected)  # 0.8926, 0.1785
+```
+
+- `reward=None` says that the reward is not known yet: the eligibility grows, and nothing is
+  learned from it. `reward=0.0` is a reward of 0. The error is then 0 minus the expected
+  reward, at every step.
+- For a reward after the trial use a rule that remembers the trial, `MSTDPET` or `Rmax`,
+  with a `tc_e_trace` that is not short against the trial (the default is 25 ms). `MSTDP`
+  keeps nothing for a late reward.
+- `update` moves the average of the stimulus by `(reward - average) / tau_r`. Call it once,
+  after the trial, and not in a test run, where the averages should stay. In a batch, give
+  one reward and one stimulus per sample, and the stimuli also in the run with
+  `reward=None`.
+- The averages start at 0, so at first every reward looks better than expected.
+  `warm_up=20` keeps the error at 0 for the first 20 trials of each stimulus, while its
+  average settles. The paper calls a wrong expectation a severe obstacle for
+  reward-modulated STDP, but says nothing about the start: the warm-up is our choice, and it
+  is off by default.
+- The averages are part of `network.state_dict()`, but `tau_r` and `warm_up` are not.
+  `reset_state_variables()` leaves the averages. `EnvironmentPipeline` tells no stimulus, so
+  it cannot use this class.
+- **A reward that fades, like dopamine:** give it to a layer, as in the section above, with
+  `Input(n=1, traces=True, traces_additive=True, tc_trace=200.0, trace_scale=0.5)`,
+  `signal_var="x"` and `tc_e_trace=1000.0`, and `a_minus=-1.5` in `network.run`: the
+  constants of Izhikevich (2007). His weights lie between 0 and 4 mV. A rule with a signal
+  does not read the reward of `StimulusRPE`. To use both, put the error into the
+  layer: `error = rpe.compute(reward=reward, stimulus=label)`. A negative error lowers the
+  level. The two papers do not combine them.
+
 ## Plateaus: `BTSP`
 
 In behavioral time scale plasticity one event in a target neuron, a plateau potential,

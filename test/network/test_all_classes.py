@@ -642,12 +642,17 @@ def test_reward_fn_modulates_learning(name):
 
     Caught: ``kwargs["reward"] = self.reward_fn.compute(**kwargs)`` removed from ``Network.run``.
     """
+    reward_fn, trial = REWARD_CLASSES[name], {}
+    outcome = {"accumulated_reward": torch.tensor(30.0), "steps": 10}
+    if name == "StimulusRPE":  # it needs to know the stimuli
+        reward_fn, trial = reward_fn(n_stimuli=2), {"stimulus": 1}
+        outcome = {"reward": 30.0, **trial}
     plain, conn_a = _small_net()
-    fn_net, conn_b = _small_net(reward_fn=REWARD_CLASSES[name])
-    fn_net.reward_fn.update(accumulated_reward=torch.tensor(30.0), steps=10)
+    fn_net, conn_b = _small_net(reward_fn=reward_fn)
+    fn_net.reward_fn.update(**outcome)
     spikes = _spikes((20,))
     plain.run(inputs={"in": spikes}, time=STEPS, reward=1.0)
-    fn_net.run(inputs={"in": spikes}, time=STEPS, reward=1.0)
+    fn_net.run(inputs={"in": spikes}, time=STEPS, reward=1.0, **trial)
     assert not torch.equal(conn_a.w, conn_b.w)
 
 
